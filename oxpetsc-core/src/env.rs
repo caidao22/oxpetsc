@@ -1,0 +1,201 @@
+//! The program environment: MPI initialization, options, and finalization.
+
+use crate::comm::Comm;
+use crate::options::Options;
+use crate::{Result, bail, log};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// Thread support requested from MPI, in increasing order.
+///
+/// oxpetsc checks every MPI call against the level MPI provided. A call that the level does not
+/// allow is an error, not undefined behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ThreadLevel {
+    /// Only one thread exists.
+    Single,
+    /// Only the thread that initialized MPI makes MPI calls. This is the default.
+    Funneled,
+    /// Any thread makes MPI calls, one at a time. oxpetsc serializes the calls.
+    Serialized,
+    /// Any thread makes MPI calls at any time.
+    Multiple,
+}
+
+/// Builds an [`Env`] with settings other than the defaults.
+#[derive(Clone, Debug)]
+pub struct EnvBuilder {
+    thread_level: ThreadLevel,
+    args: Option<Vec<String>>,
+}
+
+impl EnvBuilder {
+    /// Sets the thread level requested from MPI. The default is [`ThreadLevel::Funneled`].
+    pub fn thread_level(mut self, level: ThreadLevel) -> Self {
+        self.thread_level = level;
+        self
+    }
+
+    /// Reads options from these arguments instead of the command line. The program name is not
+    /// one of them.
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args = Some(args.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Creates the environment. Only one environment may be created per process.
+    ///
+    /// Options come from the `OXPETSC_OPTIONS` environment variable and then from the command
+    /// line, so the command line overrides the variable.
+    pub fn init(self) -> Result<Env> {
+        if INITIALIZED.swap(true, Ordering::SeqCst) {
+            bail!(
+                Unsupported,
+                "Env::init() may be called only once per process"
+            );
+        }
+        let options = Options::new();
+        if let Ok(env_options) = std::env::var("OXPETSC_OPTIONS") {
+            options.parse_str(&env_options);
+        }
+        match self.args {
+            Some(args) => options.parse_args(args),
+            None => options.parse_args(std::env::args().skip(1)),
+        }
+        let (world, self_comm, provided) = init_comms(self.thread_level)?;
+        if options.get_or("log_view", false)? {
+            log::enable();
+        }
+        Ok(Env {
+            world,
+            self_comm,
+            options,
+            provided,
+            finalized: false,
+        })
+    }
+}
+
+#[cfg(feature = "mpi")]
+fn init_comms(level: ThreadLevel) -> Result<(Comm, Comm, ThreadLevel)> {
+    crate::comm::mpi_init(level)
+}
+
+#[cfg(not(feature = "mpi"))]
+fn init_comms(_level: ThreadLevel) -> Result<(Comm, Comm, ThreadLevel)> {
+    Ok((Comm::serial(), Comm::serial(), ThreadLevel::Multiple))
+}
+
+/// The program environment. Create it once, at the start of `main`.
+///
+/// Finalizing the environment prints the `-log_view` summary and warns about options that were
+/// never read, unless `-options_left false` is given. Dropping it finalizes it too, but
+/// [`Env::finalize`] reports errors instead of printing them. MPI is finalized when the last
+/// communicator, including clones of [`Env::world`], is dropped.
+///
+/// ```no_run
+/// use oxpetsc_core::{Env, ReduceOp, Result};
+///
+/// fn main() -> Result<()> {
+///     let env = Env::init()?;
+///     let n = env.world().all_reduce(1_u64, ReduceOp::Sum)?;
+///     if env.world().rank() == 0 {
+///         println!("{n} processes");
+///     }
+///     env.finalize()
+/// }
+/// ```
+pub struct Env {
+    world: Comm,
+    self_comm: Comm,
+    options: Options,
+    provided: ThreadLevel,
+    finalized: bool,
+}
+
+impl Env {
+    /// Creates the environment with default settings. See [`EnvBuilder::init`].
+    pub fn init() -> Result<Env> {
+        Env::builder().init()
+    }
+
+    /// Returns a builder for settings other than the defaults.
+    pub fn builder() -> EnvBuilder {
+        EnvBuilder {
+            thread_level: ThreadLevel::Funneled,
+            args: None,
+        }
+    }
+
+    /// All processes of the program. With MPI this is a duplicate of `MPI_COMM_WORLD`, so its
+    /// messages cannot mix with the application's own MPI messages.
+    pub fn world(&self) -> &Comm {
+        &self.world
+    }
+
+    /// This process alone.
+    pub fn self_comm(&self) -> &Comm {
+        &self.self_comm
+    }
+
+    /// The options database.
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+
+    /// The thread level MPI provided, which may differ from the level requested.
+    pub fn thread_level(&self) -> ThreadLevel {
+        self.provided
+    }
+
+    /// Finalizes the environment. Collective over [`Env::world`].
+    pub fn finalize(mut self) -> Result<()> {
+        self.finalize_once()
+    }
+
+    fn finalize_once(&mut self) -> Result<()> {
+        if self.finalized {
+            return Ok(());
+        }
+        self.finalized = true;
+        let root = self.world.rank() == 0;
+        if log::is_enabled() {
+            let summary = log::summary(&self.world)?;
+            if root {
+                print!("{summary}");
+            }
+        }
+        if self.options.get_or("options_left", true)? {
+            let unused = self.options.unused();
+            if root && !unused.is_empty() {
+                eprintln!(
+                    "oxpetsc warning: options set but never used: {}",
+                    unused.join(" ")
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        if let Err(e) = self.finalize_once() {
+            eprintln!("oxpetsc: finalizing the environment failed: {e:#}");
+        }
+    }
+}
+
+impl std::fmt::Debug for Env {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Env")
+            .field("world", &self.world)
+            .field("thread_level", &self.provided)
+            .finish_non_exhaustive()
+    }
+}

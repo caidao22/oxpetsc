@@ -1,0 +1,19 @@
+[package]
+name = "oxpetsc-core"
+description = "oxpetsc foundation: communicators, options, errors, and performance logging"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["mpi"]
+mpi = ["dep:mpi-sys"]
+
+[dependencies]
+mpi-sys = { workspace = true, optional = true }
+num-complex.workspace = true
+
+[lints]
+workspace = true

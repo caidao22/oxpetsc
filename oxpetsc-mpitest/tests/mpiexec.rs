@@ -1,0 +1,72 @@
+//! Runs the check programs with several process counts.
+//!
+//! `MPIEXEC` selects the MPI launcher; the default is `mpiexec` from `PATH`.
+
+use std::process::{Command, Output};
+
+fn process_counts() -> &'static [usize] {
+    if cfg!(feature = "mpi") {
+        &[1, 2, 3, 4]
+    } else {
+        &[1]
+    }
+}
+
+fn run(program: &str, n: usize) -> Output {
+    let mut command = if cfg!(feature = "mpi") {
+        let launcher = std::env::var("MPIEXEC").unwrap_or_else(|_| "mpiexec".to_owned());
+        let mut c = Command::new(launcher);
+        c.args(["-n", &n.to_string(), program]);
+        c
+    } else {
+        Command::new(program)
+    };
+    let output = command
+        .env_remove("OXPETSC_OPTIONS")
+        .output()
+        .unwrap_or_else(|e| {
+            panic!("cannot start {program}: {e}. Set MPIEXEC, or test with --no-default-features")
+        });
+    assert!(
+        output.status.success(),
+        "{program} on {n} processes failed with {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+#[test]
+fn comm_check() {
+    for &n in process_counts() {
+        let out = run(env!("CARGO_BIN_EXE_comm-check"), n);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.trim(), format!("comm-check: ok on {n} processes"));
+    }
+}
+
+#[test]
+fn env_check() {
+    for &n in process_counts() {
+        let out = run(env!("CARGO_BIN_EXE_env-check"), n);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stdout.contains(&format!("summary: {n} processes")),
+            "{stdout}"
+        );
+        let line = stdout
+            .lines()
+            .find(|l| l.starts_with("CheckWork"))
+            .expect("event in summary");
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(fields[1], "3", "{stdout}");
+        assert_eq!(
+            fields[4].parse::<f64>().unwrap(),
+            3e6 * n as f64,
+            "{stdout}"
+        );
+        assert_eq!(stderr.matches("-unused_option x").count(), 1, "{stderr}");
+    }
+}

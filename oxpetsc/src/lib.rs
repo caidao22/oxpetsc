@@ -1,0 +1,5 @@
+//! oxpetsc: scalable solvers for partial differential equations, written in Rust.
+//!
+//! This crate re-exports the oxpetsc crates. The design is in `docs/design.md` in the repository.
+
+pub use oxpetsc_core::*;

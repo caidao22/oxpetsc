@@ -1,9 +1,0 @@
-[package]
-name = "petsc-sys"
-description = "PETSc ABI types, constants, and error handling, probed from a PETSC_ARCH"
-links = "petsc"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-publish.workspace = true

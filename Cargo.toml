@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["petsc-sys", "petsc-port"]
+members = ["oxpetsc-core", "oxpetsc", "oxpetsc-mpitest"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +9,20 @@ rust-version = "1.85"
 license = "BSD-2-Clause"
 publish = false
 
-# A panic must not unwind into C.
+[workspace.dependencies]
+oxpetsc = { path = "oxpetsc", default-features = false }
+oxpetsc-core = { path = "oxpetsc-core", default-features = false }
+mpi-sys = "0.2.4"
+num-complex = "0.4"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+# A panic is a bug. It must not unwind into MPI or other C code.
 [profile.dev]
 panic = "abort"
 

@@ -1,0 +1,377 @@
+//! MPI backend of [`Comm`](super::Comm).
+//!
+//! Every MPI call goes through [`MpiEnv::call`], which enforces the thread level MPI provided.
+//! Communicators use `MPI_ERRORS_RETURN`, so MPI errors become [`Error`] values.
+
+use super::{CommData, ReduceOp};
+use crate::{Error, ErrorKind, Result, ThreadLevel, ensure};
+use mpi_sys as ffi;
+use std::ffi::{c_char, c_int};
+use std::ptr;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, ThreadId};
+
+/// MPI state shared by all communicators. MPI is finalized when the last reference drops.
+pub(crate) struct MpiEnv {
+    provided: ThreadLevel,
+    main_thread: ThreadId,
+    serialize: Mutex<()>,
+    finalize: bool,
+}
+
+impl MpiEnv {
+    /// Initializes MPI, or attaches to an MPI that the application initialized itself.
+    #[track_caller]
+    pub(crate) fn init(level: ThreadLevel) -> Result<Arc<MpiEnv>> {
+        let (mut initialized, mut finalized) = (0, 0);
+        // SAFETY: MPI_Initialized and MPI_Finalized may be called at any time.
+        check("MPI_Initialized", unsafe {
+            ffi::MPI_Initialized(&mut initialized)
+        })?;
+        // SAFETY: as above.
+        check("MPI_Finalized", unsafe {
+            ffi::MPI_Finalized(&mut finalized)
+        })?;
+        ensure!(
+            finalized == 0,
+            Unsupported,
+            "MPI was already finalized and cannot be initialized again"
+        );
+        let mut provided = 0;
+        if initialized == 0 {
+            // SAFETY: MPI is not initialized, and MPI_Init_thread accepts null argc and argv.
+            let rc = unsafe {
+                ffi::MPI_Init_thread(
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    level_to_raw(level),
+                    &mut provided,
+                )
+            };
+            check("MPI_Init_thread", rc)?;
+        } else {
+            // SAFETY: MPI is initialized.
+            check("MPI_Query_thread", unsafe {
+                ffi::MPI_Query_thread(&mut provided)
+            })?;
+        }
+        Ok(Arc::new(MpiEnv {
+            provided: level_from_raw(provided),
+            main_thread: thread::current().id(),
+            serialize: Mutex::new(()),
+            finalize: initialized == 0,
+        }))
+    }
+
+    /// The thread level MPI provided.
+    pub(crate) fn provided(&self) -> ThreadLevel {
+        self.provided
+    }
+
+    /// Makes an MPI call if the provided thread level allows it from this thread.
+    #[track_caller]
+    fn call(&self, name: &str, f: impl FnOnce() -> c_int) -> Result<()> {
+        if self.provided <= ThreadLevel::Funneled {
+            ensure!(
+                thread::current().id() == self.main_thread,
+                Unsupported,
+                "{name}() called from a thread other than the one that initialized MPI; \
+                 initialize with ThreadLevel::Serialized or ThreadLevel::Multiple"
+            );
+        }
+        let _guard = (self.provided == ThreadLevel::Serialized).then(|| {
+            self.serialize
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        });
+        check(name, f())
+    }
+}
+
+impl Drop for MpiEnv {
+    fn drop(&mut self) {
+        if !self.finalize {
+            return;
+        }
+        if thread::current().id() != self.main_thread {
+            eprintln!(
+                "oxpetsc: MPI is not finalized: its last communicator was dropped on another thread"
+            );
+            return;
+        }
+        let mut finalized = 0;
+        // SAFETY: MPI_Finalized may be called at any time. MPI_Finalize runs once, on the thread
+        // that initialized MPI, after all communicators were freed.
+        unsafe {
+            ffi::MPI_Finalized(&mut finalized);
+            if finalized == 0 {
+                ffi::MPI_Finalize();
+            }
+        }
+    }
+}
+
+/// An MPI communicator that oxpetsc created and frees.
+pub(crate) struct MpiComm {
+    raw: ffi::MPI_Comm,
+    rank: usize,
+    size: usize,
+    env: Arc<MpiEnv>,
+}
+
+// SAFETY: a communicator handle is an opaque value. MpiEnv::call checks the thread level before
+// every MPI call, and serializes calls when MPI provided ThreadLevel::Serialized.
+unsafe impl Send for MpiComm {}
+// SAFETY: as above.
+unsafe impl Sync for MpiComm {}
+
+impl MpiComm {
+    /// Duplicates `MPI_COMM_WORLD`, so oxpetsc messages cannot mix with the application's.
+    #[track_caller]
+    pub(crate) fn dup_world(env: &Arc<MpiEnv>) -> Result<MpiComm> {
+        // SAFETY: the rsmpi communicator constants are C globals that are never written.
+        Self::dup_raw(env, unsafe { ffi::RSMPI_COMM_WORLD })
+    }
+
+    /// Duplicates `MPI_COMM_SELF`.
+    #[track_caller]
+    pub(crate) fn dup_self(env: &Arc<MpiEnv>) -> Result<MpiComm> {
+        // SAFETY: as in dup_world().
+        Self::dup_raw(env, unsafe { ffi::RSMPI_COMM_SELF })
+    }
+
+    #[track_caller]
+    fn dup_raw(env: &Arc<MpiEnv>, parent: ffi::MPI_Comm) -> Result<MpiComm> {
+        let mut raw = parent;
+        // SAFETY: parent is a valid communicator and raw receives the new one.
+        env.call("MPI_Comm_dup", || unsafe {
+            ffi::MPI_Comm_dup(parent, &mut raw)
+        })?;
+        Self::own(env, raw)
+    }
+
+    /// Takes ownership of a new communicator and makes MPI return its errors.
+    #[track_caller]
+    fn own(env: &Arc<MpiEnv>, raw: ffi::MPI_Comm) -> Result<MpiComm> {
+        let (mut rank, mut size) = (0, 0);
+        // SAFETY: raw is a valid communicator, and the rsmpi constant is never written.
+        env.call("MPI_Comm_set_errhandler", || unsafe {
+            ffi::MPI_Comm_set_errhandler(raw, ffi::RSMPI_ERRORS_RETURN)
+        })?;
+        // SAFETY: raw is a valid communicator.
+        env.call("MPI_Comm_rank", || unsafe {
+            ffi::MPI_Comm_rank(raw, &mut rank)
+        })?;
+        // SAFETY: raw is a valid communicator.
+        env.call("MPI_Comm_size", || unsafe {
+            ffi::MPI_Comm_size(raw, &mut size)
+        })?;
+        Ok(MpiComm {
+            raw,
+            rank: rank as usize,
+            size: size as usize,
+            env: env.clone(),
+        })
+    }
+
+    pub(crate) fn rank(&self) -> usize {
+        self.rank
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+
+    #[track_caller]
+    pub(crate) fn barrier(&self) -> Result<()> {
+        // SAFETY: self.raw is a valid communicator.
+        self.env
+            .call("MPI_Barrier", || unsafe { ffi::MPI_Barrier(self.raw) })
+    }
+
+    #[track_caller]
+    pub(crate) fn all_reduce<T: CommData>(
+        &self,
+        send: &[T],
+        recv: &mut [T],
+        op: ReduceOp,
+    ) -> Result<()> {
+        let n = count(send.len())?;
+        // SAFETY: send and recv each hold n values of T, which T::mpi_datatype() describes. The
+        // caller checked that op is defined for T.
+        self.env.call("MPI_Allreduce", || unsafe {
+            ffi::MPI_Allreduce(
+                send.as_ptr().cast(),
+                recv.as_mut_ptr().cast(),
+                n,
+                T::mpi_datatype(),
+                raw_op(op),
+                self.raw,
+            )
+        })
+    }
+
+    #[track_caller]
+    pub(crate) fn broadcast<T: CommData>(&self, buf: &mut [T], root: usize) -> Result<()> {
+        let n = count(buf.len())?;
+        // SAFETY: buf holds n values of T, and the caller checked that root is a rank of self.
+        self.env.call("MPI_Bcast", || unsafe {
+            ffi::MPI_Bcast(
+                buf.as_mut_ptr().cast(),
+                n,
+                T::mpi_datatype(),
+                root as c_int,
+                self.raw,
+            )
+        })
+    }
+
+    #[track_caller]
+    pub(crate) fn all_gather<T: CommData>(&self, value: T) -> Result<Vec<T>> {
+        let mut out = vec![T::default(); self.size];
+        // SAFETY: value is one T, and out holds one T per process.
+        self.env.call("MPI_Allgather", || unsafe {
+            ffi::MPI_Allgather(
+                (&value as *const T).cast(),
+                1,
+                T::mpi_datatype(),
+                out.as_mut_ptr().cast(),
+                1,
+                T::mpi_datatype(),
+                self.raw,
+            )
+        })?;
+        Ok(out)
+    }
+
+    #[track_caller]
+    pub(crate) fn exclusive_sum<T: CommData>(&self, value: T) -> Result<T> {
+        let mut out = T::default();
+        // SAFETY: value and out are one T each, and the caller checked that Sum is defined for T.
+        self.env.call("MPI_Exscan", || unsafe {
+            ffi::MPI_Exscan(
+                (&value as *const T).cast(),
+                (&mut out as *mut T).cast(),
+                1,
+                T::mpi_datatype(),
+                raw_op(ReduceOp::Sum),
+                self.raw,
+            )
+        })?;
+        // MPI_Exscan leaves the result on rank 0 undefined.
+        Ok(if self.rank == 0 { T::default() } else { out })
+    }
+
+    #[track_caller]
+    pub(crate) fn dup(&self) -> Result<MpiComm> {
+        Self::dup_raw(&self.env, self.raw)
+    }
+
+    #[track_caller]
+    pub(crate) fn split(&self, color: Option<u32>, key: i32) -> Result<Option<MpiComm>> {
+        // SAFETY: the rsmpi constant is a C global that is never written.
+        let color = color.map_or(unsafe { ffi::RSMPI_UNDEFINED }, |c| c as c_int);
+        let mut raw = self.raw;
+        // SAFETY: self.raw is a valid communicator and raw receives the new one.
+        self.env.call("MPI_Comm_split", || unsafe {
+            ffi::MPI_Comm_split(self.raw, color, key, &mut raw)
+        })?;
+        // SAFETY: as above.
+        if raw == unsafe { ffi::RSMPI_COMM_NULL } {
+            return Ok(None);
+        }
+        Self::own(&self.env, raw).map(Some)
+    }
+}
+
+impl Drop for MpiComm {
+    fn drop(&mut self) {
+        let mut finalized = 0;
+        // SAFETY: MPI_Finalized may be called at any time.
+        unsafe { ffi::MPI_Finalized(&mut finalized) };
+        if finalized != 0 {
+            return;
+        }
+        let mut raw = self.raw;
+        // A drop on a thread that the thread level does not allow leaks the communicator.
+        // SAFETY: self owns raw, and nothing uses it after this call.
+        let _ = self
+            .env
+            .call("MPI_Comm_free", || unsafe { ffi::MPI_Comm_free(&mut raw) });
+    }
+}
+
+/// Converts an MPI return code into a `Result`.
+#[track_caller]
+fn check(name: &str, rc: c_int) -> Result<()> {
+    if rc == ffi::MPI_SUCCESS as c_int {
+        return Ok(());
+    }
+    let mut buf = [0 as c_char; ffi::MPI_MAX_ERROR_STRING as usize];
+    let mut len = 0;
+    // SAFETY: buf has the MPI_MAX_ERROR_STRING bytes that MPI_Error_string requires.
+    let message = if unsafe { ffi::MPI_Error_string(rc, buf.as_mut_ptr(), &mut len) }
+        == ffi::MPI_SUCCESS as c_int
+    {
+        let bytes: Vec<u8> = buf[..(len.max(0) as usize).min(buf.len())]
+            .iter()
+            .map(|&c| c as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        format!("error code {rc}")
+    };
+    Err(Error::new(
+        ErrorKind::Comm,
+        format!("{name}() failed: {message}"),
+    ))
+}
+
+/// Converts a buffer length into an MPI count.
+#[track_caller]
+fn count(len: usize) -> Result<c_int> {
+    match c_int::try_from(len) {
+        Ok(n) => Ok(n),
+        Err(_) => Err(Error::new(
+            ErrorKind::OutOfRange,
+            format!("{len} values exceed the MPI count limit of {}", c_int::MAX),
+        )),
+    }
+}
+
+fn raw_op(op: ReduceOp) -> ffi::MPI_Op {
+    // SAFETY: the rsmpi operation constants are C globals that are never written.
+    unsafe {
+        match op {
+            ReduceOp::Sum => ffi::RSMPI_SUM,
+            ReduceOp::Prod => ffi::RSMPI_PROD,
+            ReduceOp::Max => ffi::RSMPI_MAX,
+            ReduceOp::Min => ffi::RSMPI_MIN,
+            ReduceOp::And => ffi::RSMPI_LAND,
+            ReduceOp::Or => ffi::RSMPI_LOR,
+        }
+    }
+}
+
+fn level_to_raw(level: ThreadLevel) -> c_int {
+    // SAFETY: the rsmpi thread-level constants are C globals that are never written.
+    unsafe {
+        match level {
+            ThreadLevel::Single => ffi::RSMPI_THREAD_SINGLE,
+            ThreadLevel::Funneled => ffi::RSMPI_THREAD_FUNNELED,
+            ThreadLevel::Serialized => ffi::RSMPI_THREAD_SERIALIZED,
+            ThreadLevel::Multiple => ffi::RSMPI_THREAD_MULTIPLE,
+        }
+    }
+}
+
+fn level_from_raw(raw: c_int) -> ThreadLevel {
+    [
+        ThreadLevel::Multiple,
+        ThreadLevel::Serialized,
+        ThreadLevel::Funneled,
+    ]
+    .into_iter()
+    .find(|&level| raw >= level_to_raw(level))
+    .unwrap_or(ThreadLevel::Single)
+}

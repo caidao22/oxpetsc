@@ -1,0 +1,19 @@
+[package]
+name = "oxpetsc-mpitest"
+description = "Programs that check oxpetsc under mpiexec, and the tests that run them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["mpi"]
+mpi = ["oxpetsc/mpi"]
+
+[dependencies]
+oxpetsc.workspace = true
+num-complex.workspace = true
+
+[lints]
+workspace = true
