@@ -1,0 +1,15 @@
+[package]
+name = "petsc-port"
+description = "Rust replacements for PETSc C functions, built as libpetsc_rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "petsc_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+petsc-sys = { path = "../petsc-sys" }
