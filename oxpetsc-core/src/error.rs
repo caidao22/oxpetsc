@@ -29,6 +29,10 @@ pub enum ErrorKind {
     Io,
     /// A collective operation failed on another process.
     Remote,
+    /// An iterative method did not converge.
+    NotConverged,
+    /// A factorization met a zero pivot.
+    ZeroPivot,
 }
 
 impl ErrorKind {
@@ -42,6 +46,8 @@ impl ErrorKind {
             ErrorKind::Comm => "communication error",
             ErrorKind::Io => "input/output error",
             ErrorKind::Remote => "failed on another process",
+            ErrorKind::NotConverged => "not converged",
+            ErrorKind::ZeroPivot => "zero pivot",
         }
     }
 }

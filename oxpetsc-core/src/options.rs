@@ -176,10 +176,18 @@ pub struct Prefixed<'a> {
     prefix: String,
 }
 
-impl Prefixed<'_> {
+impl<'a> Prefixed<'a> {
     /// The prefix, without a leading `-`.
     pub fn prefix(&self) -> &str {
         &self.prefix
+    }
+
+    /// A view that adds `prefix` after this view's prefix, as in `-sub_pc_type`.
+    pub fn with_prefix(&self, prefix: &str) -> Prefixed<'a> {
+        Prefixed {
+            options: self.options,
+            prefix: format!("{}{}", self.prefix, normalize(prefix)),
+        }
     }
 
     /// Reads the option `prefix` + `key`. See [`Options::get`].

@@ -10,6 +10,7 @@ publish.workspace = true
 [features]
 default = ["mpi"]
 mpi = ["dep:mpi-sys"]
+local-index-64 = []
 
 [dependencies]
 mpi-sys = { workspace = true, optional = true }

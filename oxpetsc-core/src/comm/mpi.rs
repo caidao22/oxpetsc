@@ -301,6 +301,138 @@ impl Drop for MpiComm {
     }
 }
 
+impl MpiComm {
+    #[track_caller]
+    pub(crate) fn all_to_all<T: CommData>(&self, send: &[T]) -> Result<Vec<T>> {
+        let mut out = vec![T::default(); self.size];
+        // SAFETY: send and out each hold one T per process, as the caller checked.
+        self.env.call("MPI_Alltoall", || unsafe {
+            ffi::MPI_Alltoall(
+                send.as_ptr().cast(),
+                1,
+                T::mpi_datatype(),
+                out.as_mut_ptr().cast(),
+                1,
+                T::mpi_datatype(),
+                self.raw,
+            )
+        })?;
+        Ok(out)
+    }
+}
+
+/// Tag of the point-to-point messages of [`Pending`].
+const EXCHANGE_TAG: c_int = 0x0ce;
+
+/// Point-to-point messages in flight. It owns the buffers and the requests.
+pub(crate) struct Pending<T: CommData> {
+    comm: Arc<MpiComm>,
+    requests: Vec<ffi::MPI_Request>,
+    sends: Vec<Vec<T>>,
+    recvs: Vec<(usize, Vec<T>)>,
+}
+
+impl<T: CommData> Pending<T> {
+    /// Posts the receives, then the sends. `recvs` holds (result position, source, length).
+    #[track_caller]
+    pub(crate) fn start(
+        comm: &Arc<MpiComm>,
+        sends: Vec<(usize, Vec<T>)>,
+        recvs: &[(usize, usize, usize)],
+    ) -> Result<Pending<T>> {
+        let mut pending = Pending {
+            comm: comm.clone(),
+            requests: Vec::with_capacity(sends.len() + recvs.len()),
+            sends: Vec::with_capacity(sends.len()),
+            recvs: Vec::with_capacity(recvs.len()),
+        };
+        for &(position, source, len) in recvs {
+            let n = count(len)?;
+            pending.recvs.push((position, vec![T::default(); len]));
+            let buf = pending
+                .recvs
+                .last_mut()
+                .expect("just pushed")
+                .1
+                .as_mut_ptr();
+            // SAFETY: the rsmpi constant is a C global that is never written.
+            let mut request = unsafe { ffi::RSMPI_REQUEST_NULL };
+            // SAFETY: buf holds n values of T. Its heap allocation stays in `pending` until the
+            // request completes in wait() or drop().
+            comm.env.call("MPI_Irecv", || unsafe {
+                ffi::MPI_Irecv(
+                    buf.cast(),
+                    n,
+                    T::mpi_datatype(),
+                    source as c_int,
+                    EXCHANGE_TAG,
+                    comm.raw,
+                    &mut request,
+                )
+            })?;
+            pending.requests.push(request);
+        }
+        for (dest, data) in sends {
+            let n = count(data.len())?;
+            pending.sends.push(data);
+            let buf = pending.sends.last().expect("just pushed").as_ptr();
+            // SAFETY: as above.
+            let mut request = unsafe { ffi::RSMPI_REQUEST_NULL };
+            // SAFETY: buf holds n values of T, kept alive in `pending` until the request completes.
+            comm.env.call("MPI_Isend", || unsafe {
+                ffi::MPI_Isend(
+                    buf.cast(),
+                    n,
+                    T::mpi_datatype(),
+                    dest as c_int,
+                    EXCHANGE_TAG,
+                    comm.raw,
+                    &mut request,
+                )
+            })?;
+            pending.requests.push(request);
+        }
+        Ok(pending)
+    }
+
+    /// Waits for all messages and returns the received buffers with their result positions.
+    #[track_caller]
+    pub(crate) fn wait(mut self) -> Result<Vec<(usize, Vec<T>)>> {
+        self.wait_all()?;
+        Ok(std::mem::take(&mut self.recvs))
+    }
+
+    /// Waits for the requests. After a failure the requests stay, so drop() leaks the buffers.
+    #[track_caller]
+    fn wait_all(&mut self) -> Result<()> {
+        if self.requests.is_empty() {
+            return Ok(());
+        }
+        let n = count(self.requests.len())?;
+        let requests = self.requests.as_mut_ptr();
+        // SAFETY: requests holds n active or null requests. The rsmpi constant is never written.
+        self.comm.env.call("MPI_Waitall", || unsafe {
+            ffi::MPI_Waitall(n, requests, ffi::RSMPI_STATUSES_IGNORE)
+        })?;
+        self.requests.clear();
+        Ok(())
+    }
+}
+
+impl<T: CommData> Drop for Pending<T> {
+    fn drop(&mut self) {
+        if self.requests.is_empty() {
+            return;
+        }
+        if self.wait_all().is_err() {
+            // MPI may still write the receive buffers, so they must never be freed.
+            std::mem::forget(std::mem::take(&mut self.sends));
+            std::mem::forget(std::mem::take(&mut self.recvs));
+            eprintln!("oxpetsc: waiting for dropped messages failed; their buffers are leaked");
+        }
+    }
+}
+
 /// Converts an MPI return code into a `Result`.
 #[track_caller]
 fn check(name: &str, rc: c_int) -> Result<()> {

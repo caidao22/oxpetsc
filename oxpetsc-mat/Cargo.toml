@@ -1,0 +1,19 @@
+[package]
+name = "oxpetsc-mat"
+description = "oxpetsc operators and sparse matrices"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["mpi"]
+mpi = ["oxpetsc-core/mpi", "oxpetsc-vec/mpi"]
+
+[dependencies]
+oxpetsc-core.workspace = true
+oxpetsc-vec.workspace = true
+
+[lints]
+workspace = true

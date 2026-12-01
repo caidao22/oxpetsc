@@ -11,13 +11,17 @@
 //! assert_eq!(comm.all_reduce(3.0, ReduceOp::Sum).unwrap(), 3.0);
 //! ```
 
+pub mod cfmt;
 pub mod comm;
 pub mod env;
 pub mod error;
 pub mod log;
 pub mod options;
+pub mod scalar;
 
-pub use comm::{Comm, CommData, DataKind, ReduceOp};
+pub use comm::{Comm, CommData, DataKind, Exchange, ReduceOp};
 pub use env::{Env, EnvBuilder, ThreadLevel};
 pub use error::{Error, ErrorKind, Result, ResultExt};
+pub use num_complex::Complex;
 pub use options::{FromOption, Options, Prefixed};
+pub use scalar::{GlobalIndex, LocalIndex, RealScalar, Scalar};

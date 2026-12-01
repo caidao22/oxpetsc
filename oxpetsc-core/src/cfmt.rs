@@ -1,0 +1,86 @@
+//! Number formatting as in C's `printf`, so oxpetsc output can be compared with PETSc's.
+
+/// Formats `x` like C's `%.{prec}e`, for example `1.500000e-05`.
+pub fn fmt_e(x: f64, prec: usize) -> String {
+    if !x.is_finite() {
+        return non_finite(x);
+    }
+    let s = format!("{x:.prec$e}");
+    let (mantissa, exponent) = s
+        .split_once('e')
+        .expect("Rust `e` formatting has an exponent");
+    let exponent: i32 = exponent
+        .parse()
+        .expect("Rust `e` formatting has an integer exponent");
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{mantissa}e{sign}{:02}", exponent.abs())
+}
+
+/// Formats `x` like C's `%g`: six significant digits, without trailing zeros.
+pub fn fmt_g(x: f64) -> String {
+    const PRECISION: i32 = 6;
+    if !x.is_finite() {
+        return non_finite(x);
+    }
+    if x == 0.0 {
+        return if x.is_sign_negative() {
+            "-0".into()
+        } else {
+            "0".into()
+        };
+    }
+    let rounded = format!("{x:.*e}", (PRECISION - 1) as usize);
+    let exponent: i32 = rounded
+        .split_once('e')
+        .expect("exponent")
+        .1
+        .parse()
+        .expect("integer exponent");
+    if !(-4..PRECISION).contains(&exponent) {
+        let e = fmt_e(x, (PRECISION - 1) as usize);
+        let (mantissa, exp) = e.split_once('e').expect("exponent");
+        format!("{}e{exp}", strip_zeros(mantissa))
+    } else {
+        let decimals = (PRECISION - 1 - exponent) as usize;
+        strip_zeros(&format!("{x:.decimals$}")).to_owned()
+    }
+}
+
+fn strip_zeros(s: &str) -> &str {
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        s
+    }
+}
+
+fn non_finite(x: f64) -> String {
+    if x.is_nan() {
+        "nan".into()
+    } else if x > 0.0 {
+        "inf".into()
+    } else {
+        "-inf".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn like_printf() {
+        assert_eq!(fmt_e(0.00015, 6), "1.500000e-04");
+        assert_eq!(fmt_e(12345.678, 12), "1.234567800000e+04");
+        assert_eq!(fmt_e(-2.0, 2), "-2.00e+00");
+        assert_eq!(fmt_e(1e-120, 1), "1.0e-120");
+        assert_eq!(fmt_g(1.49751e-05), "1.49751e-05");
+        assert_eq!(fmt_g(0.000123456789), "0.000123457");
+        assert_eq!(fmt_g(100000.0), "100000");
+        assert_eq!(fmt_g(1234567.0), "1.23457e+06");
+        assert_eq!(fmt_g(2.5), "2.5");
+        assert_eq!(fmt_g(0.0), "0");
+        assert_eq!(fmt_g(f64::NAN), "nan");
+        assert_eq!(fmt_g(999999.5), "1e+06");
+    }
+}

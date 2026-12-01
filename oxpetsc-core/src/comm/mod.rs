@@ -275,6 +275,102 @@ impl Comm {
         }
     }
 
+    /// Sends `send[r]` to process `r` and returns the value received from each process.
+    #[track_caller]
+    pub fn all_to_all<T: CommData>(&self, send: &[T]) -> Result<Vec<T>> {
+        ensure!(
+            send.len() == self.size(),
+            Incompatible,
+            "all_to_all needs one value per process ({}), not {}",
+            self.size(),
+            send.len()
+        );
+        match &self.0 {
+            Backend::Serial => Ok(send.to_vec()),
+            #[cfg(feature = "mpi")]
+            Backend::Mpi(c) => c.all_to_all(send),
+        }
+    }
+
+    /// Starts point-to-point messages: each `(rank, data)` in `sends` goes to `rank`, and each
+    /// `(rank, len)` in `recvs` receives `len` values from `rank`.
+    ///
+    /// Several messages between the same two processes match in the order they are listed. The
+    /// messages complete in [`Exchange::wait`]; the caller can compute while they are in flight.
+    #[track_caller]
+    pub fn exchange<T: CommData>(
+        &self,
+        sends: Vec<(usize, Vec<T>)>,
+        recvs: &[(usize, usize)],
+    ) -> Result<Exchange<T>> {
+        let rank = self.rank();
+        for &r in sends
+            .iter()
+            .map(|(r, _)| r)
+            .chain(recvs.iter().map(|(r, _)| r))
+        {
+            self.check_rank(r)?;
+        }
+        // Messages to this process skip the communication library.
+        let mut own: std::collections::VecDeque<Vec<T>> = std::collections::VecDeque::new();
+        let mut remote_sends = Vec::new();
+        for (r, data) in sends {
+            if r == rank {
+                own.push_back(data);
+            } else {
+                remote_sends.push((r, data));
+            }
+        }
+        let mut received: Vec<Option<Vec<T>>> = Vec::with_capacity(recvs.len());
+        let mut remote_recvs = Vec::new();
+        for (i, &(r, len)) in recvs.iter().enumerate() {
+            if r == rank {
+                let data = own.pop_front();
+                ensure!(
+                    data.as_ref().is_some_and(|d| d.len() == len),
+                    Incompatible,
+                    "a message from rank {rank} to itself does not match its receive of {len} values"
+                );
+                received.push(data);
+            } else {
+                received.push(None);
+                remote_recvs.push((i, r, len));
+            }
+        }
+        ensure!(
+            own.is_empty(),
+            Incompatible,
+            "rank {rank} sends {} more messages to itself than it receives",
+            own.len()
+        );
+        match &self.0 {
+            Backend::Serial => Ok(Exchange {
+                received,
+                #[cfg(feature = "mpi")]
+                pending: None,
+            }),
+            #[cfg(feature = "mpi")]
+            Backend::Mpi(c) => {
+                let pending = mpi::Pending::start(c, remote_sends, &remote_recvs)?;
+                Ok(Exchange {
+                    received,
+                    pending: Some(pending),
+                })
+            }
+        }
+    }
+
+    /// Returns whether both handles refer to the same communicator.
+    pub fn is_same(&self, other: &Comm) -> bool {
+        match (&self.0, &other.0) {
+            (Backend::Serial, Backend::Serial) => true,
+            #[cfg(feature = "mpi")]
+            (Backend::Mpi(a), Backend::Mpi(b)) => Arc::ptr_eq(a, b),
+            #[cfg(feature = "mpi")]
+            _ => false,
+        }
+    }
+
     /// Makes a result collective: it is `Ok` on all processes only when it is `Ok` on all.
     ///
     /// A process whose own result is an error keeps that error. The other processes get an error
@@ -327,6 +423,34 @@ impl fmt::Debug for Comm {
     }
 }
 
+/// Point-to-point messages started by [`Comm::exchange`].
+///
+/// The exchange owns its buffers, so they stay valid while messages are in flight. Dropping an
+/// exchange without [`Exchange::wait`] waits for the messages.
+#[must_use = "messages complete in Exchange::wait()"]
+pub struct Exchange<T: CommData> {
+    received: Vec<Option<Vec<T>>>,
+    #[cfg(feature = "mpi")]
+    pending: Option<mpi::Pending<T>>,
+}
+
+impl<T: CommData> Exchange<T> {
+    /// Waits for all messages and returns the received data, in the order of the receives.
+    #[track_caller]
+    pub fn wait(mut self) -> Result<Vec<Vec<T>>> {
+        #[cfg(feature = "mpi")]
+        if let Some(pending) = self.pending.take() {
+            for (i, data) in pending.wait()? {
+                self.received[i] = Some(data);
+            }
+        }
+        Ok(std::mem::take(&mut self.received)
+            .into_iter()
+            .map(|d| d.expect("every receive completed"))
+            .collect())
+    }
+}
+
 /// Initializes MPI and returns the world and self communicators and the provided thread level.
 #[cfg(feature = "mpi")]
 pub(crate) fn mpi_init(level: crate::ThreadLevel) -> Result<(Comm, Comm, crate::ThreadLevel)> {
@@ -363,6 +487,21 @@ mod tests {
         assert!(c.split(None, 0)?.is_none());
         assert_eq!(c.all_ok(Ok(3))?, 3);
         c.barrier()
+    }
+
+    #[test]
+    fn serial_point_to_point() -> Result<()> {
+        let c = Comm::serial();
+        assert_eq!(c.all_to_all(&[9_i32])?, [9]);
+        let ex = c.exchange(vec![(0, vec![1.0, 2.0]), (0, vec![3.0])], &[(0, 2), (0, 1)])?;
+        assert_eq!(ex.wait()?, [vec![1.0, 2.0], vec![3.0]]);
+        let mismatch = c
+            .exchange(vec![(0, vec![1_u32])], &[(0, 2)])
+            .err()
+            .map(|e| e.kind());
+        assert_eq!(mismatch, Some(ErrorKind::Incompatible));
+        assert!(c.is_same(&Comm::serial()));
+        Ok(())
     }
 
     #[test]

@@ -1,0 +1,529 @@
+//! Distributed CSR matrices (PETSc's `MATAIJ`) and their assembly.
+
+use crate::{Csr, Operator};
+use oxpetsc_core::{GlobalIndex, LocalIndex, ReduceOp, Result, Scalar, ensure, log, log_event};
+use oxpetsc_vec::{Layout, Sf, Vector};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// How [`MatBuilder`] combines entries given more than once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertMode {
+    /// The last value wins.
+    Insert,
+    /// Values are summed.
+    Add,
+}
+
+/// A distributed sparse matrix. Each process owns a contiguous block of rows.
+///
+/// As in PETSc's MPIAIJ format, each process stores its rows in two blocks: the diagonal block,
+/// with the columns the process owns, and the off-diagonal block, with the other columns
+/// compressed. A matrix product sends the needed entries of `x` while the diagonal block is
+/// multiplied.
+#[derive(Clone, Debug)]
+pub struct CsrMat<T: Scalar> {
+    rows: Arc<Layout>,
+    cols: Arc<Layout>,
+    diag: Csr<T>,
+    offd: Csr<T>,
+    garray: Vec<GlobalIndex>,
+    sf: Arc<Sf>,
+    id: u64,
+    state: u64,
+}
+
+impl<T: Scalar> CsrMat<T> {
+    /// The row layout.
+    pub fn rows(&self) -> &Arc<Layout> {
+        &self.rows
+    }
+
+    /// The column layout.
+    pub fn cols(&self) -> &Arc<Layout> {
+        &self.cols
+    }
+
+    /// The communicator.
+    pub fn comm(&self) -> &oxpetsc_core::Comm {
+        self.rows.comm()
+    }
+
+    /// The diagonal block: local rows and the columns this process owns, numbered from 0.
+    pub fn diag_block(&self) -> &Csr<T> {
+        &self.diag
+    }
+
+    /// The off-diagonal block: local rows and the other columns, numbered by [`CsrMat::garray`].
+    pub fn offd_block(&self) -> &Csr<T> {
+        &self.offd
+    }
+
+    /// The global column of each off-diagonal block column, increasing.
+    pub fn garray(&self) -> &[GlobalIndex] {
+        &self.garray
+    }
+
+    /// The number of entries stored on this process.
+    pub fn local_nnz(&self) -> usize {
+        self.diag.nnz() + self.offd.nnz()
+    }
+
+    /// An identifier unique to this matrix in the process. Clones and casts get new identifiers.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// A counter that increases whenever the values change. Solvers use it with [`CsrMat::id`] to
+    /// know when to rebuild preconditioners.
+    pub fn state(&self) -> u64 {
+        self.state
+    }
+
+    /// The entries of local row `i`, as global column and value, ordered by column.
+    pub fn row(&self, i: usize) -> Vec<(GlobalIndex, T)> {
+        let cstart = self.cols.start();
+        let (dc, dv) = self.diag.row(i);
+        let (oc, ov) = self.offd.row(i);
+        let mut entries: Vec<(GlobalIndex, T)> = dc
+            .iter()
+            .map(|&c| c as GlobalIndex + cstart)
+            .zip(dv.iter().copied())
+            .chain(
+                oc.iter()
+                    .map(|&c| self.garray[c as usize])
+                    .zip(ov.iter().copied()),
+            )
+            .collect();
+        entries.sort_by_key(|e| e.0);
+        entries
+    }
+
+    #[track_caller]
+    fn check_vectors(&self, x: &Vector<T>, y: &Vector<T>) -> Result<()> {
+        ensure!(
+            self.cols.same(x.layout()) && self.rows.same(y.layout()),
+            Incompatible,
+            "a {}x{} matrix needs x of global size {} and y of global size {} with its layouts",
+            self.rows.global_size(),
+            self.cols.global_size(),
+            self.cols.global_size(),
+            self.rows.global_size()
+        );
+        Ok(())
+    }
+
+    /// Computes `y = A x`. Collective.
+    #[track_caller]
+    pub fn mult(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        self.check_vectors(x, y)?;
+        let _e = log_event!("MatMult");
+        let pending = self.sf.bcast_begin(x.as_slice())?;
+        self.diag.mult_unchecked(x.as_slice(), y.as_mut_slice());
+        let mut ghosts = vec![T::zero(); self.garray.len()];
+        pending.end(&mut ghosts)?;
+        self.offd.mult_add_unchecked(&ghosts, y.as_mut_slice());
+        log::add_flops((2 * self.local_nnz()).saturating_sub(self.diag.nrows()) as f64);
+        Ok(())
+    }
+
+    #[track_caller]
+    fn check_square(&self) -> Result<()> {
+        ensure!(
+            self.rows.same(&self.cols),
+            Incompatible,
+            "the operation needs a square matrix with equal row and column layouts"
+        );
+        Ok(())
+    }
+
+    /// The diagonal as a vector. The matrix must be square.
+    #[track_caller]
+    pub fn diagonal(&self) -> Result<Vector<T>> {
+        self.check_square()?;
+        let mut d = Vector::new(&self.rows);
+        for (di, pos) in d
+            .as_mut_slice()
+            .iter_mut()
+            .zip(self.diag.diagonal_positions())
+        {
+            *di = pos.map_or(T::zero(), |k| self.diag.values()[k]);
+        }
+        Ok(d)
+    }
+
+    /// Multiplies all entries by `a`.
+    pub fn scale(&mut self, a: T) {
+        self.diag.values_mut().iter_mut().for_each(|v| *v *= a);
+        self.offd.values_mut().iter_mut().for_each(|v| *v *= a);
+        self.state += 1;
+    }
+
+    /// Adds `a` to every diagonal entry. Every row must store its diagonal entry.
+    #[track_caller]
+    pub fn shift(&mut self, a: T) -> Result<()> {
+        self.check_square()?;
+        let positions = self.diag.diagonal_positions();
+        if let Some(i) = positions.iter().position(Option::is_none) {
+            oxpetsc_core::bail!(
+                ArgWrong,
+                "row {} stores no diagonal entry",
+                self.rows.start() + i as GlobalIndex
+            );
+        }
+        for k in positions.into_iter().flatten() {
+            self.diag.values_mut()[k] += a;
+        }
+        self.state += 1;
+        Ok(())
+    }
+
+    /// The Frobenius norm. Collective.
+    #[track_caller]
+    pub fn norm_frobenius(&self) -> Result<T::Real> {
+        let local: T::Real = self
+            .diag
+            .values()
+            .iter()
+            .chain(self.offd.values())
+            .map(|v| v.abs_sqr())
+            .sum();
+        Ok(self.comm().all_reduce(local, ReduceOp::Sum)?.sqrt())
+    }
+
+    /// A copy converted to another scalar type, with a new identifier.
+    pub fn cast<U: Scalar>(&self) -> CsrMat<U> {
+        CsrMat {
+            rows: self.rows.clone(),
+            cols: self.cols.clone(),
+            diag: self.diag.cast(),
+            offd: self.offd.cast(),
+            garray: self.garray.clone(),
+            sf: self.sf.clone(),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            state: 0,
+        }
+    }
+}
+
+impl<T: Scalar> Operator<T> for CsrMat<T> {
+    fn rows(&self) -> &Arc<Layout> {
+        &self.rows
+    }
+
+    fn cols(&self) -> &Arc<Layout> {
+        &self.cols
+    }
+
+    fn apply(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        self.mult(x, y)
+    }
+}
+
+/// Collects matrix entries on any process and assembles a [`CsrMat`].
+///
+/// Entries may belong to rows of other processes; [`MatBuilder::assemble`] sends them to their
+/// owners. No preallocation is needed.
+#[derive(Debug)]
+pub struct MatBuilder<T: Scalar> {
+    rows: Arc<Layout>,
+    cols: Arc<Layout>,
+    entries: Vec<(GlobalIndex, GlobalIndex, T)>,
+    inserted: bool,
+    added: bool,
+}
+
+impl<T: Scalar> MatBuilder<T> {
+    /// Starts a matrix with the given row and column layouts, on the same communicator.
+    #[track_caller]
+    pub fn new(rows: &Arc<Layout>, cols: &Arc<Layout>) -> Result<Self> {
+        ensure!(
+            rows.comm().is_same(cols.comm()),
+            Incompatible,
+            "row and column layouts must share a communicator"
+        );
+        Ok(MatBuilder {
+            rows: rows.clone(),
+            cols: cols.clone(),
+            entries: Vec::new(),
+            inserted: false,
+            added: false,
+        })
+    }
+
+    /// Starts a square matrix whose rows and columns share a layout.
+    pub fn square(layout: &Arc<Layout>) -> Self {
+        MatBuilder {
+            rows: layout.clone(),
+            cols: layout.clone(),
+            entries: Vec::new(),
+            inserted: false,
+            added: false,
+        }
+    }
+
+    #[track_caller]
+    fn push(
+        &mut self,
+        mode: InsertMode,
+        row: GlobalIndex,
+        col: GlobalIndex,
+        value: T,
+    ) -> Result<()> {
+        ensure!(
+            (0..self.rows.global_size()).contains(&row)
+                && (0..self.cols.global_size()).contains(&col),
+            OutOfRange,
+            "entry ({row}, {col}) is outside the {}x{} matrix",
+            self.rows.global_size(),
+            self.cols.global_size()
+        );
+        match mode {
+            InsertMode::Insert => self.inserted = true,
+            InsertMode::Add => self.added = true,
+        }
+        self.entries.push((row, col, value));
+        Ok(())
+    }
+
+    /// Adds `value` to entry `(row, col)`.
+    #[track_caller]
+    pub fn add(&mut self, row: GlobalIndex, col: GlobalIndex, value: T) -> Result<()> {
+        self.push(InsertMode::Add, row, col, value)
+    }
+
+    /// Sets entry `(row, col)`. If it is set more than once, the last value wins.
+    #[track_caller]
+    pub fn insert(&mut self, row: GlobalIndex, col: GlobalIndex, value: T) -> Result<()> {
+        self.push(InsertMode::Insert, row, col, value)
+    }
+
+    /// Adds or sets a dense block of entries, given row by row.
+    #[track_caller]
+    pub fn set_block(
+        &mut self,
+        mode: InsertMode,
+        rows: &[GlobalIndex],
+        cols: &[GlobalIndex],
+        values: &[T],
+    ) -> Result<()> {
+        ensure!(
+            values.len() == rows.len() * cols.len(),
+            Incompatible,
+            "a {}x{} block needs {} values, not {}",
+            rows.len(),
+            cols.len(),
+            rows.len() * cols.len(),
+            values.len()
+        );
+        for (i, &r) in rows.iter().enumerate() {
+            for (j, &c) in cols.iter().enumerate() {
+                self.push(mode, r, c, values[i * cols.len() + j])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends entries to the processes that own their rows and builds the matrix. Collective.
+    ///
+    /// All processes must use the same [`InsertMode`].
+    #[track_caller]
+    pub fn assemble(self) -> Result<CsrMat<T>> {
+        let _e = log_event!("MatAssembly");
+        let comm = self.rows.comm().clone();
+        let (size, rank) = (comm.size(), comm.rank());
+        let inserted = comm.all_reduce(self.inserted, ReduceOp::Or)?;
+        let added = comm.all_reduce(self.added, ReduceOp::Or)?;
+        ensure!(
+            !(inserted && added),
+            Incompatible,
+            "entries were both inserted and added; use one InsertMode on all processes"
+        );
+
+        let mut entries = Vec::with_capacity(self.entries.len());
+        let mut outgoing: Vec<Vec<(GlobalIndex, GlobalIndex, T)>> = vec![Vec::new(); size];
+        for e in self.entries {
+            match self.rows.owner(e.0) {
+                Some(r) if r == rank => entries.push(e),
+                Some(r) => outgoing[r].push(e),
+                None => unreachable!("push() checked the row"),
+            }
+        }
+        let counts: Vec<u64> = outgoing.iter().map(|o| o.len() as u64).collect();
+        let incoming = comm.all_to_all(&counts)?;
+        let recvs: Vec<(usize, usize)> = (0..size)
+            .filter(|&r| r != rank && incoming[r] > 0)
+            .map(|r| (r, incoming[r] as usize))
+            .collect();
+        let targets: Vec<usize> = (0..size).filter(|&r| !outgoing[r].is_empty()).collect();
+        let pick = |f: fn(&(GlobalIndex, GlobalIndex, T)) -> GlobalIndex| -> Vec<(usize, Vec<GlobalIndex>)> {
+            targets.iter().map(|&r| (r, outgoing[r].iter().map(f).collect())).collect()
+        };
+        let rows_in = comm.exchange(pick(|e| e.0), &recvs)?;
+        let cols_in = comm.exchange(pick(|e| e.1), &recvs)?;
+        let values: Vec<(usize, Vec<T>)> = targets
+            .iter()
+            .map(|&r| (r, outgoing[r].iter().map(|e| e.2).collect()))
+            .collect();
+        let values_in = comm.exchange(values, &recvs)?;
+        for ((r, c), v) in rows_in
+            .wait()?
+            .into_iter()
+            .zip(cols_in.wait()?)
+            .zip(values_in.wait()?)
+        {
+            entries.extend(r.into_iter().zip(c).zip(v).map(|((r, c), v)| (r, c, v)));
+        }
+
+        // A stable sort keeps the order in which values were given, so the last insert wins.
+        entries.sort_by_key(|e| (e.0, e.1));
+        let mut merged: Vec<(GlobalIndex, GlobalIndex, T)> = Vec::with_capacity(entries.len());
+        for (r, c, v) in entries {
+            match merged.last_mut() {
+                Some(last) if last.0 == r && last.1 == c => {
+                    if inserted {
+                        last.2 = v;
+                    } else {
+                        last.2 += v;
+                    }
+                }
+                _ => merged.push((r, c, v)),
+            }
+        }
+        build(self.rows, self.cols, merged)
+    }
+}
+
+/// Builds the matrix from this process's entries, sorted by row and column without duplicates.
+#[track_caller]
+fn build<T: Scalar>(
+    rows: Arc<Layout>,
+    cols: Arc<Layout>,
+    entries: Vec<(GlobalIndex, GlobalIndex, T)>,
+) -> Result<CsrMat<T>> {
+    let (rstart, nrows) = (rows.start(), rows.local_size());
+    let (cstart, cend, ncols) = (cols.start(), cols.end(), cols.local_size());
+    let mut garray: Vec<GlobalIndex> = entries
+        .iter()
+        .filter(|e| !(cstart..cend).contains(&e.1))
+        .map(|e| e.1)
+        .collect();
+    garray.sort_unstable();
+    garray.dedup();
+    let too_many = garray.len() > LocalIndex::MAX as usize;
+    rows.comm().all_ok(if too_many {
+        Err(oxpetsc_core::Error::new(
+            oxpetsc_core::ErrorKind::OutOfRange,
+            format!(
+                "{} off-process columns exceed the local index limit",
+                garray.len()
+            ),
+        ))
+    } else {
+        Ok(())
+    })?;
+
+    let (mut drow, mut dcol, mut dval) = (vec![0; nrows + 1], Vec::new(), Vec::new());
+    let (mut orow, mut ocol, mut oval) = (vec![0; nrows + 1], Vec::new(), Vec::new());
+    for (r, c, v) in entries {
+        let i = (r - rstart) as usize;
+        if (cstart..cend).contains(&c) {
+            drow[i + 1] += 1;
+            dcol.push((c - cstart) as LocalIndex);
+            dval.push(v);
+        } else {
+            orow[i + 1] += 1;
+            ocol.push(
+                garray
+                    .binary_search(&c)
+                    .expect("garray holds every off-process column") as LocalIndex,
+            );
+            oval.push(v);
+        }
+    }
+    for i in 0..nrows {
+        drow[i + 1] += drow[i];
+        orow[i + 1] += orow[i];
+    }
+    let sf = Sf::from_global_indices(&cols, &garray)?;
+    Ok(CsrMat {
+        diag: Csr::from_parts(nrows, ncols, drow, dcol, dval),
+        offd: Csr::from_parts(nrows, garray.len(), orow, ocol, oval),
+        rows,
+        cols,
+        garray,
+        sf: Arc::new(sf),
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        state: 0,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxpetsc_core::{Comm, ErrorKind};
+
+    fn layout(n: GlobalIndex) -> Arc<Layout> {
+        Layout::from_global(&Comm::serial(), n).unwrap()
+    }
+
+    #[test]
+    fn assemble_and_multiply() -> Result<()> {
+        let l = layout(3);
+        let mut b = MatBuilder::square(&l);
+        for i in 0..3 {
+            b.add(i, i, 2.0)?;
+            if i > 0 {
+                b.add(i, i - 1, -1.0)?;
+            }
+        }
+        b.add(0, 0, 1.0)?;
+        let a = b.assemble()?;
+        assert_eq!(a.row(0), [(0, 3.0)]);
+        assert_eq!(a.row(2), [(1, -1.0), (2, 2.0)]);
+        assert_eq!(a.local_nnz(), 5);
+        let x = Vector::from_vec(&l, vec![1.0, 2.0, 3.0])?;
+        let mut y = x.duplicate();
+        a.mult(&x, &mut y)?;
+        assert_eq!(y.as_slice(), [3.0, 3.0, 4.0]);
+        assert_eq!(a.diagonal()?.as_slice(), [3.0, 2.0, 2.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn insert_last_wins_and_state_changes() -> Result<()> {
+        let l = layout(2);
+        let mut b = MatBuilder::square(&l);
+        b.insert(1, 1, 5.0)?;
+        b.insert(0, 0, 1.0)?;
+        b.insert(1, 1, 7.0)?;
+        let mut a = b.assemble()?;
+        assert_eq!(a.row(1), [(1, 7.0)]);
+        let state = a.state();
+        a.shift(1.0)?;
+        a.scale(2.0);
+        assert_eq!(a.row(1), [(1, 16.0)]);
+        assert!(a.state() > state);
+        let single = a.cast::<f32>();
+        assert_ne!(single.id(), a.id());
+        assert_eq!(single.row(0), [(0, 4.0_f32)]);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_use() -> Result<()> {
+        let l = layout(2);
+        let mut b = MatBuilder::<f64>::square(&l);
+        assert_eq!(b.add(2, 0, 1.0).unwrap_err().kind(), ErrorKind::OutOfRange);
+        b.add(0, 0, 1.0)?;
+        b.insert(1, 1, 1.0)?;
+        assert_eq!(b.assemble().unwrap_err().kind(), ErrorKind::Incompatible);
+        let mut b = MatBuilder::<f64>::square(&l);
+        b.add(0, 1, 1.0)?;
+        let mut a = b.assemble()?;
+        assert_eq!(a.shift(1.0).unwrap_err().kind(), ErrorKind::ArgWrong);
+        Ok(())
+    }
+}

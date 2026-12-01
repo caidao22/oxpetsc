@@ -186,6 +186,9 @@ name = "oxpetsc"
 version = "0.1.0"
 dependencies = [
  "oxpetsc-core",
+ "oxpetsc-ksp",
+ "oxpetsc-mat",
+ "oxpetsc-vec",
 ]
 
 [[package]]
@@ -197,11 +200,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxpetsc-ksp"
+version = "0.1.0"
+dependencies = [
+ "oxpetsc-core",
+ "oxpetsc-mat",
+ "oxpetsc-vec",
+]
+
+[[package]]
+name = "oxpetsc-mat"
+version = "0.1.0"
+dependencies = [
+ "oxpetsc-core",
+ "oxpetsc-vec",
+]
+
+[[package]]
 name = "oxpetsc-mpitest"
 version = "0.1.0"
 dependencies = [
  "num-complex",
  "oxpetsc",
+]
+
+[[package]]
+name = "oxpetsc-vec"
+version = "0.1.0"
+dependencies = [
+ "oxpetsc-core",
 ]
 
 [[package]]

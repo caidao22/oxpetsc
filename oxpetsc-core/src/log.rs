@@ -106,6 +106,21 @@ impl Event {
     }
 }
 
+/// Starts timing an event registered once, on first use, under the given name.
+///
+/// ```
+/// let _timing = oxpetsc_core::log_event!("VecDot");
+/// ```
+#[macro_export]
+macro_rules! log_event {
+    ($name:literal) => {{
+        static EVENT: ::std::sync::OnceLock<$crate::log::Event> = ::std::sync::OnceLock::new();
+        EVENT
+            .get_or_init(|| $crate::log::Event::register($name))
+            .begin()
+    }};
+}
+
 /// Stops timing its event when dropped.
 #[must_use = "the event stops timing when the guard drops"]
 pub struct EventGuard(Option<usize>);

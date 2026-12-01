@@ -151,6 +151,23 @@ The crates follow PETSc's package layers. A crate depends only on the crates bel
 | M3 | time integrators with adjoints, GAMG or hypre, MUMPS | a TS adjoint tutorial matches C PETSc |
 | M4 | unstructured meshes (like DMPlex), TAO | to be planned after M3 |
 
+### M1 results
+
+- `make compare` builds PETSc's `ex2.c` against a PETSc installation and runs it beside the
+  oxpetsc port. Over 117 configurations (CG and GMRES; no preconditioner, Jacobi, ILU(0), and
+  block Jacobi; three grids; 1, 2, and 4 processes), iteration counts are equal and error norms
+  agree to the printed six digits, with at most a difference in the last one. Residual histories
+  agree to about 1e-11 relative.
+- The comparison runs both programs and compares their output, so M1 needs no C bindings.
+- A single-precision preconditioner inside a double-precision solve gives the same iteration
+  counts on ex2. Because rounding makes the preconditioner nonlinear, left-preconditioned GMRES
+  and CG then reach an error floor of a few single-precision ulps of the solution. Flexible
+  GMRES removes the floor and is planned for M2.
+- Timing against C PETSc waits for an optimized PETSc build.
+- Not yet done from sections 8 and 9: a storage type behind `Vector`, dense matrices, and
+  monitors and convergence tests as closures. `Ksp` has a fixed monitor and the PETSc default
+  test.
+
 ## 13. Decisions
 
 1. **Decided: stable core, nightly optional.** Everything builds on stable Rust. Cargo features

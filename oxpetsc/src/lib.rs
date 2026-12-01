@@ -3,3 +3,6 @@
 //! This crate re-exports the oxpetsc crates. The design is in `docs/design.md` in the repository.
 
 pub use oxpetsc_core::*;
+pub use oxpetsc_ksp::*;
+pub use oxpetsc_mat::*;
+pub use oxpetsc_vec::*;

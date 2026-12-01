@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["oxpetsc-core", "oxpetsc", "oxpetsc-mpitest"]
+members = ["oxpetsc-core", "oxpetsc-vec", "oxpetsc-mat", "oxpetsc-ksp", "oxpetsc", "oxpetsc-mpitest"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,9 @@ publish = false
 [workspace.dependencies]
 oxpetsc = { path = "oxpetsc", default-features = false }
 oxpetsc-core = { path = "oxpetsc-core", default-features = false }
+oxpetsc-vec = { path = "oxpetsc-vec", default-features = false }
+oxpetsc-mat = { path = "oxpetsc-mat", default-features = false }
+oxpetsc-ksp = { path = "oxpetsc-ksp", default-features = false }
 mpi-sys = "0.2.4"
 num-complex = "0.4"
 
