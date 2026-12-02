@@ -170,8 +170,11 @@ The crates follow PETSc's package layers. A crate depends only on the crates bel
 - oxpetsc is faster in the ILU(0) solves (0.84 to 0.92 of the C time) and in VecMDot against
   PETSc's own loops (0.67 to 0.99). It is slower than OpenBLAS in VecNorm (1.17 to 1.32 at
   1000x1000) and in VecMDot through gemv (1.05 to 1.14). The matrix product is up to 9 percent
-  slower on 2 and 4 processes. Assembly takes more page faults than in PETSc, so a single CG solve
-  on 1000x1000 takes up to 1.14 of the C total time with an equal solve time.
+  slower on 2 and 4 processes. More partial-sum lanes or AVX-512 code do not close the gap to
+  OpenBLAS. The gap remains on 32 MB vectors, which both read from memory.
+- Assembly buckets entries by row and sorts each row, and skips the bucket copy when entries come
+  in row order. It sizes the CSR arrays exactly. On 1000x1000 it takes 0.06 s instead of 0.30 s,
+  and the total time of ex2 is 0.98 to 1.02 of the C time on 1, 2, and 4 processes.
 - CG computes `w = A p` into `z`, as PETSc does. With four work vectors instead of three, the
   4-process run had 6 times more last-level cache store misses and was 15 percent slower.
 - `Ksp` keeps its work vectors across solves. The first solve still takes the page faults of

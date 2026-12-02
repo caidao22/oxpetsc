@@ -346,15 +346,17 @@ impl<T: Scalar> MatBuilder<T> {
             "entries were both inserted and added; use one InsertMode on all processes"
         );
 
-        let mut entries = Vec::with_capacity(self.entries.len());
+        let local_rows = self.rows.start()..self.rows.end();
+        let mut entries = self.entries;
         let mut outgoing: Vec<Vec<(GlobalIndex, GlobalIndex, T)>> = vec![Vec::new(); size];
-        for e in self.entries {
-            match self.rows.owner(e.0) {
-                Some(r) if r == rank => entries.push(e),
-                Some(r) => outgoing[r].push(e),
-                None => unreachable!("push() checked the row"),
+        entries.retain(|e| {
+            if local_rows.contains(&e.0) {
+                return true;
             }
-        }
+            let owner = self.rows.owner(e.0).expect("push() checked the row");
+            outgoing[owner].push(*e);
+            false
+        });
         let counts: Vec<u64> = outgoing.iter().map(|o| o.len() as u64).collect();
         let incoming = comm.all_to_all(&counts)?;
         let recvs: Vec<(usize, usize)> = (0..size)
@@ -381,39 +383,98 @@ impl<T: Scalar> MatBuilder<T> {
             entries.extend(r.into_iter().zip(c).zip(v).map(|((r, c), v)| (r, c, v)));
         }
 
-        // A stable sort keeps the order in which values were given, so the last insert wins.
-        entries.sort_by_key(|e| (e.0, e.1));
-        let mut merged: Vec<(GlobalIndex, GlobalIndex, T)> = Vec::with_capacity(entries.len());
-        for (r, c, v) in entries {
-            match merged.last_mut() {
-                Some(last) if last.0 == r && last.1 == c => {
-                    if inserted {
-                        last.2 = v;
-                    } else {
-                        last.2 += v;
-                    }
-                }
-                _ => merged.push((r, c, v)),
-            }
+        let (rstart, nrows) = (local_rows.start, self.rows.local_size());
+        let mut ptr = vec![0; nrows + 1];
+        for e in &entries {
+            ptr[(e.0 - rstart) as usize + 1] += 1;
         }
-        build(self.rows, self.cols, merged)
+        for i in 0..nrows {
+            ptr[i + 1] += ptr[i];
+        }
+        let combine = |last: &mut T, v: T| {
+            if inserted {
+                *last = v;
+            } else {
+                *last += v;
+            }
+        };
+        if entries.is_sorted_by_key(|e| e.0) {
+            let len = merge_rows(
+                &mut ptr,
+                &mut entries,
+                |e| e.1,
+                |a, b| combine(&mut a.2, b.2),
+            );
+            entries.truncate(len);
+            return build(self.rows, self.cols, &ptr, &entries, |e| (e.1, e.2));
+        }
+        // A stable bucket sort by row keeps the order in which values were given.
+        let mut next = ptr.clone();
+        let mut sorted = vec![(0, T::zero()); entries.len()];
+        for (r, c, v) in entries {
+            let slot = &mut next[(r - rstart) as usize];
+            sorted[*slot] = (c, v);
+            *slot += 1;
+        }
+        drop(next);
+        let len = merge_rows(
+            &mut ptr,
+            &mut sorted,
+            |e| e.0,
+            |a, b| combine(&mut a.1, b.1),
+        );
+        sorted.truncate(len);
+        build(self.rows, self.cols, &ptr, &sorted, |&e| e)
     }
 }
 
-/// Builds the matrix from this process's entries, sorted by row and column without duplicates.
+/// Sorts each row `entries[ptr[i]..ptr[i + 1]]` by column and merges entries of equal columns with
+/// `combine`, in place. The sort is stable, so entries combine in the order given. Updates `ptr`
+/// and returns the number of entries kept.
+fn merge_rows<E: Copy>(
+    ptr: &mut [usize],
+    entries: &mut [E],
+    col: impl Fn(&E) -> GlobalIndex,
+    combine: impl Fn(&mut E, &E),
+) -> usize {
+    let (mut start, mut write) = (0, 0);
+    for i in 0..ptr.len() - 1 {
+        let end = ptr[i + 1];
+        entries[start..end].sort_by_key(&col);
+        for k in start..end {
+            let e = entries[k];
+            if write > ptr[i] && col(&entries[write - 1]) == col(&e) {
+                combine(&mut entries[write - 1], &e);
+            } else {
+                entries[write] = e;
+                write += 1;
+            }
+        }
+        ptr[i + 1] = write;
+        start = end;
+    }
+    write
+}
+
+/// Builds the matrix from this process's rows: row `i` holds `entries[ptr[i]..ptr[i + 1]]`, which
+/// `get` maps to global column and value, sorted by column without duplicates.
 #[track_caller]
-fn build<T: Scalar>(
+fn build<T: Scalar, E>(
     rows: Arc<Layout>,
     cols: Arc<Layout>,
-    entries: Vec<(GlobalIndex, GlobalIndex, T)>,
+    ptr: &[usize],
+    entries: &[E],
+    get: impl Fn(&E) -> (GlobalIndex, T),
 ) -> Result<CsrMat<T>> {
-    let (rstart, nrows) = (rows.start(), rows.local_size());
+    let nrows = rows.local_size();
     let (cstart, cend, ncols) = (cols.start(), cols.end(), cols.local_size());
+    let owned = |c: &GlobalIndex| (cstart..cend).contains(c);
     let mut garray: Vec<GlobalIndex> = entries
         .iter()
-        .filter(|e| !(cstart..cend).contains(&e.1))
-        .map(|e| e.1)
+        .map(|e| get(e).0)
+        .filter(|c| !owned(c))
         .collect();
+    let noffd = garray.len();
     garray.sort_unstable();
     garray.dedup();
     let too_many = garray.len() > LocalIndex::MAX as usize;
@@ -429,27 +490,37 @@ fn build<T: Scalar>(
         Ok(())
     })?;
 
-    let (mut drow, mut dcol, mut dval) = (vec![0; nrows + 1], Vec::new(), Vec::new());
-    let (mut orow, mut ocol, mut oval) = (vec![0; nrows + 1], Vec::new(), Vec::new());
-    for (r, c, v) in entries {
-        let i = (r - rstart) as usize;
-        if (cstart..cend).contains(&c) {
-            drow[i + 1] += 1;
-            dcol.push((c - cstart) as LocalIndex);
-            dval.push(v);
-        } else {
-            orow[i + 1] += 1;
-            ocol.push(
-                garray
-                    .binary_search(&c)
-                    .expect("garray holds every off-process column") as LocalIndex,
-            );
-            oval.push(v);
+    let ndiag = entries.len() - noffd;
+    let (mut drow, mut dcol, mut dval) = (
+        Vec::with_capacity(nrows + 1),
+        Vec::with_capacity(ndiag),
+        Vec::with_capacity(ndiag),
+    );
+    let (mut orow, mut ocol, mut oval) = (
+        Vec::with_capacity(nrows + 1),
+        Vec::with_capacity(noffd),
+        Vec::with_capacity(noffd),
+    );
+    drow.push(0);
+    orow.push(0);
+    for w in ptr.windows(2) {
+        for e in &entries[w[0]..w[1]] {
+            let (c, v) = get(e);
+            if owned(&c) {
+                dcol.push((c - cstart) as LocalIndex);
+                dval.push(v);
+            } else {
+                ocol.push(
+                    garray
+                        .binary_search(&c)
+                        .expect("garray holds every off-process column")
+                        as LocalIndex,
+                );
+                oval.push(v);
+            }
         }
-    }
-    for i in 0..nrows {
-        drow[i + 1] += drow[i];
-        orow[i + 1] += orow[i];
+        drow.push(dcol.len());
+        orow.push(ocol.len());
     }
     let sf = Sf::from_global_indices(&cols, &garray)?;
     let offd_rows = (0..nrows).filter(|&i| orow[i] < orow[i + 1]).collect();
@@ -495,6 +566,21 @@ mod tests {
         a.mult(&x, &mut y)?;
         assert_eq!(y.as_slice(), [3.0, 3.0, 4.0]);
         assert_eq!(a.diagonal()?.as_slice(), [3.0, 2.0, 2.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn row_ordered_entries_merge_in_place() -> Result<()> {
+        let l = layout(3);
+        for (mode, expected) in [(InsertMode::Add, 9.0), (InsertMode::Insert, 5.0)] {
+            let mut b = MatBuilder::square(&l);
+            b.set_block(mode, &[0], &[2, 0, 2], &[4.0, 1.0, 5.0])?;
+            b.set_block(mode, &[2], &[1, 2], &[6.0, 7.0])?;
+            let a = b.assemble()?;
+            assert_eq!(a.row(0), [(0, 1.0), (2, expected)]);
+            assert!(a.row(1).is_empty());
+            assert_eq!(a.row(2), [(1, 6.0), (2, 7.0)]);
+        }
         Ok(())
     }
 
