@@ -1,6 +1,6 @@
 //! Preconditioned conjugate gradients, as PETSc's `KSPCG` with the preconditioned norm.
 
-use crate::ksp::{Context, re};
+use crate::ksp::{Context, re, work};
 use crate::{ConvergedReason, SolveInfo};
 use oxpetsc_core::{RealScalar, Result, Scalar};
 use oxpetsc_vec::{NormType, Vector};
@@ -17,20 +17,18 @@ fn sign(x: f64) -> f64 {
 
 pub(crate) fn solve<T: Scalar>(
     ctx: &mut Context<T>,
+    pool: &mut Vec<Vector<T>>,
     b: &Vector<T>,
     x: &mut Vector<T>,
 ) -> Result<SolveInfo> {
-    let mut r = b.duplicate();
+    let [r, z, p] = work(pool, b);
     if ctx.guess_zero {
         r.copy_from(b)?;
     } else {
-        ctx.op.apply(x, &mut r)?;
+        ctx.op.apply(x, r)?;
         r.aypx(-T::one(), b)?;
     }
-    let mut z = b.duplicate();
-    let mut p = b.duplicate();
-    let mut w = b.duplicate();
-    ctx.pc.apply(&r, &mut z)?;
+    ctx.pc.apply(r, z)?;
     let mut dp = z.norm(NormType::Two)?.to_f64();
     ctx.monitor(0, dp);
     let done = |reason, iterations, residual_norm| {
@@ -43,7 +41,7 @@ pub(crate) fn solve<T: Scalar>(
     if let Some(reason) = ctx.test(0, dp) {
         return done(reason, 0, dp);
     }
-    let mut beta = z.dot(&r)?;
+    let mut beta = z.dot(r)?;
     let mut beta_old = T::one();
     let mut dpi = T::zero();
     let mut i = 0;
@@ -55,13 +53,15 @@ pub(crate) fn solve<T: Scalar>(
             return done(ConvergedReason::DivergedIndefinitePc, i, dp);
         }
         if i == 0 {
-            p.copy_from(&z)?;
+            p.copy_from(z)?;
         } else {
-            p.aypx(beta / beta_old, &z)?;
+            p.aypx(beta / beta_old, z)?;
         }
         let dpi_old = dpi;
-        ctx.op.apply(&p, &mut w)?;
-        dpi = p.dot(&w)?;
+        // w = A p goes into z, which is free until the next preconditioner apply, as in PETSc.
+        let w = &mut *z;
+        ctx.op.apply(p, w)?;
+        dpi = p.dot(w)?;
         beta_old = beta;
         let mut reason = None;
         let a = if dpi == T::zero() || (i > 0 && sign(re(dpi)) * sign(re(dpi_old)) < 0.0) {
@@ -70,15 +70,15 @@ pub(crate) fn solve<T: Scalar>(
         } else {
             beta / dpi
         };
-        x.axpy(a, &p)?;
-        r.axpy(-a, &w)?;
-        ctx.pc.apply(&r, &mut z)?;
+        x.axpy(a, p)?;
+        r.axpy(-a, w)?;
+        ctx.pc.apply(r, z)?;
         dp = z.norm(NormType::Two)?.to_f64();
         ctx.monitor(i + 1, dp);
         if let Some(reason) = reason.or_else(|| ctx.test(i + 1, dp)) {
             return done(reason, i + 1, dp);
         }
-        beta = z.dot(&r)?;
+        beta = z.dot(r)?;
         i += 1;
     }
     done(ConvergedReason::DivergedIts, i, dp)

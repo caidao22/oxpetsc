@@ -159,23 +159,32 @@ impl<T: Scalar> Csr<T> {
     }
 
     pub(crate) fn mult_unchecked(&self, x: &[T], y: &mut [T]) {
-        for (i, yi) in y.iter_mut().enumerate() {
-            *yi = self.row_dot(i, x);
+        for (yi, w) in y.iter_mut().zip(self.rowptr.windows(2)) {
+            *yi = self.dot(w[0], w[1], x);
         }
     }
 
     pub(crate) fn mult_add_unchecked(&self, x: &[T], y: &mut [T]) {
-        for (i, yi) in y.iter_mut().enumerate() {
-            *yi += self.row_dot(i, x);
+        for (yi, w) in y.iter_mut().zip(self.rowptr.windows(2)) {
+            *yi += self.dot(w[0], w[1], x);
         }
     }
 
-    fn row_dot(&self, i: usize, x: &[T]) -> T {
-        let (cols, values) = self.row(i);
-        cols.iter()
-            .zip(values)
-            .map(|(&c, &v)| v * x[c as usize])
-            .sum()
+    /// `y[i] += (A x)[i]` for the given rows only.
+    pub(crate) fn mult_add_rows_unchecked(&self, rows: &[usize], x: &[T], y: &mut [T]) {
+        for &i in rows {
+            y[i] += self.dot(self.rowptr[i], self.rowptr[i + 1], x);
+        }
+    }
+
+    /// The product of the entries `start..end` with `x`.
+    #[inline(always)]
+    fn dot(&self, start: usize, end: usize, x: &[T]) -> T {
+        let mut sum = T::zero();
+        for (&c, &v) in self.cols[start..end].iter().zip(&self.values[start..end]) {
+            sum += v * x[c as usize];
+        }
+        sum
     }
 
     /// A copy converted to another scalar type.

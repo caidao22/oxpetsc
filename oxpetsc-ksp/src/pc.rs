@@ -222,22 +222,59 @@ impl<T: Scalar> LocalPc<T> for Jacobi<T> {
 /// [`ZeroPivot`](oxpetsc_core::ErrorKind::ZeroPivot).
 #[derive(Clone, Debug)]
 pub struct Ilu0<T> {
-    rowptr: Vec<usize>,
-    cols: Vec<LocalIndex>,
-    diag: Vec<usize>,
-    // Strictly lower part of L (unit diagonal) and strictly upper part of U.
-    values: Vec<T>,
+    // Strictly lower part of L, which has a unit diagonal.
+    lower: Rows<T>,
+    // Strictly upper part of U, rows in reverse order so the backward solve reads forward.
+    upper: Rows<T>,
+    // Inverse diagonal of U, in reverse order.
     inverse_diag: Vec<T>,
+}
+
+/// Rows of a sparse matrix in compressed form.
+#[derive(Clone, Debug, Default)]
+struct Rows<T> {
+    ptr: Vec<usize>,
+    cols: Vec<LocalIndex>,
+    values: Vec<T>,
+}
+
+impl<T: Scalar> Rows<T> {
+    fn new(n: usize) -> Self {
+        Rows {
+            ptr: Vec::with_capacity(n + 1),
+            cols: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, cols: &[LocalIndex], values: &[T]) {
+        if self.ptr.is_empty() {
+            self.ptr.push(0);
+        }
+        self.cols.extend_from_slice(cols);
+        self.values.extend_from_slice(values);
+        self.ptr.push(self.cols.len());
+    }
+
+    /// `s - (row k) . y`, where `y[near] = value`, given in a register to save a reload of the
+    /// value just computed. The terms are subtracted in column order.
+    #[inline(always)]
+    fn minus_dot(&self, k: usize, mut s: T, y: &[T], near: usize, value: T) -> T {
+        let range = self.ptr[k]..self.ptr[k + 1];
+        for (&c, &v) in self.cols[range.clone()].iter().zip(&self.values[range]) {
+            let c = c as usize;
+            s -= v * if c == near { value } else { y[c] };
+        }
+        s
+    }
 }
 
 impl<T: Scalar> Ilu0<T> {
     /// Creates a preconditioner to set up.
     pub fn new() -> Self {
         Ilu0 {
-            rowptr: Vec::new(),
-            cols: Vec::new(),
-            diag: Vec::new(),
-            values: Vec::new(),
+            lower: Rows::new(0),
+            upper: Rows::new(0),
             inverse_diag: Vec::new(),
         }
     }
@@ -300,33 +337,37 @@ impl<T: Scalar> LocalPc<T> for Ilu0<T> {
                 position[cols[k] as usize] = usize::MAX;
             }
         }
+        let (mut lower, mut upper) = (Rows::new(n), Rows::new(n));
+        for i in 0..n {
+            let range = rowptr[i]..diag[i];
+            lower.push(&cols[range.clone()], &v[range]);
+        }
+        for i in (0..n).rev() {
+            let range = diag[i] + 1..rowptr[i + 1];
+            upper.push(&cols[range.clone()], &v[range]);
+        }
+        inverse_diag.reverse();
         *self = Ilu0 {
-            rowptr: rowptr.to_vec(),
-            cols: cols.to_vec(),
-            diag,
-            values: v,
+            lower,
+            upper,
             inverse_diag,
         };
         Ok(())
     }
 
     fn apply(&self, x: &[T], y: &mut [T]) {
-        let n = self.diag.len();
+        let n = self.inverse_diag.len();
+        let mut last = T::zero();
         for i in 0..n {
-            let mut s = x[i];
-            for k in self.rowptr[i]..self.diag[i] {
-                s -= self.values[k] * y[self.cols[k] as usize];
-            }
-            y[i] = s;
+            last = self.lower.minus_dot(i, x[i], y, i.wrapping_sub(1), last);
+            y[i] = last;
         }
-        for i in (0..n).rev() {
-            let mut s = y[i];
-            for k in self.diag[i] + 1..self.rowptr[i + 1] {
-                s -= self.values[k] * y[self.cols[k] as usize];
-            }
-            y[i] = s * self.inverse_diag[i];
+        for (k, &d) in self.inverse_diag.iter().enumerate() {
+            let i = n - 1 - k;
+            last = self.upper.minus_dot(k, y[i], y, i + 1, last) * d;
+            y[i] = last;
         }
-        log::add_flops((2 * self.values.len()).saturating_sub(n) as f64);
+        log::add_flops((2 * (self.lower.cols.len() + self.upper.cols.len()) + n) as f64);
     }
 }
 

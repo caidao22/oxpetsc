@@ -25,6 +25,65 @@ pub struct Vector<T: Scalar> {
     data: Vec<T>,
 }
 
+/// Partial sums per SIMD lane, so the compiler can vectorize reductions without reordering
+/// floating-point additions itself.
+const LANES: usize = 8;
+
+/// The products `sum_i x[i] conj(y[i])` for `N` vectors in one pass over `x`.
+fn dots<T: Scalar, const N: usize>(x: &[T], ys: [&[T]; N]) -> [T; N] {
+    assert!(ys.iter().all(|y| y.len() == x.len()));
+    let mut acc = [[T::zero(); LANES]; N];
+    let body = x.len() - x.len() % LANES;
+    for i in (0..body).step_by(LANES) {
+        let c = &x[i..i + LANES];
+        for (a, y) in acc.iter_mut().zip(&ys) {
+            let y = &y[i..i + LANES];
+            for l in 0..LANES {
+                a[l] += c[l] * y[l].conj();
+            }
+        }
+    }
+    let mut sums = [T::zero(); N];
+    for ((s, a), y) in sums.iter_mut().zip(&acc).zip(&ys) {
+        *s = lanes_sum(a);
+        for i in body..x.len() {
+            *s += x[i] * y[i].conj();
+        }
+    }
+    sums
+}
+
+/// `sum_i |x[i]|^2`, with partial sums per lane as [`dots`].
+fn sum_sqr<T: Scalar>(x: &[T]) -> T::Real {
+    let mut acc = [<T::Real as Scalar>::zero(); LANES];
+    let chunks = x.chunks_exact(LANES);
+    let rest = chunks.remainder();
+    for c in chunks {
+        for l in 0..LANES {
+            acc[l] += c[l].abs_sqr();
+        }
+    }
+    let mut s = lanes_sum(&acc);
+    for v in rest {
+        s += v.abs_sqr();
+    }
+    s
+}
+
+/// Pairwise sum of the lanes.
+fn lanes_sum<T: Scalar>(a: &[T; LANES]) -> T {
+    let mut v = *a;
+    let mut w = LANES;
+    while w > 1 {
+        w /= 2;
+        for l in 0..w {
+            let u = v[l + w];
+            v[l] += u;
+        }
+    }
+    v[0]
+}
+
 fn flops(n: usize) {
     log::add_flops(n as f64);
 }
@@ -182,11 +241,37 @@ impl<T: Scalar> Vector<T> {
             self.check(x)?;
         }
         let _e = log_event!("VecMAXPY");
-        for (&a, x) in alphas.iter().zip(xs) {
-            self.data
-                .iter_mut()
-                .zip(&x.data)
-                .for_each(|(s, &xi)| *s += a * xi);
+        // As in PETSc, the first len % 4 vectors go in one pass, then four per pass.
+        let split = xs.len() % 4;
+        let groups = std::iter::once((&alphas[..split], &xs[..split]))
+            .chain(alphas[split..].chunks(4).zip(xs[split..].chunks(4)));
+        let d = &mut self.data;
+        for group in groups {
+            match group {
+                ([], []) => {}
+                (&[a], [x]) => {
+                    for (s, &x) in d.iter_mut().zip(&x.data) {
+                        *s += a * x;
+                    }
+                }
+                (&[a, b], [x, y]) => {
+                    for ((s, &x), &y) in d.iter_mut().zip(&x.data).zip(&y.data) {
+                        *s += a * x + b * y;
+                    }
+                }
+                (&[a, b, c], [x, y, z]) => {
+                    for (((s, &x), &y), &z) in d.iter_mut().zip(&x.data).zip(&y.data).zip(&z.data) {
+                        *s += a * x + b * y + c * z;
+                    }
+                }
+                (&[a, b, c, e], [x, y, z, w]) => {
+                    let it = d.iter_mut().zip(&x.data).zip(&y.data).zip(&z.data);
+                    for ((((s, &x), &y), &z), &w) in it.zip(&w.data) {
+                        *s += a * x + b * y + c * z + e * w;
+                    }
+                }
+                _ => unreachable!("groups hold at most four vectors"),
+            }
         }
         flops(2 * self.data.len() * xs.len());
         Ok(())
@@ -221,12 +306,7 @@ impl<T: Scalar> Vector<T> {
     pub fn dot(&self, y: &Vector<T>) -> Result<T> {
         self.check(y)?;
         let _e = log_event!("VecDot");
-        let local: T = self
-            .data
-            .iter()
-            .zip(&y.data)
-            .map(|(&a, &b)| a * b.conj())
-            .sum();
+        let [local] = dots(&self.data, [&y.data]);
         flops((2 * self.data.len()).saturating_sub(1));
         self.comm().all_reduce(local, ReduceOp::Sum)
     }
@@ -238,16 +318,17 @@ impl<T: Scalar> Vector<T> {
             self.check(y)?;
         }
         let _e = log_event!("VecMDot");
-        let mut local: Vec<T> = ys
-            .iter()
-            .map(|y| {
-                self.data
-                    .iter()
-                    .zip(&y.data)
-                    .map(|(&a, &b)| a * b.conj())
-                    .sum()
-            })
-            .collect();
+        let mut local = Vec::with_capacity(ys.len());
+        for group in ys.chunks(4) {
+            let x = &self.data;
+            match group {
+                [a] => local.extend(dots(x, [&a.data])),
+                [a, b] => local.extend(dots(x, [&a.data, &b.data])),
+                [a, b, c] => local.extend(dots(x, [&a.data, &b.data, &c.data])),
+                [a, b, c, d] => local.extend(dots(x, [&a.data, &b.data, &c.data, &d.data])),
+                _ => unreachable!("chunks hold one to four vectors"),
+            }
+        }
         flops((2 * self.data.len()).saturating_sub(1) * ys.len());
         self.comm().all_reduce_in_place(&mut local, ReduceOp::Sum)?;
         Ok(local)
@@ -266,7 +347,7 @@ impl<T: Scalar> Vector<T> {
                 comm.all_reduce(local, ReduceOp::Sum)
             }
             NormType::Two => {
-                let local: T::Real = self.data.iter().map(|v| v.abs_sqr()).sum();
+                let local = sum_sqr(&self.data);
                 flops(2 * self.data.len());
                 Ok(comm.all_reduce(local, ReduceOp::Sum)?.sqrt())
             }

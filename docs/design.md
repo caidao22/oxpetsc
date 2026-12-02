@@ -163,7 +163,24 @@ The crates follow PETSc's package layers. A crate depends only on the crates bel
   counts on ex2. Because rounding makes the preconditioner nonlinear, left-preconditioned GMRES
   and CG then reach an error floor of a few single-precision ulps of the solution. Flexible
   GMRES removes the floor and is planned for M2.
-- Timing against C PETSc waits for an optimized PETSc build.
+- `scripts/bench-ex2.py` times both versions of ex2 against PETSc built with `-O3` and OpenBLAS
+  0.3.20 (AVX-512 kernels, one thread). On 300x300 and 1000x1000 grids and 1, 2, and 4 processes,
+  the oxpetsc solve takes 0.94 to 1.05 of the C time. With PETSc's own loops in VecMDot
+  (`-vec_mdot_use_gemv 0`) the range is 0.82 to 1.03.
+- oxpetsc is faster in the ILU(0) solves (0.84 to 0.92 of the C time) and in VecMDot against
+  PETSc's own loops (0.67 to 0.99). It is slower than OpenBLAS in VecNorm (1.17 to 1.32 at
+  1000x1000) and in VecMDot through gemv (1.05 to 1.14). The matrix product is up to 9 percent
+  slower on 2 and 4 processes. Assembly takes more page faults than in PETSc, so a single CG solve
+  on 1000x1000 takes up to 1.14 of the C total time with an equal solve time.
+- CG computes `w = A p` into `z`, as PETSc does. With four work vectors instead of three, the
+  4-process run had 6 times more last-level cache store misses and was 15 percent slower.
+- `Ksp` keeps its work vectors across solves. The first solve still takes the page faults of
+  fresh memory inside its kernels.
+- Kernels that made this possible: skipping rows without off-process entries in the matrix
+  product; L and U stored apart, U in reverse order, and the last solved value kept in a register
+  in the ILU solves; four vectors per pass in VecMAXPY and VecMDot; partial sums per SIMD lane in
+  reductions, which lets the compiler vectorize them without fast-math. `-C target-cpu=native`
+  gave nothing at these sizes, which are bandwidth bound.
 - Not yet done from sections 8 and 9: a storage type behind `Vector`, dense matrices, and
   monitors and convergence tests as closures. `Ksp` has a fixed monitor and the PETSc default
   test.

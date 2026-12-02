@@ -110,6 +110,8 @@ pub struct Ksp<T: Scalar> {
     pc: Box<dyn Pc<T>>,
     pc_from_user: bool,
     pc_key: Option<(u64, u64)>,
+    // Work vectors, kept across solves with the same layout.
+    work: Vec<Vector<T>>,
 }
 
 impl<T: Scalar> Ksp<T> {
@@ -131,6 +133,7 @@ impl<T: Scalar> Ksp<T> {
             pc: Box::new(BlockPc::new(Box::new(Ilu0::new()))),
             pc_from_user: false,
             pc_key: None,
+            work: Vec::new(),
         }
     }
 
@@ -283,9 +286,16 @@ impl<T: Scalar> Ksp<T> {
             self.pc_key = Some(key);
         }
         let _e = log_event!("KSPSolve");
+        if self
+            .work
+            .first()
+            .is_some_and(|w| !w.layout().same(b.layout()))
+        {
+            self.work.clear();
+        }
         let initial_norm = if self.guess_nonzero {
-            let mut z = b.duplicate();
-            self.pc.apply(b, &mut z)?;
+            let [z] = work(&mut self.work, b);
+            self.pc.apply(b, z)?;
             Some(z.norm(NormType::Two)?.to_f64())
         } else {
             x.set(T::zero());
@@ -305,8 +315,8 @@ impl<T: Scalar> Ksp<T> {
             ttol: 0.0,
         };
         let info = match self.ksp_type {
-            KspType::Cg => cg::solve(&mut ctx, b, x)?,
-            KspType::Gmres => gmres::solve(&mut ctx, self.restart, b, x)?,
+            KspType::Cg => cg::solve(&mut ctx, &mut self.work, b, x)?,
+            KspType::Gmres => gmres::solve(&mut ctx, &mut self.work, self.restart, b, x)?,
         };
         if self.print_reason && self.comm.rank() == 0 {
             let solve = match self.prefix.trim_end_matches('_') {
@@ -401,6 +411,19 @@ impl<T: Scalar> Context<'_, T> {
         self.op.apply(x, t)?;
         self.pc.apply(t, y)
     }
+}
+
+/// The first `N` vectors of `pool`, created like `like` where missing.
+pub(crate) fn work<'a, T: Scalar, const N: usize>(
+    pool: &'a mut Vec<Vector<T>>,
+    like: &Vector<T>,
+) -> &'a mut [Vector<T>; N] {
+    while pool.len() < N {
+        pool.push(like.duplicate());
+    }
+    (&mut pool[..N])
+        .try_into()
+        .expect("the pool holds N vectors")
 }
 
 /// The real part as `f64`.

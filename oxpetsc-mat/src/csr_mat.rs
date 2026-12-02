@@ -29,6 +29,8 @@ pub struct CsrMat<T: Scalar> {
     cols: Arc<Layout>,
     diag: Csr<T>,
     offd: Csr<T>,
+    // The rows with off-diagonal entries.
+    offd_rows: Vec<usize>,
     garray: Vec<GlobalIndex>,
     sf: Arc<Sf>,
     id: u64,
@@ -124,7 +126,8 @@ impl<T: Scalar> CsrMat<T> {
         self.diag.mult_unchecked(x.as_slice(), y.as_mut_slice());
         let mut ghosts = vec![T::zero(); self.garray.len()];
         pending.end(&mut ghosts)?;
-        self.offd.mult_add_unchecked(&ghosts, y.as_mut_slice());
+        self.offd
+            .mult_add_rows_unchecked(&self.offd_rows, &ghosts, y.as_mut_slice());
         log::add_flops((2 * self.local_nnz()).saturating_sub(self.diag.nrows()) as f64);
         Ok(())
     }
@@ -200,6 +203,7 @@ impl<T: Scalar> CsrMat<T> {
             cols: self.cols.clone(),
             diag: self.diag.cast(),
             offd: self.offd.cast(),
+            offd_rows: self.offd_rows.clone(),
             garray: self.garray.clone(),
             sf: self.sf.clone(),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -448,9 +452,11 @@ fn build<T: Scalar>(
         orow[i + 1] += orow[i];
     }
     let sf = Sf::from_global_indices(&cols, &garray)?;
+    let offd_rows = (0..nrows).filter(|&i| orow[i] < orow[i + 1]).collect();
     Ok(CsrMat {
         diag: Csr::from_parts(nrows, ncols, drow, dcol, dval),
         offd: Csr::from_parts(nrows, garray.len(), orow, ocol, oval),
+        offd_rows,
         rows,
         cols,
         garray,

@@ -168,23 +168,42 @@ impl<T: Scalar> Gmres<T> {
 
 pub(crate) fn solve<T: Scalar>(
     ctx: &mut Context<T>,
+    pool: &mut Vec<Vector<T>>,
     restart: usize,
     b: &Vector<T>,
     x: &mut Vector<T>,
 ) -> Result<SolveInfo> {
+    // The pool holds temp, t, and the Krylov basis, which grows as needed.
+    let mut vv = std::mem::take(pool);
+    while vv.len() < 3 {
+        vv.push(b.duplicate());
+    }
+    let mut t = vv.remove(1);
+    let temp = vv.remove(0);
     let mut g = Gmres {
         restart,
-        vv: vec![b.duplicate()],
+        vv,
         hh: vec![T::zero(); (restart + 1) * restart],
         grs: vec![T::zero(); restart + 1],
         cc: vec![T::zero(); restart],
         ss: vec![T::zero(); restart],
-        temp: b.duplicate(),
+        temp,
         its: 0,
         rnorm: None,
         rnorm0: 0.0,
     };
-    let mut t = b.duplicate();
+    let result = iterate(ctx, &mut g, &mut t, b, x);
+    *pool = [g.temp, t].into_iter().chain(g.vv).collect();
+    result
+}
+
+fn iterate<T: Scalar>(
+    ctx: &mut Context<T>,
+    g: &mut Gmres<T>,
+    t: &mut Vector<T>,
+    b: &Vector<T>,
+    x: &mut Vector<T>,
+) -> Result<SolveInfo> {
     let mut guess_zero = ctx.guess_zero;
     let mut total = 0;
     loop {
@@ -193,7 +212,7 @@ pub(crate) fn solve<T: Scalar>(
         } else {
             ctx.op.apply(x, &mut g.temp)?;
             t.waxpy(-T::one(), &g.temp, b)?;
-            ctx.pc.apply(&t, &mut g.vv[0])?;
+            ctx.pc.apply(t, &mut g.vv[0])?;
         }
         let (reason, its) = g.cycle(ctx, x)?;
         total += its;
