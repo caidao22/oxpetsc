@@ -308,6 +308,12 @@ G1 and G2 come before M3.
 6. **Decided: GPU data has a single home.** No host mirror. Transfers are explicit and logged,
    synchronization is visible, and the execution context is passed explicitly. NVIDIA first,
    through `cudarc`. See section 15.
+7. **Decided: user GPU kernels in stable Rust compiled to PTX.** Pointwise residuals compile with
+   the `nvptx64-nvidia-cuda` target and loop over points in Rust. A short CUDA C entry point,
+   compiled by NVRTC, supplies what stable Rust lacks: the kernel ABI and libdevice math. It goes
+   away when `abi_ptx` and the NVPTX intrinsics are stable. Library kernels that need shared
+   memory or warp operations stay in CUDA C through NVRTC. Rust-CUDA is not planned: it pins a
+   nightly and LLVM 7, against decision 1. See section 15.
 
 ## 15. GPUs
 
@@ -382,10 +388,9 @@ vectors to the host at every evaluation, as `FormFunction` does in PETSc's CUDA 
 
 **Kernels.** Library kernels use cuBLAS, cuSPARSE, and a few CUDA C kernels compiled at run time
 with NVRTC, through the `cudarc` crate. `cudarc` loads CUDA at run time, so builds and `make
-check` need no CUDA, and the `cuda` feature costs nothing when off. User pointwise kernels in
-Rust are evaluated in a spike: CubeCL, and Rust-CUDA, which needs nightly (decision 1). The
-spike checks double precision and generic scalar types such as `Dual`. If neither works, users
-write residual kernels in CUDA C through NVRTC, without the generic code and AD.
+check` need no CUDA, and the `cuda` feature costs nothing when off. User pointwise kernels are
+the same generic Rust as on the CPU, compiled to PTX by stable Rust (decision 7), so double
+precision and `Dual` work on the device without a second copy of the residual.
 
 **Debugging and testing.**
 
@@ -437,3 +442,19 @@ write residual kernels in CUDA C through NVRTC, without the generic code and AD.
   direction into one ghost update, and `Jacobian::Product` makes Newton's method use them. ex19
   with `-jacobian ad_product` matches C's `-snes_mf` runs in Newton, linear, and line search steps
   in 18 configurations, with norms differing by the finite-difference error.
+- Kernel spike, outside the repository, on the RTX 3090 (double precision at 1/64 of the single
+  rate):
+  - Stable Rust compiles generic `Scalar` code, `Dual` included, to PTX with the
+    `nvptx64-nvidia-cuda` target and the `llvm-bitcode-linker` component.
+  - Kernel entry points need the unstable `ptx-kernel` ABI. A few lines of CUDA C compiled by
+    NVRTC provide the entry and libdevice math such as `exp`, and the driver's JIT linker joins
+    the two.
+  - The 2-D Bratu residual gives the same bits as the CPU and as the same arithmetic in CUDA C.
+    Its product with `Dual<f64, 1>` agrees to roundoff (1e-22).
+  - On 4097x4097 points, a loop over points in Rust takes 1.58 ms against 1.43 ms in CUDA C,
+    once loop-invariant coefficients are precomputed as oxpetsc residuals do. With one call from
+    CUDA C per point, the call between modules makes Rust 1.2 times slower.
+  - CubeCL needs kernels in its own dialect and Rust-CUDA needs nightly Rust and LLVM 7, so
+    neither was tried.
+  - Adopted as decision 7. It needs `Scalar` and `Dual` in a `no_std` crate and a build step
+    for the PTX.

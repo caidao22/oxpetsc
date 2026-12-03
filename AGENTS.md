@@ -55,8 +55,8 @@ selects the launcher.
   processes. The AD Jacobian of ex19 takes 0.41 to 0.49 of the time of C's finite-difference
   Jacobian.
 - G1 in progress: combined reductions, memory spaces with explicit host copies, and pointwise
-  residuals with per-point AD Jacobians and AD products. Left: the allocation pool and the Rust
-  GPU kernel spike.
+  residuals with per-point AD Jacobians and AD products. User GPU kernels are stable Rust
+  compiled to PTX (design decision 7). Left: the allocation pool.
 - Known gaps: VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
   vector width). The ex2 matrix product is up to 6 percent slower. In ex19, the ILU(0)
   factorization is 2.5 times slower and the function evaluation 1.2 to 1.7 times slower, under 4
