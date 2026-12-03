@@ -18,7 +18,27 @@ pub enum NormType {
 /// A distributed vector. Each process stores the entries its [`Layout`] assigns to it.
 ///
 /// Operations that combine vectors require the same layout. Reductions such as
-/// [`Vector::dot`] and [`Vector::norm`] are collective; elementwise operations are local.
+/// [`Vector::dot`] and [`Vector::norm`] are collective. Elementwise operations are local.
+///
+/// # Examples
+///
+/// ```
+/// use oxpetsc_core::Comm;
+/// use oxpetsc_vec::{Layout, NormType, Vector};
+///
+/// # fn main() -> oxpetsc_core::Result<()> {
+/// // A parallel program passes `env.world()` instead of the serial communicator.
+/// let layout = Layout::from_global(&Comm::serial(), 3)?;
+/// let x = Vector::<f64>::from_vec(&layout, vec![3.0, 0.0, 4.0])?;
+/// let mut y = x.duplicate();
+/// y.set(1.0);
+/// y.axpy(2.0, &x)?;
+/// assert_eq!(y.as_slice(), [7.0, 1.0, 9.0]);
+/// assert_eq!(x.norm(NormType::Two)?, 5.0);
+/// assert_eq!(x.dot(&y)?, 57.0);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug)]
 pub struct Vector<T: Scalar> {
     layout: Arc<Layout>,
@@ -98,6 +118,10 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// Creates a vector from this process's entries.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `data` does not have the local size of `layout`.
     #[track_caller]
     pub fn from_vec(layout: &Arc<Layout>, data: Vec<T>) -> Result<Self> {
         ensure!(
@@ -161,6 +185,10 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// Copies the entries of `x`.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `x` has a different layout.
     #[track_caller]
     pub fn copy_from(&mut self, x: &Vector<T>) -> Result<()> {
         self.check(x)?;
@@ -176,6 +204,10 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// `self = self + a * x`.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `x` has a different layout.
     #[track_caller]
     pub fn axpy(&mut self, a: T, x: &Vector<T>) -> Result<()> {
         self.check(x)?;
@@ -189,6 +221,10 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// `self = x + a * self`.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `x` has a different layout.
     #[track_caller]
     pub fn aypx(&mut self, a: T, x: &Vector<T>) -> Result<()> {
         self.check(x)?;
@@ -202,6 +238,10 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// `self = a * x + b * self`.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `x` has a different layout.
     #[track_caller]
     pub fn axpby(&mut self, a: T, b: T, x: &Vector<T>) -> Result<()> {
         self.check(x)?;
@@ -215,6 +255,10 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// `self = a * x + y`.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `x` or `y` has a different layout.
     #[track_caller]
     pub fn waxpy(&mut self, a: T, x: &Vector<T>, y: &Vector<T>) -> Result<()> {
         self.check(x)?;
@@ -228,6 +272,11 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// `self = self + sum_j alphas[j] * xs[j]`.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `alphas` and `xs` differ in length, or if a vector in `xs` has a different
+    /// layout.
     #[track_caller]
     pub fn maxpy(&mut self, alphas: &[T], xs: &[&Vector<T>]) -> Result<()> {
         ensure!(
@@ -278,6 +327,10 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// `self[i] = x[i] * y[i]`.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `x` or `y` has a different layout.
     #[track_caller]
     pub fn pointwise_mult(&mut self, x: &Vector<T>, y: &Vector<T>) -> Result<()> {
         self.check(x)?;
@@ -290,6 +343,10 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// `self[i] = x[i] / y[i]`.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `x` or `y` has a different layout.
     #[track_caller]
     pub fn pointwise_divide(&mut self, x: &Vector<T>, y: &Vector<T>) -> Result<()> {
         self.check(x)?;
@@ -302,6 +359,11 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// The inner product `sum_i self[i] * conj(y[i])`, as PETSc's `VecDot(self, y)`. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `y` has a different layout.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn dot(&self, y: &Vector<T>) -> Result<T> {
         self.check(y)?;
@@ -312,6 +374,11 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// The inner products with several vectors, in one reduction. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if a vector in `ys` has a different layout.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn mdot(&self, ys: &[&Vector<T>]) -> Result<Vec<T>> {
         for y in ys {
@@ -335,6 +402,10 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// A norm. Collective.
+    ///
+    /// # Errors
+    ///
+    /// `Comm` if the communication library fails.
     #[track_caller]
     pub fn norm(&self, kind: NormType) -> Result<T::Real> {
         let _e = log_event!("VecNorm");
@@ -366,7 +437,12 @@ impl<T: Scalar> Vector<T> {
         }
     }
 
-    /// Scales the vector to unit 2-norm and returns the norm it had. A zero vector stays zero.
+    /// Scales the vector to unit 2-norm and returns the norm it had. Collective. A zero vector
+    /// stays zero.
+    ///
+    /// # Errors
+    ///
+    /// `Comm` if the communication library fails.
     #[track_caller]
     pub fn normalize(&mut self) -> Result<T::Real> {
         let norm = self.norm(NormType::Two)?;
@@ -377,6 +453,10 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// The sum of all entries. Collective.
+    ///
+    /// # Errors
+    ///
+    /// `Comm` if the communication library fails.
     #[track_caller]
     pub fn sum(&self) -> Result<T> {
         let local: T = self.data.iter().copied().sum();
@@ -392,6 +472,10 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// Converts the entries of `x` into this vector.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `x` has a different layout.
     #[track_caller]
     pub fn cast_from<U: Scalar>(&mut self, x: &Vector<U>) -> Result<()> {
         self.check(x)?;

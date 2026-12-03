@@ -135,10 +135,18 @@ impl From<std::io::Error> for Error {
 /// Adds contexts to errors in a [`Result`].
 pub trait ResultExt<T> {
     /// Adds a context to the error, if any.
+    ///
+    /// # Errors
+    ///
+    /// The error of `self`, with the context added.
     #[track_caller]
     fn context(self, message: impl Into<String>) -> Result<T>;
 
     /// Adds a context, built only when there is an error.
+    ///
+    /// # Errors
+    ///
+    /// The error of `self`, with the context added.
     #[track_caller]
     fn with_context<M: Into<String>>(self, message: impl FnOnce() -> M) -> Result<T>;
 }

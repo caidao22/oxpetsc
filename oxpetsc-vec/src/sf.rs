@@ -27,6 +27,12 @@ pub struct Sf {
 impl Sf {
     /// Creates a star forest whose leaf `i` is the root with global index `leaves[i]` of the
     /// `roots` layout. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `OutOfRange` if a leaf index is outside the `roots` layout.
+    /// - `Remote` if that happens on another process.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn from_global_indices(roots: &Layout, leaves: &[GlobalIndex]) -> Result<Sf> {
         let comm = roots.comm();
@@ -105,6 +111,11 @@ impl Sf {
 
     /// Starts copying root values to leaves. Collective. The roots are read here, so they can
     /// change before [`SfBcast::end`].
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `roots` does not hold one value per root.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn bcast_begin<T: CommData>(&self, roots: &[T]) -> Result<SfBcast<'_, T>> {
         ensure!(
@@ -137,6 +148,11 @@ impl Sf {
     }
 
     /// Copies root values to leaves. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `roots` or `leaves` has the wrong length.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn bcast<T: CommData>(&self, roots: &[T], leaves: &mut [T]) -> Result<()> {
         self.bcast_begin(roots)?.end(leaves)
@@ -152,6 +168,11 @@ pub struct SfBcast<'a, T: CommData> {
 
 impl<T: CommData> SfBcast<'_, T> {
     /// Waits for the messages and fills the leaves.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `leaves` does not hold one value per leaf.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn end(self, leaves: &mut [T]) -> Result<()> {
         let sf = self.sf;

@@ -118,6 +118,11 @@ impl<T: Scalar> CsrMat<T> {
     }
 
     /// Computes `y = A x`. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `x` or `y` does not have the matrix's layouts.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn mult(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         self.check_vectors(x, y)?;
@@ -143,6 +148,10 @@ impl<T: Scalar> CsrMat<T> {
     }
 
     /// The diagonal as a vector. The matrix must be square.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if the row and column layouts differ.
     #[track_caller]
     pub fn diagonal(&self) -> Result<Vector<T>> {
         self.check_square()?;
@@ -165,6 +174,11 @@ impl<T: Scalar> CsrMat<T> {
     }
 
     /// Adds `a` to every diagonal entry. Every row must store its diagonal entry.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if the row and column layouts differ.
+    /// - `ArgWrong` if a row stores no diagonal entry.
     #[track_caller]
     pub fn shift(&mut self, a: T) -> Result<()> {
         self.check_square()?;
@@ -184,6 +198,10 @@ impl<T: Scalar> CsrMat<T> {
     }
 
     /// The Frobenius norm. Collective.
+    ///
+    /// # Errors
+    ///
+    /// `Comm` if the communication library fails.
     #[track_caller]
     pub fn norm_frobenius(&self) -> Result<T::Real> {
         let local: T::Real = self
@@ -228,8 +246,34 @@ impl<T: Scalar> Operator<T> for CsrMat<T> {
 
 /// Collects matrix entries on any process and assembles a [`CsrMat`].
 ///
-/// Entries may belong to rows of other processes; [`MatBuilder::assemble`] sends them to their
+/// Entries may belong to rows of other processes. [`MatBuilder::assemble`] sends them to their
 /// owners. No preallocation is needed.
+///
+/// # Examples
+///
+/// ```
+/// use oxpetsc_core::Comm;
+/// use oxpetsc_mat::MatBuilder;
+/// use oxpetsc_vec::{Layout, Vector};
+///
+/// # fn main() -> oxpetsc_core::Result<()> {
+/// let layout = Layout::from_global(&Comm::serial(), 3)?;
+/// let mut builder = MatBuilder::square(&layout);
+/// for i in 0..3 {
+///     builder.add(i, i, 2.0)?;
+///     if i > 0 {
+///         builder.add(i, i - 1, -1.0)?;
+///         builder.add(i - 1, i, -1.0)?;
+///     }
+/// }
+/// let a = builder.assemble()?;
+/// let x = Vector::from_vec(&layout, vec![1.0, 1.0, 1.0])?;
+/// let mut y = x.duplicate();
+/// a.mult(&x, &mut y)?;
+/// assert_eq!(y.as_slice(), [1.0, 0.0, 1.0]);
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug)]
 pub struct MatBuilder<T: Scalar> {
     rows: Arc<Layout>,
@@ -241,6 +285,10 @@ pub struct MatBuilder<T: Scalar> {
 
 impl<T: Scalar> MatBuilder<T> {
     /// Starts a matrix with the given row and column layouts, on the same communicator.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if the layouts have different communicators.
     #[track_caller]
     pub fn new(rows: &Arc<Layout>, cols: &Arc<Layout>) -> Result<Self> {
         ensure!(
@@ -293,18 +341,31 @@ impl<T: Scalar> MatBuilder<T> {
     }
 
     /// Adds `value` to entry `(row, col)`.
+    ///
+    /// # Errors
+    ///
+    /// `OutOfRange` if the entry is outside the matrix.
     #[track_caller]
     pub fn add(&mut self, row: GlobalIndex, col: GlobalIndex, value: T) -> Result<()> {
         self.push(InsertMode::Add, row, col, value)
     }
 
     /// Sets entry `(row, col)`. If it is set more than once, the last value wins.
+    ///
+    /// # Errors
+    ///
+    /// `OutOfRange` if the entry is outside the matrix.
     #[track_caller]
     pub fn insert(&mut self, row: GlobalIndex, col: GlobalIndex, value: T) -> Result<()> {
         self.push(InsertMode::Insert, row, col, value)
     }
 
     /// Adds or sets a dense block of entries, given row by row.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `values` does not hold `rows.len() * cols.len()` values.
+    /// - `OutOfRange` if an entry is outside the matrix.
     #[track_caller]
     pub fn set_block(
         &mut self,
@@ -333,6 +394,13 @@ impl<T: Scalar> MatBuilder<T> {
     /// Sends entries to the processes that own their rows and builds the matrix. Collective.
     ///
     /// All processes must use the same [`InsertMode`].
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if entries were both inserted and added.
+    /// - `OutOfRange` if the off-process columns of a process exceed the local index limit.
+    /// - `Remote` if that happens on another process.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn assemble(self) -> Result<CsrMat<T>> {
         let _e = log_event!("MatAssembly");

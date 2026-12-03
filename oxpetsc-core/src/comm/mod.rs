@@ -149,6 +149,10 @@ impl Comm {
     }
 
     /// Waits until all processes reach this call.
+    ///
+    /// # Errors
+    ///
+    /// `Comm` if the communication library fails.
     #[track_caller]
     pub fn barrier(&self) -> Result<()> {
         match &self.0 {
@@ -159,6 +163,12 @@ impl Comm {
     }
 
     /// Reduces `send` elementwise over all processes into `recv` on every process.
+    ///
+    /// # Errors
+    ///
+    /// - `Unsupported` if `op` is not defined for `T`, for example `Max` for complex numbers.
+    /// - `Incompatible` if `send` and `recv` differ in length.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn all_reduce_into<T: CommData>(
         &self,
@@ -185,6 +195,11 @@ impl Comm {
     }
 
     /// Reduces `buf` elementwise over all processes, in place.
+    ///
+    /// # Errors
+    ///
+    /// - `Unsupported` if `op` is not defined for `T`.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     #[cfg_attr(not(feature = "mpi"), allow(unused_variables))]
     pub fn all_reduce_in_place<T: CommData>(&self, buf: &mut [T], op: ReduceOp) -> Result<()> {
@@ -200,6 +215,11 @@ impl Comm {
     }
 
     /// Reduces one value over all processes.
+    ///
+    /// # Errors
+    ///
+    /// - `Unsupported` if `op` is not defined for `T`.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn all_reduce<T: CommData>(&self, value: T, op: ReduceOp) -> Result<T> {
         let mut out = [T::default()];
@@ -208,6 +228,11 @@ impl Comm {
     }
 
     /// Copies `buf` from process `root` to all processes. `buf` must have the same length on all.
+    ///
+    /// # Errors
+    ///
+    /// - `OutOfRange` if `root` is not a rank of the communicator.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     #[cfg_attr(not(feature = "mpi"), allow(unused_variables))]
     pub fn broadcast<T: CommData>(&self, buf: &mut [T], root: usize) -> Result<()> {
@@ -220,6 +245,10 @@ impl Comm {
     }
 
     /// Gathers one value from each process, in rank order, on every process.
+    ///
+    /// # Errors
+    ///
+    /// `Comm` if the communication library fails.
     #[track_caller]
     pub fn all_gather<T: CommData>(&self, value: T) -> Result<Vec<T>> {
         match &self.0 {
@@ -232,6 +261,11 @@ impl Comm {
     /// Returns the sum of `value` over the processes of lower rank. Rank 0 gets zero.
     ///
     /// This computes the start of each process's part of a distributed array.
+    ///
+    /// # Errors
+    ///
+    /// - `Unsupported` if `T` cannot be summed.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     #[cfg_attr(not(feature = "mpi"), allow(unused_variables))]
     pub fn exclusive_sum<T: CommData>(&self, value: T) -> Result<T> {
@@ -244,6 +278,10 @@ impl Comm {
     }
 
     /// Creates a new communicator with the same processes.
+    ///
+    /// # Errors
+    ///
+    /// `Comm` if the communication library fails.
     #[track_caller]
     pub fn dup(&self) -> Result<Comm> {
         match &self.0 {
@@ -255,6 +293,11 @@ impl Comm {
 
     /// Splits the communicator. Processes with the same `color` form a new communicator, ordered
     /// by `key` and then by rank. A process that passes `None` gets `None`.
+    ///
+    /// # Errors
+    ///
+    /// - `OutOfRange` if `color` exceeds `i32::MAX`.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     #[cfg_attr(not(feature = "mpi"), allow(unused_variables))]
     pub fn split(&self, color: Option<u32>, key: i32) -> Result<Option<Comm>> {
@@ -276,6 +319,11 @@ impl Comm {
     }
 
     /// Sends `send[r]` to process `r` and returns the value received from each process.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `send` does not hold one value per process.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn all_to_all<T: CommData>(&self, send: &[T]) -> Result<Vec<T>> {
         ensure!(
@@ -296,7 +344,14 @@ impl Comm {
     /// `(rank, len)` in `recvs` receives `len` values from `rank`.
     ///
     /// Several messages between the same two processes match in the order they are listed. The
-    /// messages complete in [`Exchange::wait`]; the caller can compute while they are in flight.
+    /// messages complete in [`Exchange::wait`]. The caller can compute while they are in flight.
+    ///
+    /// # Errors
+    ///
+    /// - `OutOfRange` if a rank is not in the communicator.
+    /// - `Incompatible` if the messages a process sends to itself do not match its receives from
+    ///   itself.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn exchange<T: CommData>(
         &self,
@@ -375,6 +430,12 @@ impl Comm {
     ///
     /// A process whose own result is an error keeps that error. The other processes get an error
     /// of kind [`ErrorKind::Remote`] that names the lowest rank that failed.
+    ///
+    /// # Errors
+    ///
+    /// - The error of this process, if its own result is an error.
+    /// - `Remote` if another process failed.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn all_ok<T>(&self, result: Result<T>) -> Result<T> {
         let size = self.size() as u64;
@@ -436,6 +497,10 @@ pub struct Exchange<T: CommData> {
 
 impl<T: CommData> Exchange<T> {
     /// Waits for all messages and returns the received data, in the order of the receives.
+    ///
+    /// # Errors
+    ///
+    /// `Comm` if the communication library fails.
     #[track_caller]
     pub fn wait(mut self) -> Result<Vec<Vec<T>>> {
         #[cfg(feature = "mpi")]

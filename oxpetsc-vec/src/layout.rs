@@ -15,6 +15,12 @@ pub struct Layout {
 
 impl Layout {
     /// Creates a layout from each process's local size. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `OutOfRange` if `local` exceeds the local index limit.
+    /// - `Remote` if that happens on another process.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn from_local(comm: &Comm, local: usize) -> Result<Arc<Layout>> {
         comm.all_ok(check_local(local))?;
@@ -31,7 +37,14 @@ impl Layout {
     }
 
     /// Creates a layout from the global size, divided as evenly as possible: the first
-    /// `N % size` processes get one index more. Collective; all processes must pass the same size.
+    /// `N % size` processes get one index more. Collective. All processes must pass the same size.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if processes pass different sizes.
+    /// - `ArgWrong` if `global` is negative.
+    /// - `OutOfRange` if a local part exceeds the local index limit.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn from_global(comm: &Comm, global: GlobalIndex) -> Result<Arc<Layout>> {
         let lowest = comm.all_reduce(global, ReduceOp::Min)?;
@@ -77,7 +90,7 @@ impl Layout {
         self.ranges[self.comm.rank() + 1]
     }
 
-    /// The ownership ranges of all processes; `size + 1` values starting with 0.
+    /// The ownership ranges of all processes: `size + 1` values starting with 0.
     pub fn ranges(&self) -> &[GlobalIndex] {
         &self.ranges
     }

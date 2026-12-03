@@ -146,6 +146,11 @@ impl Drop for EventGuard {
 ///
 /// All processes must have registered the same events. Times are the maximum over processes, the
 /// ratio is maximum over minimum, and flops are summed over processes.
+///
+/// # Errors
+///
+/// - `Incompatible` if the processes registered different events.
+/// - `Comm` if the communication library fails.
 pub fn summary(comm: &Comm) -> Result<String> {
     let (mut events, total) = {
         let s = state();

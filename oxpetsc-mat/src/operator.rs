@@ -11,5 +11,10 @@ pub trait Operator<T: Scalar>: Send + Sync {
     /// The layout of `x`.
     fn cols(&self) -> &Arc<Layout>;
     /// Computes `y = A x`. Collective.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `x` or `y` does not have the operator's layouts. Implementations may
+    /// return other kinds for their own failures.
     fn apply(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()>;
 }

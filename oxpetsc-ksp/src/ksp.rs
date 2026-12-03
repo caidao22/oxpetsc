@@ -94,6 +94,44 @@ pub struct SolveInfo {
 ///
 /// The defaults are GMRES(30), `rtol = 1e-5`, `atol = 1e-50`, `divtol = 1e5`, 10000 iterations,
 /// and ILU(0) on the diagonal block of each process.
+///
+/// # Examples
+///
+/// CG with Jacobi preconditioning for the 1D Laplacian. The options `-ksp_type cg -pc_type
+/// jacobi` select the same through [`Ksp::set_from_options`].
+///
+/// ```
+/// use oxpetsc_core::Comm;
+/// use oxpetsc_ksp::{BlockPc, Jacobi, Ksp, KspType};
+/// use oxpetsc_mat::MatBuilder;
+/// use oxpetsc_vec::{Layout, Vector};
+///
+/// # fn main() -> oxpetsc_core::Result<()> {
+/// let comm = Comm::serial();
+/// let n = 100;
+/// let layout = Layout::from_global(&comm, n)?;
+/// let mut builder = MatBuilder::square(&layout);
+/// for i in 0..n {
+///     builder.add(i, i, 2.0)?;
+///     if i > 0 {
+///         builder.add(i, i - 1, -1.0)?;
+///         builder.add(i - 1, i, -1.0)?;
+///     }
+/// }
+/// let a = builder.assemble()?;
+/// let mut b = Vector::new(&layout);
+/// b.set(1.0);
+/// let mut x = Vector::new(&layout);
+///
+/// let mut ksp = Ksp::new(&comm);
+/// ksp.set_type(KspType::Cg).set_rtol(1e-10)?;
+/// ksp.set_pc(Box::new(BlockPc::new(Box::new(Jacobi::new()))));
+/// let info = ksp.solve(&a, &b, &mut x)?;
+/// assert!(info.reason.converged());
+/// assert!(info.iterations <= 50);
+/// # Ok(())
+/// # }
+/// ```
 pub struct Ksp<T: Scalar> {
     comm: Comm,
     prefix: String,
@@ -150,6 +188,10 @@ impl<T: Scalar> Ksp<T> {
     }
 
     /// Sets the relative tolerance, in `[0, 1)`.
+    ///
+    /// # Errors
+    ///
+    /// `ArgWrong` if `rtol` is not in `[0, 1)`.
     #[track_caller]
     pub fn set_rtol(&mut self, rtol: f64) -> Result<&mut Self> {
         ensure!(
@@ -162,6 +204,10 @@ impl<T: Scalar> Ksp<T> {
     }
 
     /// Sets the absolute tolerance, at least 0.
+    ///
+    /// # Errors
+    ///
+    /// `ArgWrong` if `atol` is negative.
     #[track_caller]
     pub fn set_atol(&mut self, atol: f64) -> Result<&mut Self> {
         ensure!(atol >= 0.0, ArgWrong, "atol {atol} is negative");
@@ -170,6 +216,10 @@ impl<T: Scalar> Ksp<T> {
     }
 
     /// Sets the divergence tolerance, relative to the initial residual norm.
+    ///
+    /// # Errors
+    ///
+    /// `ArgWrong` if `divtol` is less than 1.
     #[track_caller]
     pub fn set_divtol(&mut self, divtol: f64) -> Result<&mut Self> {
         ensure!(divtol >= 1.0, ArgWrong, "divtol {divtol} is less than 1");
@@ -184,6 +234,10 @@ impl<T: Scalar> Ksp<T> {
     }
 
     /// Sets the GMRES restart length, at least 1.
+    ///
+    /// # Errors
+    ///
+    /// `ArgWrong` if `restart` is 0.
     #[track_caller]
     pub fn set_gmres_restart(&mut self, restart: usize) -> Result<&mut Self> {
         ensure!(
@@ -232,6 +286,12 @@ impl<T: Scalar> Ksp<T> {
     /// `-ksp_error_if_not_converged`, `-ksp_monitor`, `-ksp_converged_reason`, and, unless
     /// [`Ksp::set_pc`] was called, the preconditioner options `-pc_type (none|jacobi|ilu|bjacobi)`,
     /// `-pc_precision (same|single)`, `-sub_pc_type`, and `-sub_pc_precision`.
+    ///
+    /// # Errors
+    ///
+    /// - `Options` if an option has an invalid value, or if `-sub_pc_type` is `bjacobi`.
+    /// - `ArgWrong` if a tolerance or the restart length is out of range.
+    /// - `Unsupported` if `-pc_type ilu` is given on more than one process.
     pub fn set_from_options(&mut self, options: &Options) -> Result<()> {
         let o = options.with_prefix(&self.prefix);
         if let Some(t) = o.get("ksp_type")? {
@@ -255,6 +315,10 @@ impl<T: Scalar> Ksp<T> {
     }
 
     /// Solves `A x = b`, preconditioning with `A`. Collective.
+    ///
+    /// # Errors
+    ///
+    /// As [`Ksp::solve_with`].
     pub fn solve(&mut self, a: &CsrMat<T>, b: &Vector<T>, x: &mut Vector<T>) -> Result<SolveInfo> {
         self.solve_with(a, a, b, x)
     }
@@ -263,6 +327,17 @@ impl<T: Scalar> Ksp<T> {
     ///
     /// The preconditioner is rebuilt when `pmat` is a different matrix, or the same matrix with
     /// changed values, than in the previous solve.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if the operator is not square or `pmat`, `b`, and `x` do not share its
+    ///   layout.
+    /// - `ZeroPivot` if the preconditioner setup fails on this process.
+    /// - `Remote` if the setup fails on another process.
+    /// - `NotConverged` if the solve does not converge and [`Ksp::set_error_if_not_converged`] is
+    ///   set.
+    /// - Errors that `op` returns.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn solve_with(
         &mut self,

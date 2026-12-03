@@ -1,6 +1,6 @@
 //! Runs the check programs with several process counts.
 //!
-//! `MPIEXEC` selects the MPI launcher; the default is `mpiexec` from `PATH`.
+//! `MPIEXEC` selects the MPI launcher. The default is `mpiexec` from `PATH`.
 
 use std::process::{Command, Output};
 

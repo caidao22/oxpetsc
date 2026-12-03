@@ -24,6 +24,7 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
+missing_errors_doc = "warn"
 
 # A panic is a bug. It must not unwind into MPI or other C code.
 [profile.dev]

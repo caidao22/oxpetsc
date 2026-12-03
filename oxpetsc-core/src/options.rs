@@ -93,8 +93,12 @@ impl Options {
 
     /// Reads an option. Returns `None` when the option is not set.
     ///
-    /// Reading marks the option as used. A value that does not parse as `T` is an error of kind
-    /// [`ErrorKind::Options`].
+    /// Reading marks the option as used.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Options`] if the value does not parse as `T`, or if the option has no value
+    /// and `T` needs one.
     #[track_caller]
     pub fn get<T: FromOption>(&self, key: &str) -> Result<Option<T>> {
         let key = normalize(key);
@@ -122,6 +126,10 @@ impl Options {
     }
 
     /// Reads an option, or returns `default` when it is not set.
+    ///
+    /// # Errors
+    ///
+    /// As [`Options::get`].
     #[track_caller]
     pub fn get_or<T: FromOption>(&self, key: &str, default: T) -> Result<T> {
         Ok(self.get(key)?.unwrap_or(default))
@@ -190,13 +198,21 @@ impl<'a> Prefixed<'a> {
         }
     }
 
-    /// Reads the option `prefix` + `key`. See [`Options::get`].
+    /// Reads the option `prefix` + `key`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Options::get`].
     #[track_caller]
     pub fn get<T: FromOption>(&self, key: &str) -> Result<Option<T>> {
         self.options.get(&self.key(key))
     }
 
     /// Reads the option `prefix` + `key`, or returns `default`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Options::get`].
     #[track_caller]
     pub fn get_or<T: FromOption>(&self, key: &str, default: T) -> Result<T> {
         self.options.get_or(&self.key(key), default)
@@ -240,7 +256,11 @@ pub trait FromOption: Sized {
         None
     }
 
-    /// Parses an option value. The error explains what was expected.
+    /// Parses an option value.
+    ///
+    /// # Errors
+    ///
+    /// A message that says what was expected, if `value` does not parse.
     fn parse_option(value: &str) -> std::result::Result<Self, String>;
 }
 
@@ -301,6 +321,10 @@ impl<T: FromOption> FromOption for Vec<T> {
 ///
 /// [`FromOption`] implementations for enumerations use this. The error lists the choices in the
 /// form `(a|b|c)`.
+///
+/// # Errors
+///
+/// A message that lists the choices, if `value` is none of them.
 pub fn parse_choice<T: Copy>(value: &str, choices: &[(&str, T)]) -> std::result::Result<T, String> {
     choices
         .iter()

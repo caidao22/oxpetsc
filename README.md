@@ -5,7 +5,8 @@ does and is designed to improve on it: every precision in one build, mixed preci
 thread safety from the compiler, and run-time composition of solvers from options, as in PETSc.
 It is a redesign, not a port. C PETSc is the reference that oxpetsc is tested against.
 
-The design and its decisions are in [`docs/design.md`](docs/design.md).
+The design and its decisions are in [`docs/design.md`](docs/design.md). Conventions for code, documentation,
+and commits are in [`docs/conventions.md`](docs/conventions.md).
 
 ## Status
 

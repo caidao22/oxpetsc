@@ -141,7 +141,37 @@ The crates follow PETSc's package layers. A crate depends only on the crates bel
   `src/ksp/ksp/tutorials/ex2.c` (Poisson).
 - MPI tests run under `mpiexec` with several process counts. CI runs all tests.
 
-## 12. Roadmap
+## 12. Documentation
+
+Documentation comes from the code or is tested against it, so it cannot drift from the code.
+
+| Layer | Tool | Contents | Kept correct by |
+| --- | --- | --- | --- |
+| API reference | rustdoc | every public item, cross-linked | `missing_docs`, `missing_errors_doc`, broken intra-doc links as errors, doctests |
+| User manual | mdBook | concepts and how-to guides: options, parallel model, assembly, solvers, mixed precision | `mdbook test` compiles its code blocks |
+| Tutorials | `examples/` | ported PETSc tutorials | `make compare` against C PETSc |
+| Developer documents | `docs/` | this design, decisions, conventions, benchmark method | review |
+
+- **Options are declared once.** Each configurable object declares its options in a table with
+  name, type, default, choices, and a one-line description. The same table drives parsing,
+  `-help` output, the options section of the object's rustdoc page, an options index in the
+  manual, and suggestions for misspelled options left unused.
+- **Doc comments have required parts**, listed in `docs/conventions.md`: whether the function is
+  collective, an `# Errors` section that names the error kinds, and on main entry points an
+  `# Examples` section that runs as a doctest on one process. MPI behavior is shown in
+  `examples/` and tested in `oxpetsc-mpitest`, because doctests do not run under `mpiexec`.
+- **Intra-doc links replace `.seealso`.** A renamed item breaks the documentation build.
+- **The manual has a guide for PETSc users.** It maps PETSc calls to oxpetsc, for example
+  `KSPSetOperators()` and `KSPSolve()` to `Ksp::solve`. API pages name their PETSc counterpart.
+- **Math** renders with KaTeX in rustdoc and MathJax in mdBook.
+- `CHANGELOG.md` records each change that users see.
+- `make docs` builds rustdoc and the manual. Where they are hosted is decided with the repository
+  hosting (decision 5).
+
+Order of work: lints, `# Errors` sections, doctests, and conventions now; the options table with
+SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
+
+## 13. Roadmap
 
 | Milestone | Contents | Done when |
 | --- | --- | --- |
@@ -188,7 +218,7 @@ The crates follow PETSc's package layers. A crate depends only on the crates bel
   monitors and convergence tests as closures. `Ksp` has a fixed monitor and the PETSc default
   test.
 
-## 13. Decisions
+## 14. Decisions
 
 1. **Decided: stable core, nightly optional.** Everything builds on stable Rust. Cargo features
    such as `autodiff` or `f128` add nightly-only capabilities. No core API depends on nightly.

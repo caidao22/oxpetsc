@@ -17,6 +17,12 @@ pub struct Csr<T> {
 
 impl<T: Scalar> Csr<T> {
     /// Creates a matrix from its arrays, after checking them.
+    ///
+    /// # Errors
+    ///
+    /// `ArgWrong` if `rowptr` does not start at 0, is not nondecreasing, or does not end at the
+    /// number of entries, if `cols` and `values` differ in length, or if the columns of a row are
+    /// not strictly increasing in `0..ncols`.
     #[track_caller]
     pub fn new(
         nrows: usize,
@@ -129,6 +135,10 @@ impl<T: Scalar> Csr<T> {
     }
 
     /// Computes `y = A x`.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `x` does not have length `ncols` or `y` does not have length `nrows`.
     #[track_caller]
     pub fn mult(&self, x: &[T], y: &mut [T]) -> Result<()> {
         self.check_lengths(x, y)?;
@@ -137,6 +147,10 @@ impl<T: Scalar> Csr<T> {
     }
 
     /// Computes `y = y + A x`.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `x` does not have length `ncols` or `y` does not have length `nrows`.
     #[track_caller]
     pub fn mult_add(&self, x: &[T], y: &mut [T]) -> Result<()> {
         self.check_lengths(x, y)?;

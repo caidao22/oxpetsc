@@ -11,8 +11,19 @@ use std::sync::Arc;
 /// A preconditioner: an approximation `B` of the inverse of a matrix.
 pub trait Pc<T: Scalar>: Send + Sync {
     /// Builds the preconditioner from `pmat`. Collective.
+    ///
+    /// # Errors
+    ///
+    /// Implementations return `Incompatible` if `pmat` is not square, `ZeroPivot` if a
+    /// factorization fails on this process, `Remote` if setup failed on another process, and `Comm`
+    /// if the communication library fails.
     fn setup(&mut self, pmat: &CsrMat<T>) -> Result<()>;
     /// Computes `y = B x`.
+    ///
+    /// # Errors
+    ///
+    /// Implementations return `ArgWrong` if the preconditioner is not set up, and `Incompatible` if
+    /// `x` or `y` does not have the layout of the matrix given to `setup`.
     fn apply(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()>;
 }
 
@@ -21,6 +32,11 @@ pub trait Pc<T: Scalar>: Send + Sync {
 /// [`BlockPc`] applies one on every process.
 pub trait LocalPc<T: Scalar>: Send + Sync {
     /// Builds the preconditioner from the square matrix `a`.
+    ///
+    /// # Errors
+    ///
+    /// Implementations return `ZeroPivot` if a factorization meets a zero pivot or a missing
+    /// diagonal entry.
     fn setup(&mut self, a: &Csr<T>) -> Result<()>;
     /// Computes `y = B x`. The slices have the size of the matrix given to `setup`.
     fn apply(&self, x: &[T], y: &mut [T]);

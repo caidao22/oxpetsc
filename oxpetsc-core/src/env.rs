@@ -52,6 +52,12 @@ impl EnvBuilder {
     ///
     /// Options come from the `OXPETSC_OPTIONS` environment variable and then from the command
     /// line, so the command line overrides the variable.
+    ///
+    /// # Errors
+    ///
+    /// - `Unsupported` if an environment was created before.
+    /// - `Options` if `-log_view` has an invalid value.
+    /// - `Comm` if the communication library fails, for example in MPI initialization.
     pub fn init(self) -> Result<Env> {
         if INITIALIZED.swap(true, Ordering::SeqCst) {
             bail!(
@@ -120,6 +126,10 @@ pub struct Env {
 
 impl Env {
     /// Creates the environment with default settings. See [`EnvBuilder::init`].
+    ///
+    /// # Errors
+    ///
+    /// As [`EnvBuilder::init`].
     pub fn init() -> Result<Env> {
         Env::builder().init()
     }
@@ -154,6 +164,11 @@ impl Env {
     }
 
     /// Finalizes the environment. Collective over [`Env::world`].
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `-log_view` is set and the processes registered different events.
+    /// - `Comm` if the communication library fails.
     pub fn finalize(mut self) -> Result<()> {
         self.finalize_once()
     }
