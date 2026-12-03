@@ -2,7 +2,8 @@
 //!
 //! A [`Snes`] solves `F(x) = 0` with Newton's method and a line search. The Jacobian comes from
 //! the user, from finite differences with a coloring ([`FdColoring`](oxpetsc_mat::FdColoring)), or
-//! from automatic differentiation, or the solver is matrix-free ([`Jacobian::MatrixFree`]).
+//! from automatic differentiation, or the solver is matrix-free with products by finite
+//! differences ([`Jacobian::MatrixFree`]) or from the function ([`Jacobian::Product`]).
 //!
 #![doc = include_str!("../options.md")]
 
@@ -11,7 +12,7 @@ mod mffd;
 mod snes;
 
 pub use linesearch::LineSearchType;
-pub use snes::{Jacobian, JacobianFn, Snes, SnesConvergedReason, SnesInfo};
+pub use snes::{Jacobian, JacobianFn, ProductFn, Snes, SnesConvergedReason, SnesInfo};
 
 #[cfg(test)]
 mod tests {

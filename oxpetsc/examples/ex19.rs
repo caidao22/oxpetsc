@@ -11,18 +11,19 @@
 //! The lid moves with velocity -lidvelocity, and buoyancy drives the flow with the Grashof
 //! number. Five-point finite differences with upwinding for convection give the residual. Newton's
 //! method solves it with a Jacobian from finite differences with coloring, or with -jacobian ad
-//! from automatic differentiation of the same residual code.
+//! from automatic differentiation of the same residual code, or matrix-free with -jacobian
+//! ad_product, where automatic differentiation gives exact Jacobian-vector products.
 //!
 //! Options: -lidvelocity, -prandtl, and -grashof set the parameters, -scalar (f64|f32) the scalar
-//! type, -jacobian (fd|ad) the Jacobian, the grid reads the -da_ options (default 4 by 4, refine
-//! with -da_refine), and the solver reads the -snes_, -ksp_, and -pc_ options. For example:
+//! type, -jacobian (fd|ad|ad_product) the Jacobian, the grid reads the -da_ options (default 4 by
+//! 4, refine with -da_refine), and the solver reads the -snes_, -ksp_, and -pc_ options. For
+//! example:
 //!
 //!   mpiexec -n 2 ex19 -da_refine 3 -snes_monitor -ksp_type fgmres
 
 use oxpetsc::{
-    AdJacobian, Comm, CsrMat, Da, DaBuilder, Env, FdColoring, GhostedView, GlobalIndex, Jacobian,
-    LocalFunction, Options, OwnedViewMut, RealScalar, Result, Scalar, Snes, Stencil, Vector, cfmt,
-    log,
+    AdJacobian, AdProduct, Comm, CsrMat, Da, DaBuilder, Env, FdColoring, GlobalIndex, Jacobian,
+    Options, Patch, PointFunction, RealScalar, Result, Scalar, Snes, Stencil, Vector, cfmt,
 };
 
 const U: usize = 0;
@@ -45,11 +46,13 @@ oxpetsc::option_choices!(ScalarType {
 enum JacobianType {
     Fd,
     Ad,
+    AdProduct,
 }
 
 oxpetsc::option_choices!(JacobianType {
     "fd" => JacobianType::Fd,
     "ad" => JacobianType::Ad,
+    "ad_product" => JacobianType::AdProduct,
 });
 
 struct Params {
@@ -58,17 +61,95 @@ struct Params {
     grashof: f64,
 }
 
-/// The residual on the grid, for any scalar type.
-struct Cavity<'a> {
-    params: &'a Params,
-    mx: GlobalIndex,
-    my: GlobalIndex,
+/// The residual at one point, for any scalar type. The difference formulas are scaled by the cell
+/// area `hx * hy`, so the coefficients are of order one.
+struct Cavity {
+    m: [GlobalIndex; 2],
+    lid: f64,
+    heated: f64,
+    half_grashof: f64,
+    prandtl: f64,
+    // 1 / hx, 1 / hy, hx, hy, hx / hy, and hy / hx.
+    h: [f64; 6],
 }
 
-impl LocalFunction<4> for Cavity<'_> {
-    fn eval<S: Scalar>(&self, x: &GhostedView<S, 4>, f: &mut OwnedViewMut<S, 4>) -> Result<()> {
-        form_function_local(self.params, self.mx, self.my, x, f);
-        Ok(())
+impl Cavity {
+    fn new(p: &Params, da: &Da) -> Self {
+        let (dhx, dhy) = ((da.mx() - 1) as f64, (da.my() - 1) as f64);
+        let (hx, hy) = (1.0 / dhx, 1.0 / dhy);
+        Cavity {
+            m: [da.mx(), da.my()],
+            lid: p.lid,
+            heated: if p.grashof > 0.0 { 1.0 } else { 0.0 },
+            half_grashof: 0.5 * p.grashof,
+            prandtl: p.prandtl,
+            h: [dhx, dhy, hx, hy, hx * dhy, hy * dhx],
+        }
+    }
+}
+
+impl PointFunction<4> for Cavity {
+    fn eval<T: Scalar>(&self, x: &Patch<T, 4>) -> [T; 4] {
+        let c = T::from_f64;
+        let [dhx, dhy, hx, hy, hxdhy, hydhx] = self.h.map(c);
+        let (i, j) = (x.i(), x.j());
+        let [mx, my] = self.m;
+        let q = x[(0, 0)];
+        // The x edges come last in PETSc, so they win at the corners.
+        if i == 0 {
+            let e = x[(1, 0)];
+            return [q[U], q[V], q[OMEGA] - (e[V] - q[V]) * dhx, q[TEMP]];
+        }
+        if i == mx - 1 {
+            let w = x[(-1, 0)];
+            let t = q[TEMP] - c(self.heated);
+            return [q[U], q[V], q[OMEGA] - (q[V] - w[V]) * dhx, t];
+        }
+        if j == 0 {
+            let n = x[(0, 1)];
+            return [
+                q[U],
+                q[V],
+                q[OMEGA] + (n[U] - q[U]) * dhy,
+                q[TEMP] - n[TEMP],
+            ];
+        }
+        if j == my - 1 {
+            let s = x[(0, -1)];
+            let u = q[U] - c(self.lid);
+            return [u, q[V], q[OMEGA] + (q[U] - s[U]) * dhy, q[TEMP] - s[TEMP]];
+        }
+
+        let (two, half) = (c(2.0), c(0.5));
+        let (w, e, s, n) = (x[(-1, 0)], x[(1, 0)], x[(0, -1)], x[(0, 1)]);
+        // Convective coefficients for upwinding.
+        let vx = q[U];
+        let avx = T::from_real(vx.abs());
+        let (vxp, vxm) = (half * (vx + avx), half * (vx - avx));
+        let vy = q[V];
+        let avy = T::from_real(vy.abs());
+        let (vyp, vym) = (half * (vy + avy), half * (vy - avy));
+        let lap = |k: usize| {
+            let u = q[k];
+            (two * u - w[k] - e[k]) * hydhx + (two * u - s[k] - n[k]) * hxdhy
+        };
+        let fu = lap(U) - half * (n[OMEGA] - s[OMEGA]) * hx;
+        let fv = lap(V) + half * (e[OMEGA] - w[OMEGA]) * hy;
+        let u = q[OMEGA];
+        let fomega = lap(OMEGA)
+            + (vxp * (u - w[OMEGA]) + vxm * (e[OMEGA] - u)) * hy
+            + (vyp * (u - s[OMEGA]) + vym * (n[OMEGA] - u)) * hx
+            - c(self.half_grashof) * (e[TEMP] - w[TEMP]) * hy;
+        let u = q[TEMP];
+        let ftemp = lap(TEMP)
+            + c(self.prandtl)
+                * ((vxp * (u - w[TEMP]) + vxm * (e[TEMP] - u)) * hy
+                    + (vyp * (u - s[TEMP]) + vym * (n[TEMP] - u)) * hx);
+        [fu, fv, fomega, ftemp]
+    }
+
+    fn flops(&self) -> f64 {
+        84.0
     }
 }
 
@@ -105,7 +186,7 @@ fn run<T: RealScalar>(comm: &Comm, options: &Options) -> Result<()> {
     let jacobian = options.read(
         "jacobian",
         JacobianType::Fd,
-        "Jacobian: finite differences or AD",
+        "Jacobian: finite differences, AD, or matrix-free AD products",
     )?;
 
     let mut snes = Snes::<T>::new(comm);
@@ -121,13 +202,9 @@ fn run<T: RealScalar>(comm: &Comm, options: &Options) -> Result<()> {
 
     let mut x = da.global_vector();
     initial_guess(&params, &da, &mut x)?;
-    let cavity = Cavity {
-        params: &params,
-        mx: da.mx(),
-        my: da.my(),
-    };
+    let cavity = Cavity::new(&params, &da);
     let mut local = da.local_vec();
-    let residual = |x: &Vector<T>, f: &mut Vector<T>| da.eval_local(&cavity, x, f, &mut local);
+    let residual = |x: &Vector<T>, f: &mut Vector<T>| da.eval_points(&cavity, x, f, &mut local);
     let info = match jacobian {
         JacobianType::Fd => {
             let mut fd = FdColoring::new(da.create_matrix()?, &da.coloring())?;
@@ -138,6 +215,12 @@ fn run<T: RealScalar>(comm: &Comm, options: &Options) -> Result<()> {
             let mut j = da.create_matrix()?;
             let mut compute = |x: &Vector<T>, j: &mut CsrMat<T>| ad.compute(&cavity, x, j);
             snes.solve(residual, Jacobian::Matrix(&mut j, &mut compute), &mut x)?
+        }
+        JacobianType::AdProduct => {
+            let mut ad = AdProduct::new(&da);
+            let mut product =
+                |x: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>| ad.apply(&cavity, x, a, y);
+            snes.solve(residual, Jacobian::Product(&mut product), &mut x)?
         }
     };
     if comm.rank() == 0 {
@@ -165,102 +248,4 @@ fn initial_guess<T: Scalar>(p: &Params, da: &Da, x: &mut Vector<T>) -> Result<()
         }
     }
     Ok(())
-}
-
-/// The residual on the owned points. The difference formulas are scaled by the cell area
-/// `hx * hy`, so the coefficients are of order one.
-fn form_function_local<T: Scalar>(
-    p: &Params,
-    mx: GlobalIndex,
-    my: GlobalIndex,
-    x: &GhostedView<T, 4>,
-    f: &mut OwnedViewMut<T, 4>,
-) {
-    let c = T::from_f64;
-    let dhx = (mx - 1) as f64;
-    let dhy = (my - 1) as f64;
-    let (hx, hy) = (1.0 / dhx, 1.0 / dhy);
-    let (hxdhy, hydhx) = (c(hx * dhy), c(hy * dhx));
-    let (dhx, dhy, hx, hy) = (c(dhx), c(dhy), c(hx), c(hy));
-    let r = f.region();
-    let (mut xints, mut xinte, mut yints, mut yinte) = (r.xs, r.xe, r.ys, r.ye);
-
-    if yints == 0 {
-        let j = 0;
-        yints += 1;
-        for i in r.xs..r.xe {
-            let (q, n) = (x[(i, j)], x[(i, j + 1)]);
-            f[(i, j)] = [
-                q[U],
-                q[V],
-                q[OMEGA] + (n[U] - q[U]) * dhy,
-                q[TEMP] - n[TEMP],
-            ];
-        }
-    }
-    if yinte == my {
-        let j = my - 1;
-        yinte -= 1;
-        for i in r.xs..r.xe {
-            let (q, s) = (x[(i, j)], x[(i, j - 1)]);
-            f[(i, j)] = [
-                q[U] - c(p.lid),
-                q[V],
-                q[OMEGA] + (q[U] - s[U]) * dhy,
-                q[TEMP] - s[TEMP],
-            ];
-        }
-    }
-    if xints == 0 {
-        let i = 0;
-        xints += 1;
-        for j in r.ys..r.ye {
-            let (q, e) = (x[(i, j)], x[(i + 1, j)]);
-            f[(i, j)] = [q[U], q[V], q[OMEGA] - (e[V] - q[V]) * dhx, q[TEMP]];
-        }
-    }
-    if xinte == mx {
-        let i = mx - 1;
-        xinte -= 1;
-        let heated = c(if p.grashof > 0.0 { 1.0 } else { 0.0 });
-        for j in r.ys..r.ye {
-            let (q, w) = (x[(i, j)], x[(i - 1, j)]);
-            f[(i, j)] = [q[U], q[V], q[OMEGA] - (q[V] - w[V]) * dhx, q[TEMP] - heated];
-        }
-    }
-
-    let (two, half) = (c(2.0), c(0.5));
-    let half_grashof = c(0.5 * p.grashof);
-    let prandtl = c(p.prandtl);
-    for j in yints..yinte {
-        for i in xints..xinte {
-            let q = x[(i, j)];
-            let (w, e, s, n) = (x[(i - 1, j)], x[(i + 1, j)], x[(i, j - 1)], x[(i, j + 1)]);
-            // Convective coefficients for upwinding.
-            let vx = q[U];
-            let avx = T::from_real(vx.abs());
-            let (vxp, vxm) = (half * (vx + avx), half * (vx - avx));
-            let vy = q[V];
-            let avy = T::from_real(vy.abs());
-            let (vyp, vym) = (half * (vy + avy), half * (vy - avy));
-            let lap = |k: usize| {
-                let u = q[k];
-                (two * u - w[k] - e[k]) * hydhx + (two * u - s[k] - n[k]) * hxdhy
-            };
-            let fu = lap(U) - half * (n[OMEGA] - s[OMEGA]) * hx;
-            let fv = lap(V) + half * (e[OMEGA] - w[OMEGA]) * hy;
-            let u = q[OMEGA];
-            let fomega = lap(OMEGA)
-                + (vxp * (u - w[OMEGA]) + vxm * (e[OMEGA] - u)) * hy
-                + (vyp * (u - s[OMEGA]) + vym * (n[OMEGA] - u)) * hx
-                - half_grashof * (e[TEMP] - w[TEMP]) * hy;
-            let u = q[TEMP];
-            let ftemp = lap(TEMP)
-                + prandtl
-                    * ((vxp * (u - w[TEMP]) + vxm * (e[TEMP] - u)) * hy
-                        + (vyp * (u - s[TEMP]) + vym * (n[TEMP] - u)) * hx);
-            f[(i, j)] = [fu, fv, fomega, ftemp];
-        }
-    }
-    log::add_flops(84.0 * r.len() as f64);
 }

@@ -2,9 +2,9 @@
 //! differentiation, and Newton's method. Run it with any number of processes.
 
 use oxpetsc::{
-    AdJacobian, Boundary, CsrMat, Da, DaBuilder, Env, FdColoring, FdStep, GhostedView, GlobalIndex,
-    Jacobian, LocalFunction, MemSpace, OwnedViewMut, Result, Scalar, Snes, SnesConvergedReason,
-    Stencil, Vector,
+    AdJacobian, AdProduct, Boundary, CsrMat, Da, DaBuilder, Env, FdColoring, FdStep, GhostedView,
+    GlobalIndex, Jacobian, MemSpace, Patch, PointFunction, Result, Scalar, Snes,
+    SnesConvergedReason, Stencil, Vector,
 };
 
 /// The value at point `p`, wrapped into the grid, and degree of freedom `c`.
@@ -190,12 +190,12 @@ fn main() -> Result<()> {
     let separate = DaBuilder::new_2d(world, 17, 13)
         .mem_space(MemSpace::Separate)
         .build()?;
-    let kinds = ["wp", "ds", "exact", "ad", "mf"];
+    let kinds = ["wp", "ds", "exact", "ad", "mf", "product"];
     for (kind, da) in kinds.iter().flat_map(|k| [(*k, &da), (*k, &separate)]) {
         let mut x = da.global_vector::<f64>();
         let mut local = da.local_vec();
         let residual =
-            |x: &Vector<f64>, f: &mut Vector<f64>| da.eval_local(&bratu, x, f, &mut local);
+            |x: &Vector<f64>, f: &mut Vector<f64>| da.eval_points(&bratu, x, f, &mut local);
         let mut snes = Snes::new(world);
         snes.set_tolerances(1e-50, 1e-10, 1e-12)?;
         let info = match kind {
@@ -211,6 +211,13 @@ fn main() -> Result<()> {
                 snes.solve(residual, Jacobian::Matrix(&mut j, &mut jacobian), &mut x)?
             }
             "mf" => snes.solve(residual, Jacobian::MatrixFree, &mut x)?,
+            "product" => {
+                let mut ad = AdProduct::new(da);
+                let mut product = |x: &Vector<f64>, a: &Vector<f64>, y: &mut Vector<f64>| {
+                    ad.apply(&bratu, x, a, y)
+                };
+                snes.solve(residual, Jacobian::Product(&mut product), &mut x)?
+            }
             _ => {
                 let mut ad = AdJacobian::new(da);
                 let mut j = da.create_matrix()?;
@@ -243,9 +250,14 @@ struct Bratu {
     my: GlobalIndex,
 }
 
-impl LocalFunction<1> for Bratu {
-    fn eval<S: Scalar>(&self, u: &GhostedView<S, 1>, f: &mut OwnedViewMut<S, 1>) -> Result<()> {
+impl PointFunction<1> for Bratu {
+    fn eval<S: Scalar>(&self, u: &Patch<S, 1>) -> [S; 1] {
         let (mx, my) = (self.mx, self.my);
+        let (i, j) = (u.i(), u.j());
+        let [c] = u[(0, 0)];
+        if i == 0 || j == 0 || i == mx - 1 || j == my - 1 {
+            return [c];
+        }
         let (hx, hy) = (1.0 / (mx - 1) as f64, 1.0 / (my - 1) as f64);
         let (two, sx, sy, sl) = (
             S::from_f64(2.0),
@@ -253,20 +265,9 @@ impl LocalFunction<1> for Bratu {
             S::from_f64(hx / hy),
             S::from_f64(hx * hy * self.lambda),
         );
-        let r = f.region();
-        for j in r.ys..r.ye {
-            for i in r.xs..r.xe {
-                let [c] = u[(i, j)];
-                f[(i, j)] = [if i == 0 || j == 0 || i == mx - 1 || j == my - 1 {
-                    c
-                } else {
-                    let uxx = (two * c - u[(i - 1, j)][0] - u[(i + 1, j)][0]) * sx;
-                    let uyy = (two * c - u[(i, j - 1)][0] - u[(i, j + 1)][0]) * sy;
-                    uxx + uyy - sl * c.exp()
-                }];
-            }
-        }
-        Ok(())
+        let uxx = (two * c - u[(-1, 0)][0] - u[(1, 0)][0]) * sx;
+        let uyy = (two * c - u[(0, -1)][0] - u[(0, 1)][0]) * sy;
+        [uxx + uyy - sl * c.exp()]
     }
 }
 
@@ -308,14 +309,10 @@ fn bratu_jacobian(da: &Da, p: &Bratu, x: &Vector<f64>, j: &mut CsrMat<f64>) -> R
 /// `f_i = u_{i-2} + u_{i-1} u_i^2 - exp(u_{i+1})` on a periodic 1-D grid.
 struct Periodic;
 
-impl LocalFunction<1> for Periodic {
-    fn eval<S: Scalar>(&self, u: &GhostedView<S, 1>, f: &mut OwnedViewMut<S, 1>) -> Result<()> {
-        let r = f.region();
-        for i in r.xs..r.xe {
-            let [c] = u[i];
-            f[i] = [u[i - 2][0] + u[i - 1][0] * c * c - u[i + 1][0].exp()];
-        }
-        Ok(())
+impl PointFunction<1> for Periodic {
+    fn eval<S: Scalar>(&self, u: &Patch<S, 1>) -> [S; 1] {
+        let [c] = u[0];
+        [u[-2][0] + u[-1][0] * c * c - u[1][0].exp()]
     }
 }
 

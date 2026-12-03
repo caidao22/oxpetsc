@@ -1,43 +1,40 @@
-//! Jacobians by forward-mode automatic differentiation with the grid's coloring.
+//! Jacobians by forward-mode automatic differentiation, one grid point at a time.
 
-use crate::{Da, LocalFunction};
-use oxpetsc_core::{Dual, RealScalar, Result, ensure, log_event};
+use crate::point::Walk;
+use crate::{Da, Patch, PointFunction, Stencil};
+use oxpetsc_core::{Dual, GlobalIndex, RealScalar, Result, ensure, log_event};
 use oxpetsc_mat::{Csr, CsrMat};
 use oxpetsc_vec::Vector;
 
-/// The most colors differentiated in one evaluation. More lanes than colors cost time, and
-/// passes cost about one function evaluation each.
+/// The most inputs differentiated in one evaluation. More lanes than inputs cost time.
 const MAX_LANES: usize = 20;
 
-/// Computes exact sparse Jacobians of a [`LocalFunction`] by automatic differentiation.
+/// No matrix entries for this offset.
+const NONE: u32 = u32::MAX;
+
+/// Computes exact sparse Jacobians of a [`PointFunction`] by automatic differentiation.
 ///
-/// The function runs on [`Dual`] numbers whose derivative directions are colors of
-/// [`Da::coloring`]: each unknown of color `k` gets derivative one in direction `k`. Columns of
-/// one color share no row, so the derivative of `f_i` in direction `k` is the entry of row `i` in
-/// the column of color `k`. One evaluation covers up to 20 colors. Unlike
-/// [`FdColoring`](oxpetsc_mat::FdColoring), the entries have no truncation error and need no step.
-/// The work arrays hold one more value per local unknown than the colors of one evaluation.
+/// At each owned point, the function runs on [`Dual`] numbers whose derivative directions are
+/// the values of the point's stencil, so one evaluation gives the point's rows of the Jacobian.
+/// Stencils with more than 20 values take several evaluations. No coloring is needed, and,
+/// unlike [`FdColoring`](oxpetsc_mat::FdColoring), the entries have no truncation error.
 ///
 /// # Examples
 ///
 /// ```
 /// use oxpetsc_core::{Comm, Result, Scalar};
-/// use oxpetsc_dm::{AdJacobian, DaBuilder, GhostedView, LocalFunction, OwnedViewMut};
+/// use oxpetsc_dm::{AdJacobian, DaBuilder, Patch, PointFunction};
 ///
 /// // f = x^2 - (west + east) at interior points, x at the boundary.
 /// struct F;
-/// impl LocalFunction<1> for F {
-///     fn eval<S: Scalar>(&self, x: &GhostedView<S, 1>, f: &mut OwnedViewMut<S, 1>) -> Result<()> {
-///         let r = f.region();
-///         for i in r.xs..r.xe {
-///             let [u] = x[i];
-///             f[i] = if i == 0 || i == 4 {
-///                 [u]
-///             } else {
-///                 [u * u - x[i - 1][0] - x[i + 1][0]]
-///             };
+/// impl PointFunction<1> for F {
+///     fn eval<S: Scalar>(&self, x: &Patch<S, 1>) -> [S; 1] {
+///         let [u] = x[0];
+///         if x.i() == 0 || x.i() == 4 {
+///             [u]
+///         } else {
+///             [u * u - x[-1][0] - x[1][0]]
 ///         }
-///         Ok(())
 ///     }
 /// }
 ///
@@ -54,65 +51,75 @@ const MAX_LANES: usize = 20;
 #[derive(Debug)]
 pub struct AdJacobian<'a, T: RealScalar> {
     da: &'a Da,
-    ncolors: usize,
-    // The colors of the ghosted and of the owned unknowns.
-    local_colors: Vec<u32>,
-    owned_colors: Vec<u32>,
+    walk: Walk,
+    // The stencil offsets, x fastest.
+    offsets: Vec<[GlobalIndex; 3]>,
+    // A box holding one stencil: its point strides and the point at its center.
+    box_strides: [usize; 3],
+    box_center: usize,
     // x on the ghosted points.
     local: Vec<T>,
+    // For each owned point and offset: (column in the point's rows << 1) | block, or NONE.
+    positions: Vec<u32>,
+    // The matrix that `positions` belongs to.
+    pattern: Option<u64>,
     work: Work<T>,
 }
 
-/// Dual numbers for x on the ghosted points and f on the owned points, with as many lanes as
-/// colors fit in one evaluation, rounded up to a multiple of 4.
+/// The stencil box in dual numbers, with as many lanes as inputs fit in one evaluation, rounded
+/// up to a multiple of 4.
 #[derive(Debug)]
 enum Work<T> {
-    L4(Vec<Dual<T, 4>>, Vec<Dual<T, 4>>),
-    L8(Vec<Dual<T, 8>>, Vec<Dual<T, 8>>),
-    L12(Vec<Dual<T, 12>>, Vec<Dual<T, 12>>),
-    L16(Vec<Dual<T, 16>>, Vec<Dual<T, 16>>),
-    L20(Vec<Dual<T, 20>>, Vec<Dual<T, 20>>),
-}
-
-/// What one evaluation needs besides the dual arrays.
-struct Pass<'b, T, F> {
-    da: &'b Da,
-    fun: &'b F,
-    ncolors: usize,
-    local: &'b [T],
-    local_colors: &'b [u32],
-    owned_colors: &'b [u32],
-    ghost_colors: &'b [u32],
+    L4(Vec<Dual<T, 4>>),
+    L8(Vec<Dual<T, 8>>),
+    L12(Vec<Dual<T, 12>>),
+    L16(Vec<Dual<T, 16>>),
+    L20(Vec<Dual<T, 20>>),
 }
 
 impl<'a, T: RealScalar> AdJacobian<'a, T> {
     /// Prepares to differentiate functions on `da`.
     pub fn new(da: &'a Da) -> Self {
-        let mut local_colors = Vec::with_capacity(da.ghosted().len() * da.dof());
-        for p in da.ghosted_points() {
-            local_colors.extend((0..da.dof()).map(|c| da.color(p, c)));
+        let s = da.stencil_width() as GlobalIndex;
+        let reach = |d: usize| if d < da.dim() { -s..=s } else { 0..=0 };
+        let mut offsets = Vec::new();
+        for dk in reach(2) {
+            for dj in reach(1) {
+                for di in reach(0) {
+                    let axes = [di, dj, dk].iter().filter(|&&d| d != 0).count();
+                    if da.stencil() == Stencil::Box || axes <= 1 {
+                        offsets.push([di, dj, dk]);
+                    }
+                }
+            }
         }
-        let ncolors = da.ncolors();
-        let (nx, nf) = (local_colors.len(), da.owned().len() * da.dof());
-        let passes = ncolors.div_ceil(MAX_LANES).max(1);
-        let work = match ncolors.div_ceil(passes).next_multiple_of(4) {
-            0..=4 => Work::L4(vec![Dual::default(); nx], vec![Dual::default(); nf]),
-            5..=8 => Work::L8(vec![Dual::default(); nx], vec![Dual::default(); nf]),
-            9..=12 => Work::L12(vec![Dual::default(); nx], vec![Dual::default(); nf]),
-            13..=16 => Work::L16(vec![Dual::default(); nx], vec![Dual::default(); nf]),
-            _ => Work::L20(vec![Dual::default(); nx], vec![Dual::default(); nf]),
+        let w = 2 * da.stencil_width() + 1;
+        let box_strides = [1, w, w * w];
+        let box_center = (0..da.dim()).map(|d| box_strides[d] * (w / 2)).sum();
+        let nbox = w.pow(da.dim() as u32) * da.dof();
+        let inputs = offsets.len() * da.dof();
+        let passes = inputs.div_ceil(MAX_LANES).max(1);
+        let work = match inputs.div_ceil(passes).next_multiple_of(4) {
+            0..=4 => Work::L4(vec![Dual::default(); nbox]),
+            5..=8 => Work::L8(vec![Dual::default(); nbox]),
+            9..=12 => Work::L12(vec![Dual::default(); nbox]),
+            13..=16 => Work::L16(vec![Dual::default(); nbox]),
+            _ => Work::L20(vec![Dual::default(); nbox]),
         };
         AdJacobian {
             da,
-            ncolors,
-            owned_colors: da.coloring(),
+            walk: Walk::new(da),
+            offsets,
+            box_strides,
+            box_center,
             local: da.local_vec(),
-            local_colors,
+            positions: Vec::new(),
+            pattern: None,
             work,
         }
     }
 
-    /// The number of evaluations of the function per Jacobian.
+    /// The number of evaluations of the function per point and Jacobian.
     pub fn evaluations(&self) -> usize {
         let lanes = match self.work {
             Work::L4(..) => 4,
@@ -121,22 +128,22 @@ impl<'a, T: RealScalar> AdJacobian<'a, T> {
             Work::L16(..) => 16,
             Work::L20(..) => 20,
         };
-        self.ncolors.div_ceil(lanes)
+        (self.offsets.len() * self.da.dof()).div_ceil(lanes)
     }
 
     /// Fills `mat` with the Jacobian of `fun` at `x`. Collective.
     ///
-    /// `mat` needs the pattern of [`Da::create_matrix`] or a pattern with the same coloring.
-    /// Entries outside the pattern are dropped.
+    /// `mat` needs the pattern of [`Da::create_matrix`], or that pattern without some stencil
+    /// points, whose entries are then dropped.
     ///
     /// # Errors
     ///
-    /// - `Incompatible` if `x` or `mat` does not belong to the grid, or `D` is not the number of
-    ///   degrees of freedom.
-    /// - Errors that `fun` returns.
+    /// - `Incompatible` if `x` or `mat` does not belong to the grid, `mat` has another pattern,
+    ///   or `D` is not the number of degrees of freedom.
+    /// - `Unsupported` if `x` is in a memory space without CPU kernels.
     /// - `Comm` if the communication library fails.
     #[track_caller]
-    pub fn compute<F: LocalFunction<D>, const D: usize>(
+    pub fn compute<F: PointFunction<D>, const D: usize>(
         &mut self,
         fun: &F,
         x: &Vector<T>,
@@ -144,76 +151,265 @@ impl<'a, T: RealScalar> AdJacobian<'a, T> {
     ) -> Result<()> {
         let da = self.da;
         ensure!(
+            D == da.dof(),
+            Incompatible,
+            "a function with {D} values per point on a grid with {} degrees of freedom",
+            da.dof()
+        );
+        ensure!(
             mat.rows().same(da.layout()) && mat.cols().same(da.layout()),
             Incompatible,
             "the matrix does not belong to this grid"
         );
-        let _e = log_event!("MatADColorApply");
+        let _e = log_event!("MatADPointApply");
         da.global_to_local(x, &mut self.local)?;
-        let ghost_colors: Vec<u32> = mat
-            .garray()
-            .iter()
-            .map(|&g| {
-                let (p, c) = da.point_of(g);
-                da.color(p, c)
-            })
-            .collect();
+        if self.pattern != Some(mat.id()) {
+            self.find_positions::<D>(mat)?;
+            self.pattern = Some(mat.id());
+        }
         let pass = Pass {
-            da,
-            fun,
-            ncolors: self.ncolors,
+            walk: &self.walk,
+            offsets: &self.offsets,
+            box_strides: self.box_strides,
+            box_center: self.box_center,
             local: &self.local,
-            local_colors: &self.local_colors,
-            owned_colors: &self.owned_colors,
-            ghost_colors: &ghost_colors,
+            positions: &self.positions,
         };
         let (diag, offd) = mat.blocks_mut();
         match &mut self.work {
-            Work::L4(xd, fd) => pass.run(xd, fd, diag, offd),
-            Work::L8(xd, fd) => pass.run(xd, fd, diag, offd),
-            Work::L12(xd, fd) => pass.run(xd, fd, diag, offd),
-            Work::L16(xd, fd) => pass.run(xd, fd, diag, offd),
-            Work::L20(xd, fd) => pass.run(xd, fd, diag, offd),
+            Work::L4(b) => pass.run(fun, b, diag, offd),
+            Work::L8(b) => pass.run(fun, b, diag, offd),
+            Work::L12(b) => pass.run(fun, b, diag, offd),
+            Work::L16(b) => pass.run(fun, b, diag, offd),
+            Work::L20(b) => pass.run(fun, b, diag, offd),
+        }
+        Ok(())
+    }
+
+    /// Finds where the columns of each stencil point start in the rows of each owned point. All
+    /// rows of a point hold the `D` columns of a stencil point at the same place.
+    fn find_positions<const D: usize>(&mut self, mat: &CsrMat<T>) -> Result<()> {
+        let (da, walk) = (self.da, self.walk);
+        let blocks = [mat.diag_block(), mat.offd_block()];
+        let garray = mat.garray();
+        let mut positions = Vec::with_capacity(walk.owned.len() * self.offsets.len());
+        let mut pattern_ok = true;
+        walk.for_each(|n, _, p| {
+            let reach = walk.reach(p);
+            for o in &self.offsets {
+                positions.push(NONE);
+                if !reach.contains(*o) {
+                    continue;
+                }
+                let q = da.wrap([0, 1, 2].map(|d| p[d] + o[d]));
+                let (block, col) = if walk.owned.contains((q[0], q[1], q[2])) {
+                    (0, walk.owned.offset((q[0], q[1], q[2])) * D)
+                } else {
+                    match garray.binary_search(&da.index_of(q, 0)) {
+                        Ok(c) => (1, c),
+                        Err(_) => continue,
+                    }
+                };
+                let (ptr, cols) = (blocks[block].rowptr(), blocks[block].col_indices());
+                let row = &cols[ptr[n * D]..ptr[n * D + 1]];
+                let Some(off) = row.iter().position(|&c| c as usize == col) else {
+                    continue;
+                };
+                let complete = (0..D).all(|c| {
+                    let (start, end) = (ptr[n * D + c] + off, ptr[n * D + c + 1]);
+                    end >= start + D && (0..D).all(|cc| cols[start + cc] as usize == col + cc)
+                });
+                pattern_ok &= complete;
+                *positions.last_mut().expect("pushed above") = ((off as u32) << 1) | block as u32;
+            }
+        });
+        ensure!(
+            pattern_ok,
+            Incompatible,
+            "the matrix does not have the pattern of Da::create_matrix"
+        );
+        self.positions = positions;
+        Ok(())
+    }
+}
+
+/// What the evaluations need besides the dual numbers.
+struct Pass<'b, T> {
+    walk: &'b Walk,
+    offsets: &'b [[GlobalIndex; 3]],
+    box_strides: [usize; 3],
+    box_center: usize,
+    local: &'b [T],
+    positions: &'b [u32],
+}
+
+impl<T: RealScalar> Pass<'_, T> {
+    /// For each group of `N` inputs, evaluates the function on duals at each owned point and
+    /// adds the derivatives to the point's rows.
+    fn run<F: PointFunction<D>, const D: usize, const N: usize>(
+        &self,
+        fun: &F,
+        buf: &mut [Dual<T, N>],
+        diag: &mut Csr<T>,
+        offd: &mut Csr<T>,
+    ) {
+        let (dptr, _, dvals) = diag.pattern_values_mut();
+        let (optr, _, ovals) = offd.pattern_values_mut();
+        // Offsets that wrap onto one point add to the same entry, so entries start at zero.
+        dvals.fill(T::ZERO);
+        ovals.fill(T::ZERO);
+        let walk = self.walk;
+        let at = |s: [usize; 3], o: &[GlobalIndex; 3]| {
+            (o[0] as isize + o[1] as isize * s[1] as isize + o[2] as isize * s[2] as isize)
+                * D as isize
+        };
+        let gs = walk.ghosted_strides();
+        let ghost: Vec<isize> = self.offsets.iter().map(|o| at(gs, o)).collect();
+        let boxed: Vec<usize> = self
+            .offsets
+            .iter()
+            .map(|o| (self.box_center as isize * D as isize + at(self.box_strides, o)) as usize)
+            .collect();
+        let m = self.offsets.len();
+        let lane = |k: usize, start: usize| k.checked_sub(start).filter(|&l| l < N);
+        for start in (0..m * D).step_by(N) {
+            // Input k = t D + c is the value c at offset t. Its derivatives stay for the pass.
+            for (t, &b) in boxed.iter().enumerate() {
+                for c in 0..D {
+                    buf[b + c] = match lane(t * D + c, start) {
+                        Some(l) => Dual::variable(T::ZERO, l),
+                        None => Dual::constant(T::ZERO),
+                    };
+                }
+            }
+            let offsets = start / D..(start + N).div_ceil(D).min(m);
+            walk.for_each(|n, center, p| {
+                let reach = walk.reach(p);
+                for (t, o) in self.offsets.iter().enumerate() {
+                    if reach.contains(*o) {
+                        let g = (center as isize * D as isize + ghost[t]) as usize;
+                        for c in 0..D {
+                            let d = &mut buf[boxed[t] + c];
+                            *d = Dual::new(self.local[g + c], *d.derivatives());
+                        }
+                    }
+                }
+                let f = fun.eval(&Patch::new(
+                    &*buf,
+                    self.box_center,
+                    self.box_strides,
+                    p,
+                    walk,
+                ));
+                let positions = &self.positions[n * m..(n + 1) * m];
+                for t in offsets.clone() {
+                    let pos = positions[t];
+                    if pos == NONE {
+                        continue;
+                    }
+                    let (vals, ptr) = if pos & 1 == 0 {
+                        (&mut *dvals, dptr)
+                    } else {
+                        (&mut *ovals, optr)
+                    };
+                    let off = (pos >> 1) as usize;
+                    for (c, fc) in f.iter().enumerate() {
+                        let row = ptr[n * D + c] + off;
+                        for cc in 0..D {
+                            if let Some(l) = lane(t * D + cc, start) {
+                                vals[row + cc] += fc.derivatives()[l];
+                            }
+                        }
+                    }
+                }
+            });
         }
     }
 }
 
-impl<T: RealScalar, F> Pass<'_, T, F> {
-    /// Evaluates the function on duals for each group of `N` colors and stores the derivatives.
-    fn run<const D: usize, const N: usize>(
-        &self,
-        xd: &mut [Dual<T, N>],
-        fd: &mut [Dual<T, N>],
-        diag: &mut Csr<T>,
-        offd: &mut Csr<T>,
-    ) -> Result<()>
-    where
-        F: LocalFunction<D>,
-    {
-        for start in (0..self.ncolors).step_by(N) {
-            let lane = |c: u32| (c as usize).checked_sub(start).filter(|&k| k < N);
-            for ((x, &v), &c) in xd.iter_mut().zip(self.local).zip(self.local_colors) {
-                *x = match lane(c) {
-                    Some(k) => Dual::variable(v, k),
-                    None => Dual::constant(v),
-                };
-            }
-            let xv = self.da.ghosted_view::<_, D>(xd)?;
-            let mut fv = self.da.owned_view::<_, D>(fd)?;
-            self.fun.eval(&xv, &mut fv)?;
-            for (block, colors) in [
-                (&mut *diag, self.owned_colors),
-                (&mut *offd, self.ghost_colors),
-            ] {
-                let (rowptr, cols, values) = block.pattern_values_mut();
-                for (r, fr) in fd.iter().enumerate() {
-                    for p in rowptr[r]..rowptr[r + 1] {
-                        if let Some(k) = lane(colors[cols[p] as usize]) {
-                            values[p] = fr.derivatives()[k];
-                        }
-                    }
-                }
-            }
+/// Computes exact Jacobian-vector products `y = J(x) a` of a [`PointFunction`] by automatic
+/// differentiation, for matrix-free Newton methods (`Jacobian::Product` of oxpetsc-snes).
+///
+/// The function runs once on [`Dual`] numbers with value `x` and derivative `a`, so a product
+/// costs about two function evaluations and one ghost update. Unlike differences of the
+/// function, the product needs no step and has no truncation error.
+///
+/// # Examples
+///
+/// ```
+/// use oxpetsc_core::{Comm, Result, Scalar};
+/// use oxpetsc_dm::{AdProduct, DaBuilder, Patch, PointFunction};
+///
+/// // f = x^2 + east, so J a = 2 x a + a_east.
+/// struct F;
+/// impl PointFunction<1> for F {
+///     fn eval<S: Scalar>(&self, x: &Patch<S, 1>) -> [S; 1] {
+///         let [u] = x[0];
+///         if x.i() == 2 { [u * u] } else { [u * u + x[1][0]] }
+///     }
+/// }
+///
+/// # fn main() -> Result<()> {
+/// let da = DaBuilder::new_1d(&Comm::serial(), 3).build()?;
+/// let mut x = da.global_vector::<f64>();
+/// x.as_mut_slice().copy_from_slice(&[1.0, 2.0, 3.0]);
+/// let mut a = da.global_vector();
+/// a.as_mut_slice().copy_from_slice(&[1.0, 0.0, 1.0]);
+/// let mut y = da.global_vector();
+/// AdProduct::new(&da).apply(&F, &x, &a, &mut y)?;
+/// assert_eq!(y.as_slice(), &[2.0, 1.0, 6.0]);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct AdProduct<'a, T: RealScalar> {
+    da: &'a Da,
+    xa: Vector<Dual<T, 1>>,
+    f: Vector<Dual<T, 1>>,
+    local: Vec<Dual<T, 1>>,
+}
+
+impl<'a, T: RealScalar> AdProduct<'a, T> {
+    /// Prepares products of functions on `da`.
+    pub fn new(da: &'a Da) -> Self {
+        AdProduct {
+            da,
+            xa: da.global_vector(),
+            f: da.global_vector(),
+            local: da.local_vec(),
+        }
+    }
+
+    /// Sets `y = J(x) a` for the Jacobian `J` of `fun`. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if a vector does not belong to the grid or `D` is not the number of
+    ///   degrees of freedom.
+    /// - `Unsupported` if the vectors are in a memory space without CPU kernels.
+    /// - `Comm` if the communication library fails.
+    #[track_caller]
+    pub fn apply<F: PointFunction<D>, const D: usize>(
+        &mut self,
+        fun: &F,
+        x: &Vector<T>,
+        a: &Vector<T>,
+        y: &mut Vector<T>,
+    ) -> Result<()> {
+        let layout = self.da.layout();
+        ensure!(
+            [x, a, &*y].iter().all(|v| v.layout().same(layout)),
+            Incompatible,
+            "the vectors do not belong to this grid"
+        );
+        let _e = log_event!("MatMultAD");
+        for ((d, &v), &w) in self.xa.cpu_mut()?.iter_mut().zip(x.cpu()?).zip(a.cpu()?) {
+            *d = Dual::new(v, [w]);
+        }
+        self.da
+            .eval_points(fun, &self.xa, &mut self.f, &mut self.local)?;
+        for (v, d) in y.cpu_mut()?.iter_mut().zip(self.f.cpu()?) {
+            *v = d.derivatives()[0];
         }
         Ok(())
     }
@@ -222,98 +418,131 @@ impl<T: RealScalar, F> Pass<'_, T, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DaBuilder, GhostedView, OwnedViewMut, Stencil};
-    use oxpetsc_core::{Comm, GlobalIndex, Scalar};
+    use crate::{Boundary, DaBuilder};
+    use oxpetsc_core::{Comm, Scalar};
 
     // A nonlinear function that couples both components of every point in the stencil.
     struct Coupled {
         stencil: Stencil,
         width: GlobalIndex,
-        mx: GlobalIndex,
-        my: GlobalIndex,
+        m: [GlobalIndex; 2],
+        periodic: bool,
     }
 
-    impl LocalFunction<2> for Coupled {
-        fn eval<S: Scalar>(&self, x: &GhostedView<S, 2>, f: &mut OwnedViewMut<S, 2>) -> Result<()> {
-            let r = f.region();
+    impl PointFunction<2> for Coupled {
+        fn eval<S: Scalar>(&self, x: &Patch<S, 2>) -> [S; 2] {
             let s = self.width;
-            for j in r.ys..r.ye {
-                for i in r.xs..r.xe {
-                    let [u0, u1] = x[(i, j)];
-                    let (mut f0, mut f1) = (u0 * u1, u1.exp());
-                    for dj in -s..=s {
-                        for di in -s..=s {
-                            let (pi, pj) = (i + di, j + dj);
-                            let star = di == 0 || dj == 0;
-                            if (di, dj) == (0, 0)
-                                || !(0..self.mx).contains(&pi)
-                                || !(0..self.my).contains(&pj)
-                                || (self.stencil == Stencil::Star && !star)
-                            {
-                                continue;
-                            }
-                            let [n0, n1] = x[(pi, pj)];
-                            let w = S::from_f64(2.5 + 0.3 * di as f64 + 0.2 * dj as f64);
-                            f0 += w * n0 * u1;
-                            f1 -= n1 * n0 / w;
-                        }
+            let [u0, u1] = x[(0, 0)];
+            let (mut f0, mut f1) = (u0 * u1, u1.exp());
+            for dj in -s..=s {
+                for di in -s..=s {
+                    let q = [x.i() + di, x.j() + dj];
+                    let inside = self.periodic || (0..2).all(|d| (0..self.m[d]).contains(&q[d]));
+                    let star = di == 0 || dj == 0;
+                    if (di, dj) == (0, 0) || !inside || (self.stencil == Stencil::Star && !star) {
+                        continue;
                     }
-                    f[(i, j)] = [f0, f1];
+                    let [n0, n1] = x[(di, dj)];
+                    let w = S::from_f64(2.5 + 0.3 * di as f64 + 0.2 * dj as f64);
+                    f0 += w * n0 * u1;
+                    f1 -= n1 * n0 / w;
                 }
             }
-            Ok(())
+            [f0, f1]
         }
     }
 
     #[test]
-    fn colored_jacobian_equals_column_by_column() -> Result<()> {
-        for (stencil, width) in [(Stencil::Box, 1), (Stencil::Star, 2), (Stencil::Box, 2)] {
-            let (mx, my) = (9, 7);
-            let da = DaBuilder::new_2d(&Comm::serial(), mx, my)
+    fn jacobian_equals_column_by_column() -> Result<()> {
+        // The last grid is periodic and 2 wide in x, so offsets -1 and 1 reach the same point.
+        let cases = [
+            (Stencil::Box, 1, [9, 7], false, 1),
+            (Stencil::Star, 2, [9, 7], false, 1),
+            (Stencil::Box, 2, [9, 7], false, 3),
+            (Stencil::Box, 1, [2, 5], true, 1),
+        ];
+        for (stencil, width, m, periodic, evaluations) in cases {
+            let boundary = if periodic {
+                Boundary::Periodic
+            } else {
+                Boundary::None
+            };
+            let da = DaBuilder::new_2d(&Comm::serial(), m[0], m[1])
                 .dof(2)
                 .stencil(stencil)
                 .stencil_width(width)
+                .boundary(&[boundary, boundary])
                 .build()?;
             let fun = Coupled {
                 stencil,
                 width: width as GlobalIndex,
-                mx,
-                my,
+                m,
+                periodic,
             };
             let mut x = da.global_vector::<f64>();
             for (k, v) in x.as_mut_slice().iter_mut().enumerate() {
                 *v = 0.05 * (k % 11) as f64 - 0.2;
             }
             let mut ad = AdJacobian::new(&da);
-            // 18 colors in one evaluation of 20 lanes, 50 in three of 20.
-            assert_eq!(ad.evaluations(), if width == 1 { 1 } else { 3 });
+            // 18 inputs in one evaluation of 20 lanes, 50 in three of 20.
+            assert_eq!(ad.evaluations(), evaluations);
             let mut j = da.create_matrix()?;
             ad.compute(&fun, &x, &mut j)?;
 
+            // The product equals the matrix times a vector.
+            let mut a = da.global_vector::<f64>();
+            for (k, v) in a.as_mut_slice().iter_mut().enumerate() {
+                *v = 1.0 - 0.3 * (k % 7) as f64;
+            }
+            let (mut ya, mut yj) = (da.global_vector(), da.global_vector());
+            AdProduct::new(&da).apply(&fun, &x, &a, &mut ya)?;
+            j.mult(&a, &mut yj)?;
+            for (p, q) in ya.as_slice().iter().zip(yj.as_slice()) {
+                assert!((p - q).abs() < 1e-13 * (1.0 + q.abs()), "{p} {q}");
+            }
+
             // On one process the local and global orderings agree, so column g is unknown g.
             let n = x.as_slice().len();
-            let mut f = vec![Dual::<f64, 1>::default(); n];
+            let mut xd = da.global_vector::<Dual<f64, 1>>();
+            let mut f = da.global_vector::<Dual<f64, 1>>();
+            let mut local = da.local_vec();
             for g in 0..n {
-                let xd: Vec<Dual<f64, 1>> = x
-                    .as_slice()
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &v)| Dual::new(v, [if k == g { 1.0 } else { 0.0 }]))
-                    .collect();
-                fun.eval(
-                    &da.ghosted_view::<_, 2>(&xd)?,
-                    &mut da.owned_view::<_, 2>(&mut f)?,
-                )?;
-                for (r, fr) in f.iter().enumerate() {
+                for (k, (d, &v)) in xd.as_mut_slice().iter_mut().zip(x.as_slice()).enumerate() {
+                    *d = Dual::new(v, [if k == g { 1.0 } else { 0.0 }]);
+                }
+                da.eval_points(&fun, &xd, &mut f, &mut local)?;
+                for (r, fr) in f.as_slice().iter().enumerate() {
                     let entry = j.row(r).into_iter().find(|&(c, _)| c as usize == g);
                     let d = fr.derivatives()[0];
+                    let case = format!("{stencil:?} {width} {m:?}: ({r}, {g})");
                     match entry {
-                        Some((_, v)) => assert_eq!(v, d, "{stencil:?} {width}: ({r}, {g})"),
-                        None => assert_eq!(d, 0.0, "{stencil:?} {width}: ({r}, {g})"),
+                        Some((_, v)) => assert!((v - d).abs() < 1e-14, "{case}: {v} {d}"),
+                        None => assert_eq!(d, 0.0, "{case}"),
                     }
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn other_patterns_are_refused() -> Result<()> {
+        let da = DaBuilder::new_1d(&Comm::serial(), 4).dof(2).build()?;
+        let mut builder = oxpetsc_mat::MatBuilder::square(da.layout());
+        // Row 0 couples to both values of point 1, row 1 to one of them.
+        for (r, c) in [(0, 0), (0, 2), (0, 3), (1, 1), (1, 2)] {
+            builder.insert(r, c, 0.0)?;
+        }
+        let mut j = builder.assemble()?;
+        let x = da.global_vector::<f64>();
+        struct Id;
+        impl PointFunction<2> for Id {
+            fn eval<S: Scalar>(&self, x: &Patch<S, 2>) -> [S; 2] {
+                x[0]
+            }
+        }
+        let e = AdJacobian::new(&da).compute(&Id, &x, &mut j).unwrap_err();
+        assert_eq!(e.kind(), oxpetsc_core::ErrorKind::Incompatible);
         Ok(())
     }
 }

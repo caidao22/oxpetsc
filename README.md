@@ -14,8 +14,9 @@ Milestone M2: distributed vectors, the star forest for communication, assembled 
 CG, GMRES, and FGMRES, the Jacobi, ILU(0), and block Jacobi preconditioners, structured grids in
 1, 2, and 3 dimensions with periodic boundaries, Jacobians by finite differences with coloring or
 by automatic differentiation, and Newton's method with line searches or matrix-free, in any scalar
-type. A residual written once over `Scalar` also runs on dual
-numbers, which gives its exact Jacobian on stable Rust. Preconditioners can run in single
+type. Residuals are given point by point, so they can later run on GPUs. A residual written once
+over `Scalar` also runs on dual numbers, which gives its exact Jacobian and exact matrix-free
+products on stable Rust. Preconditioners can run in single
 precision inside a double-precision solve (`-pc_precision single`).
 
 `make compare` runs four PETSc tutorials beside their ports on 1, 2, and 4 processes:
@@ -25,7 +26,8 @@ precision inside a double-precision solve (`-pc_precision single`).
 - `ex19` (`src/snes/tutorials/ex19.c`), the nonlinear driven cavity, matches PETSc in Newton,
   linear, and line search steps over 108 configurations, matrix-free ones included. The function
   norms agree to about 1e-7. With its exact Jacobian by AD (`-jacobian ad`), the steps still match
-  C's finite-difference runs in 27 more configurations.
+  C's finite-difference runs in 27 more configurations, and with exact matrix-free products by AD
+  (`-jacobian ad_product`) C's `-snes_mf` runs in 18 more.
 - `ex14` (`src/snes/tutorials/ex14.c`), the Bratu problem in 3-D, matches in 90 configurations.
 - `ex78` (`src/snes/tutorials/ex78.c`), a periodic problem in 1-D, matches in 30 configurations.
 

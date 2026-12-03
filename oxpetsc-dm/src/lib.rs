@@ -2,17 +2,19 @@
 //!
 //! A [`Da`] (PETSc's `DMDA`) distributes a logically rectangular grid over the processes. It
 //! creates vectors and matrices for the grid, updates ghost points, and colors the grid for
-//! Jacobians by finite differences or, with [`AdJacobian`], by automatic differentiation.
+//! Jacobians by finite differences. Residuals are given point by point as a [`PointFunction`],
+//! which [`Da::eval_points`] evaluates, [`AdJacobian`] differentiates, and [`AdProduct`]
+//! multiplies by its Jacobian.
 //!
 #![doc = include_str!("../options.md")]
 
 mod ad;
 mod da;
+mod point;
 
-pub use ad::AdJacobian;
-pub use da::{
-    Boundary, Da, DaBuilder, GhostedView, GridPoint, LocalFunction, OwnedViewMut, Region, Stencil,
-};
+pub use ad::{AdJacobian, AdProduct};
+pub use da::{Boundary, Da, DaBuilder, GhostedView, GridPoint, OwnedViewMut, Region, Stencil};
+pub use point::{Patch, PointFunction};
 
 #[cfg(test)]
 mod tests {

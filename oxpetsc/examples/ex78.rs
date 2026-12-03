@@ -11,8 +11,8 @@
 //!   mpiexec -n 2 ex78 -da_refine 3 -pc_type jacobi -snes_monitor
 
 use oxpetsc::{
-    AdJacobian, Boundary, CsrMat, Da, DaBuilder, Env, FdColoring, GhostedView, GlobalIndex,
-    Jacobian, LocalFunction, MatBuilder, OwnedViewMut, Result, Scalar, Snes, Vector,
+    AdJacobian, Boundary, CsrMat, Da, DaBuilder, Env, FdColoring, GlobalIndex, Jacobian,
+    MatBuilder, Patch, PointFunction, Result, Scalar, Snes, Vector,
 };
 use std::f64::consts::PI;
 
@@ -34,16 +34,12 @@ struct Periodic {
     m: GlobalIndex,
 }
 
-impl LocalFunction<1> for Periodic {
-    fn eval<S: Scalar>(&self, x: &GhostedView<S, 1>, f: &mut OwnedViewMut<S, 1>) -> Result<()> {
+impl PointFunction<1> for Periodic {
+    fn eval<S: Scalar>(&self, x: &Patch<S, 1>) -> [S; 1] {
         let h = 1.0 / self.m as f64;
         let (two, scale) = (S::from_f64(2.0), S::from_f64(1.0 / (h * h)));
-        let r = f.region();
-        for i in r.xs..r.xe {
-            let source = S::from_f64((2.0 * PI * i as f64 * h).sin());
-            f[i] = [(x[i - 1][0] - two * x[i][0] + x[i + 1][0]) * scale - source];
-        }
-        Ok(())
+        let source = S::from_f64((2.0 * PI * x.i() as f64 * h).sin());
+        [(x[-1][0] - two * x[0][0] + x[1][0]) * scale - source]
     }
 }
 
@@ -68,7 +64,7 @@ fn main() -> Result<()> {
 
     let mut x = da.global_vector();
     let mut local = da.local_vec();
-    let residual = |x: &Vector<f64>, f: &mut Vector<f64>| da.eval_local(&fun, x, f, &mut local);
+    let residual = |x: &Vector<f64>, f: &mut Vector<f64>| da.eval_points(&fun, x, f, &mut local);
     match jacobian {
         JacobianType::Exact => {
             let mut j = da.create_matrix()?;

@@ -40,6 +40,8 @@ EX19 = [
     "| -jacobian ad",
     "-ksp_type fgmres | -jacobian ad",
     "-grashof 1e4 -lidvelocity 10 | -jacobian ad",
+    "| -jacobian ad_product | -snes_mf",
+    "-grashof 1e4 -lidvelocity 10 | -jacobian ad_product | -snes_mf",
 ]
 EX14 = [
     "",

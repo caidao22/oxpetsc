@@ -124,7 +124,7 @@ impl Region {
 
     /// The position of a point in the region, x fastest. The point has the region's dimension.
     #[inline(always)]
-    fn offset<P: GridPoint>(&self, p: P) -> usize {
+    pub(crate) fn offset<P: GridPoint>(&self, p: P) -> usize {
         let [i, j, k] = p.coords();
         let inside = (self.xs..self.xe).contains(&i)
             && (P::DIM < 2 || (self.ys..self.ye).contains(&j))
@@ -684,7 +684,7 @@ impl Da {
     }
 
     /// The point in the grid of `p`: wraps periodic directions and checks the others.
-    fn wrap(&self, p: [GlobalIndex; 3]) -> [GlobalIndex; 3] {
+    pub(crate) fn wrap(&self, p: [GlobalIndex; 3]) -> [GlobalIndex; 3] {
         [0, 1, 2].map(|d| {
             let m = self.sizes[d];
             let q = match self.boundary[d] {
@@ -696,7 +696,7 @@ impl Da {
         })
     }
 
-    fn index_of(&self, p: [GlobalIndex; 3], c: usize) -> GlobalIndex {
+    pub(crate) fn index_of(&self, p: [GlobalIndex; 3], c: usize) -> GlobalIndex {
         let q = self.wrap(p);
         let r = [0, 1, 2].map(|d| self.starts[d].partition_point(|&s| s <= q[d]) - 1);
         let lo = |d: usize| self.starts[d][r[d]];
@@ -826,7 +826,7 @@ impl Da {
     }
 
     #[track_caller]
-    fn check_view<const D: usize>(&self, len: usize, region: Region) -> Result<()> {
+    pub(crate) fn check_view<const D: usize>(&self, len: usize, region: Region) -> Result<()> {
         ensure!(
             D == self.dof && len == region.len() * D,
             Incompatible,
@@ -901,7 +901,7 @@ impl Da {
 
     /// The color of degree of freedom `c` at any point, as in [`Da::coloring`]. Ghost points of
     /// a periodic direction get the color of the point they copy.
-    pub(crate) fn color(&self, p: [GlobalIndex; 3], c: usize) -> u32 {
+    fn color(&self, p: [GlobalIndex; 3], c: usize) -> u32 {
         let [i, j, k] = p;
         let point = if self.five_point {
             (3 * j + i).rem_euclid(5)
@@ -910,41 +910,6 @@ impl Da {
             i.rem_euclid(cx) + cx * (j.rem_euclid(cy) + cy * k.rem_euclid(cz))
         };
         (c as GlobalIndex + self.dof as GlobalIndex * point) as u32
-    }
-
-    /// The number of colors of [`Da::coloring`].
-    pub(crate) fn ncolors(&self) -> usize {
-        let points = if self.five_point {
-            5
-        } else {
-            self.periods.iter().product::<GlobalIndex>() as usize
-        };
-        points * self.dof
-    }
-
-    /// The point and degree of freedom of a global index, the inverse of [`Da::global_index`].
-    pub(crate) fn point_of(&self, index: GlobalIndex) -> ([GlobalIndex; 3], usize) {
-        let ranges = self.layout.ranges();
-        let rank = ranges.partition_point(|&s| s <= index) - 1;
-        let [px, py, _] = self.procs;
-        let r = [rank % px, rank / px % py, rank / (px * py)];
-        let lo = |d: usize| self.starts[d][r[d]];
-        let len = |d: usize| self.starts[d][r[d] + 1] - lo(d);
-        let dof = self.dof as GlobalIndex;
-        let local = index - ranges[rank];
-        let point = local / dof;
-        let (xm, ym) = (len(0), len(1));
-        let p = [
-            lo(0) + point % xm,
-            lo(1) + point / xm % ym,
-            lo(2) + point / (xm * ym),
-        ];
-        (p, (local % dof) as usize)
-    }
-
-    /// The points of the ghosted region, x fastest.
-    pub(crate) fn ghosted_points(&self) -> impl Iterator<Item = [GlobalIndex; 3]> {
-        Self::points(self.ghosted)
     }
 
     /// A view by point of `data`, which holds `D` values for each owned point in the order of
@@ -966,48 +931,6 @@ impl Da {
             dim: self.dim,
         })
     }
-
-    /// Evaluates `f = F(x)` for a function given on the points: updates the ghost values of `x`
-    /// in `local`, a vector from [`Da::local_vec`], and calls `fun` on the views. Collective.
-    ///
-    /// # Errors
-    ///
-    /// - `Incompatible` if a vector does not belong to the grid or `D` is not the number of
-    ///   degrees of freedom.
-    /// - Errors that `fun` returns.
-    /// - `Comm` if the communication library fails.
-    pub fn eval_local<T: Scalar, F: LocalFunction<D>, const D: usize>(
-        &self,
-        fun: &F,
-        x: &Vector<T>,
-        f: &mut Vector<T>,
-        local: &mut [T],
-    ) -> Result<()> {
-        self.global_to_local(x, local)?;
-        ensure!(
-            f.layout().same(&self.layout),
-            Incompatible,
-            "the vector does not belong to this grid"
-        );
-        let x = self.ghosted_view::<T, D>(local)?;
-        let mut f = self.owned_view::<T, D>(f.cpu_mut()?)?;
-        fun.eval(&x, &mut f)
-    }
-}
-
-/// A function on the points of a [`Da`], such as a residual, written once for every scalar type.
-///
-/// It computes `f` at the owned points from `x` at the owned and ghost points (PETSc's
-/// `DMDASNESSetFunctionLocal()`). Because it is generic over the scalar, the same code evaluates
-/// the function with [`Da::eval_local`] and its exact Jacobian with
-/// [`AdJacobian`](crate::AdJacobian).
-pub trait LocalFunction<const D: usize> {
-    /// Computes `f` on the owned points.
-    ///
-    /// # Errors
-    ///
-    /// Errors of the implementation, which are passed on.
-    fn eval<S: Scalar>(&self, x: &GhostedView<S, D>, f: &mut OwnedViewMut<S, D>) -> Result<()>;
 }
 
 /// The position of point `p` in a view's data, checking its dimension.
@@ -1137,12 +1060,11 @@ mod tests {
     fn grids_in_one_and_three_dimensions() -> Result<()> {
         let da = DaBuilder::new_3d(&Comm::serial(), 4, 3, 5).build()?;
         assert_eq!(da.global_index((1, 2, 3), 0), (3 * 3 + 2) * 4 + 1);
-        assert_eq!(da.point_of(47), ([3, 2, 3], 0));
         // Interior points couple to 7 points; each face point loses one neighbor.
         let a = da.create_matrix::<f64>()?;
         let faces = 2 * (3 * 5 + 4 * 5 + 4 * 3);
         assert_eq!(a.local_nnz(), 7 * 60 - faces);
-        assert_eq!(da.ncolors(), 27);
+        assert_eq!(da.coloring().iter().max(), Some(&26));
 
         let da = DaBuilder::new_1d(&Comm::serial(), 6)
             .boundary(&[Boundary::Periodic])
@@ -1156,7 +1078,7 @@ mod tests {
             a.row(0).iter().map(|e| e.0).collect::<Vec<_>>(),
             [0, 1, 2, 4, 5]
         );
-        assert_eq!(da.ncolors(), 6);
+        assert_eq!(da.coloring().iter().max(), Some(&5));
         Ok(())
     }
 
@@ -1194,12 +1116,12 @@ mod tests {
                 .stencil(stencil)
                 .stencil_width(width)
                 .build()?;
+            let colors = da.coloring();
             assert_eq!(
-                da.ncolors(),
-                2 * ncolors,
+                colors.iter().max().map(|&c| c as usize + 1),
+                Some(2 * ncolors),
                 "{sizes:?} {boundary:?} {stencil:?} {width}"
             );
-            let colors = da.coloring();
             let a = da.create_matrix::<f64>()?;
             let csr = a.diag_block();
             for i in 0..csr.nrows() {

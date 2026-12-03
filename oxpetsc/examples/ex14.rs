@@ -10,9 +10,8 @@
 //!   mpiexec -n 4 ex14 -da_refine 2 -snes_monitor -jacobian ad
 
 use oxpetsc::{
-    AdJacobian, CsrMat, Da, DaBuilder, Env, FdColoring, GhostedView, GlobalIndex, Jacobian,
-    LocalFunction, MatBuilder, NormType, OwnedViewMut, Result, Scalar, Snes, Stencil, Vector, cfmt,
-    ensure,
+    AdJacobian, CsrMat, Da, DaBuilder, Env, FdColoring, GlobalIndex, Jacobian, MatBuilder,
+    NormType, Patch, PointFunction, Result, Scalar, Snes, Stencil, Vector, cfmt, ensure,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -52,27 +51,18 @@ impl Bratu {
     }
 }
 
-impl LocalFunction<1> for Bratu {
-    fn eval<S: Scalar>(&self, x: &GhostedView<S, 1>, f: &mut OwnedViewMut<S, 1>) -> Result<()> {
+impl PointFunction<1> for Bratu {
+    fn eval<S: Scalar>(&self, x: &Patch<S, 1>) -> [S; 1] {
+        let [u] = x[(0, 0, 0)];
+        if self.on_boundary([x.i(), x.j(), x.k()]) {
+            return [u];
+        }
         let [cx, cy, cz, sc] = self.coefficients().map(S::from_f64);
         let two = S::from_f64(2.0);
-        let r = f.region();
-        for k in r.zs..r.ze {
-            for j in r.ys..r.ye {
-                for i in r.xs..r.xe {
-                    let [u] = x[(i, j, k)];
-                    f[(i, j, k)] = [if self.on_boundary([i, j, k]) {
-                        u
-                    } else {
-                        let uxx = (two * u - x[(i - 1, j, k)][0] - x[(i + 1, j, k)][0]) * cx;
-                        let uyy = (two * u - x[(i, j - 1, k)][0] - x[(i, j + 1, k)][0]) * cy;
-                        let uzz = (two * u - x[(i, j, k - 1)][0] - x[(i, j, k + 1)][0]) * cz;
-                        uxx + uyy + uzz - sc * u.exp()
-                    }];
-                }
-            }
-        }
-        Ok(())
+        let uxx = (two * u - x[(-1, 0, 0)][0] - x[(1, 0, 0)][0]) * cx;
+        let uyy = (two * u - x[(0, -1, 0)][0] - x[(0, 1, 0)][0]) * cy;
+        let uzz = (two * u - x[(0, 0, -1)][0] - x[(0, 0, 1)][0]) * cz;
+        [uxx + uyy + uzz - sc * u.exp()]
     }
 }
 
@@ -107,7 +97,7 @@ fn main() -> Result<()> {
     initial_guess(&bratu, &da, &mut x)?;
     let mut local = da.local_vec();
     let mut residual =
-        |x: &Vector<f64>, f: &mut Vector<f64>| da.eval_local(&bratu, x, f, &mut local);
+        |x: &Vector<f64>, f: &mut Vector<f64>| da.eval_points(&bratu, x, f, &mut local);
     let info = match jacobian {
         JacobianType::Exact => {
             let mut j = da.create_matrix()?;

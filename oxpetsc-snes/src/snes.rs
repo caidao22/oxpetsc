@@ -5,8 +5,9 @@ use crate::mffd::{Mffd, MffdParams, Residual};
 use oxpetsc_core::{Comm, Options, RealScalar, Result, Scalar, bail, cfmt, ensure, log_event};
 use oxpetsc_ksp::{Ksp, PcType};
 use oxpetsc_mat::{CsrMat, FdColoring, FdStep, Operator};
-use oxpetsc_vec::{NormType, Vector};
-use std::cell::Cell;
+use oxpetsc_vec::{Layout, NormType, Vector};
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 /// Why a nonlinear solve stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +83,10 @@ pub struct SnesInfo {
 /// A function that fills the values of a matrix with the Jacobian at a point.
 pub type JacobianFn<'a, T> = dyn FnMut(&Vector<T>, &mut CsrMat<T>) -> Result<()> + 'a;
 
+/// A function that sets `y = J(x) a`, called as `product(x, a, y)`, for example with `AdProduct`
+/// of oxpetsc-dm.
+pub type ProductFn<'a, T> = dyn FnMut(&Vector<T>, &Vector<T>, &mut Vector<T>) -> Result<()> + 'a;
+
 /// How [`Snes::solve`] gets the Jacobian.
 pub enum Jacobian<'a, T: Scalar> {
     /// The function fills the values of the matrix with the Jacobian at the given point. The
@@ -92,6 +97,9 @@ pub enum Jacobian<'a, T: Scalar> {
     /// No matrix: Jacobian-vector products by finite differences of the residual, as with
     /// `-snes_mf`. The preconditioner type defaults to none.
     MatrixFree,
+    /// No matrix: Jacobian-vector products from the function, with no differencing step. The
+    /// preconditioner type defaults to none.
+    Product(&'a mut ProductFn<'a, T>),
 }
 
 impl<T: Scalar> std::fmt::Debug for Jacobian<'_, T> {
@@ -100,6 +108,7 @@ impl<T: Scalar> std::fmt::Debug for Jacobian<'_, T> {
             Jacobian::Matrix(..) => f.write_str("Jacobian::Matrix"),
             Jacobian::Coloring(..) => f.write_str("Jacobian::Coloring"),
             Jacobian::MatrixFree => f.write_str("Jacobian::MatrixFree"),
+            Jacobian::Product(..) => f.write_str("Jacobian::Product"),
         }
     }
 }
@@ -378,7 +387,7 @@ impl<T: Scalar> Snes<T> {
         let mat = match &jacobian {
             Jacobian::Matrix(m, _) => Some(&**m),
             Jacobian::Coloring(c) => Some(c.matrix()),
-            Jacobian::MatrixFree => None,
+            Jacobian::MatrixFree | Jacobian::Product(..) => None,
         };
         if let Some(mat) = mat {
             ensure!(
@@ -489,27 +498,38 @@ impl<T: Scalar> Snes<T> {
                         let mut f_of = |a: &Vector<T>, b: &mut Vector<T>| func.call(a, b);
                         fd.compute(&mut f_of, x, f)?
                     }
-                    Jacobian::MatrixFree => unreachable!("solve() makes a missing matrix pure_mf"),
+                    Jacobian::MatrixFree | Jacobian::Product(..) => {
+                        unreachable!("solve() makes a missing matrix pure_mf")
+                    }
                 }
             }
-            let pmat: Option<&CsrMat<T>> = match jacobian {
-                _ if pure_mf => None,
-                Jacobian::Matrix(mat, _) => Some(mat),
-                Jacobian::Coloring(fd) => Some(fd.matrix()),
-                Jacobian::MatrixFree => None,
+            let (pmat, product) = match &mut *jacobian {
+                Jacobian::Matrix(mat, _) => (Some(&**mat), None),
+                Jacobian::Coloring(fd) => (Some(fd.matrix()), None),
+                Jacobian::MatrixFree => (None, None),
+                Jacobian::Product(p) => (None, Some(p)),
             };
-            // The matrix-free operator differences around copies of x and F(x), which stay fixed
-            // while the line search moves x.
-            let mffd;
+            let pmat = if pure_mf { None } else { pmat };
+            // Matrix-free operators linearize around copies of x and F(x), which stay fixed while
+            // the line search moves x.
+            let (mffd, linear);
             let op: &dyn Operator<T> = match (mf, pmat) {
                 (true, _) => {
                     let [u, fu, perturbed] = &mut *mf_work else {
                         unreachable!("solve() creates three more work vectors for mf")
                     };
                     u.copy_from(x)?;
-                    fu.copy_from(f)?;
-                    mffd = Mffd::new(func, u, fu, perturbed, self.mffd);
-                    &mffd
+                    if let Some(product) = product {
+                        linear = Linearized {
+                            product: RefCell::new(&mut **product),
+                            u,
+                        };
+                        &linear
+                    } else {
+                        fu.copy_from(f)?;
+                        mffd = Mffd::new(func, u, fu, perturbed, self.mffd);
+                        &mffd
+                    }
                 }
                 (false, Some(mat)) => mat,
                 (false, None) => unreachable!("without a matrix the Jacobian is matrix-free"),
@@ -647,5 +667,30 @@ impl<T: Scalar> std::fmt::Debug for Snes<T> {
             .field("line_search", &self.line_search.kind())
             .field("ksp", &self.ksp)
             .finish_non_exhaustive()
+    }
+}
+
+/// The operator `a -> J(u) a` of a [`ProductFn`].
+struct Linearized<'a, 'p, T: Scalar> {
+    product: RefCell<&'a mut ProductFn<'p, T>>,
+    u: &'a Vector<T>,
+}
+
+impl<T: Scalar> Operator<T> for Linearized<'_, '_, T> {
+    fn rows(&self) -> &Arc<Layout> {
+        self.u.layout()
+    }
+
+    fn cols(&self) -> &Arc<Layout> {
+        self.u.layout()
+    }
+
+    fn apply(&self, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        ensure!(
+            a.layout().same(self.u.layout()) && y.layout().same(self.u.layout()),
+            Incompatible,
+            "the vectors do not have the layout of the Jacobian"
+        );
+        (self.product.borrow_mut())(self.u, a, y)
     }
 }

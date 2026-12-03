@@ -39,7 +39,7 @@ published.
 
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (144), ex19 (135), ex14 (90), ex78 (30) against C PETSc
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (144), ex19 (153), ex14 (90), ex78 (30) against C PETSc
 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19); C_OPTS adds options to the C runs only
 cargo test -p oxpetsc-ksp                                      # one crate
 ```
@@ -49,10 +49,14 @@ selects the launcher.
 
 ## Status
 
-- M0, M1, and M2 are done. ex2 matches C PETSc in 144 configurations, ex19 in 135 (27 with the
-  AD Jacobian, 27 matrix-free), ex14 (3-D) in 90, and ex78 (1-D periodic) in 30. Solve and total
-  times are 0.79 to 1.02 of an optimized C PETSc on 1, 2, and 4 processes. The AD Jacobian of ex19 takes
-  0.41 to 0.49 of the time of C's finite-difference Jacobian.
+- M0, M1, and M2 are done. ex2 matches C PETSc in 144 configurations, ex19 in 153 (27 with the
+  AD Jacobian, 27 matrix-free, 18 with AD products), ex14 (3-D) in 90, and ex78 (1-D periodic)
+  in 30. Solve and total times are 0.79 to 1.02 of an optimized C PETSc on 1, 2, and 4
+  processes. The AD Jacobian of ex19 takes 0.41 to 0.49 of the time of C's finite-difference
+  Jacobian.
+- G1 in progress: combined reductions, memory spaces with explicit host copies, and pointwise
+  residuals with per-point AD Jacobians and AD products. Left: the allocation pool and the Rust
+  GPU kernel spike.
 - Known gaps: VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
   vector width). The ex2 matrix product is up to 6 percent slower. In ex19, the ILU(0)
   factorization is 2.5 times slower and the function evaluation 1.2 to 1.7 times slower, under 4

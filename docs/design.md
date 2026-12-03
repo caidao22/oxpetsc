@@ -123,7 +123,8 @@ The crates follow PETSc's package layers. A crate depends only on the crates bel
 - `Ts` supports adjoints from the start, with checkpointing strategies as a trait.
 - Jacobians come from user code, finite differences with coloring, or automatic differentiation.
   Forward mode works on stable Rust: `Dual<T, N>` is a `Scalar`, so a residual written once over
-  `Scalar` runs on dual numbers seeded by the grid's coloring and gives the exact Jacobian.
+  `Scalar` runs on dual numbers at each grid point and gives the exact Jacobian, or with
+  `Dual<T, 1>` exact Jacobian-vector products.
   Rust's built-in reverse mode (`std::autodiff`, Enzyme) is experimental and needs nightly Rust,
   so it is an optional feature, for adjoints with many parameters.
 
@@ -264,13 +265,12 @@ G1 and G2 come before M3.
   crate documentation of `oxpetsc-ksp`, `oxpetsc-snes`, and `oxpetsc-dm` holds tables generated
   from the declarations.
 - Automatic differentiation: `oxpetsc-core` has `Dual<T, N>`, a dual number that implements
-  `Scalar`. A residual on a `Da` implements `LocalFunction`, which is generic over the scalar.
-  `Da::eval_local` evaluates it, and `AdJacobian` runs it on duals seeded by the coloring for the
-  exact Jacobian. One evaluation covers up to 20 colors, with the lanes rounded up to a multiple
-  of 4. Each extra evaluation costs about one function evaluation, and unused lanes cost more than
-  their arithmetic: on ex19 (20 colors), 20 lanes take 0.033 s per two Jacobians, 8 lanes
-  0.048 s, and 24 lanes 0.049 s. ex19 selects it with `-jacobian ad` without changing
-  its residual code. The AD Jacobian equals a hand-coded one to 1e-14 (Bratu in `dm-check`) and
+  `Scalar`. In M2 a residual on a `Da` looped over a region, and `AdJacobian` ran it on duals
+  seeded by the coloring. Since G1 the residual is pointwise and `AdJacobian` differentiates each
+  point against its stencil (section 15). One evaluation covers up to 20 inputs, with the lanes
+  rounded up to a multiple of 4, since unused lanes cost more than their arithmetic: on ex19 (20
+  inputs), 20 lanes took 0.033 s per two Jacobians, 8 lanes 0.048 s, and 24 lanes 0.049 s. ex19
+  selects it with `-jacobian ad` without changing its residual code. The AD Jacobian equals a hand-coded one to 1e-14 (Bratu in `dm-check`) and
   equals column-by-column differentiation exactly. `compare-snes.py ex19` runs 27 AD configurations
   against C's finite-difference Jacobian. Iteration counts and line search steps are equal, and
   norms differ by at most 7e-6 of the previous norm, the effect of the finite-difference error.
@@ -370,7 +370,7 @@ instead of varying silently.
 
 **User residuals are pointwise.** A residual is a function of one grid point and its stencil
 neighbors, generic over `Scalar`. The library runs it as a CPU loop or as one GPU thread per
-point. Today's `LocalFunction` loops over a region, which cannot run on a GPU without copying
+point. A function that loops over a region, as in M2, cannot run on a GPU without copying
 vectors to the host at every evaluation, as `FormFunction` does in PETSc's CUDA runs.
 
 - The Jacobian comes per point, by AD against the point's stencil, with no global coloring, and
@@ -423,5 +423,17 @@ write residual kernels in CUDA C through NVRTC, without the generic code and AD.
   ex19, ex14, and ex78 print the same output as in host memory. ex2 and ex78 make no copies, and
   ex19 and ex14 copy only their initial guess. `dm-check` runs every Jacobian in both spaces.
 - The separate space still runs CPU kernels, including the user residual and ILU, so it checks
-  the boundary between host code and data, not which kernels a GPU needs. The pointwise residual
-  (step 1) and the CUDA backend (G2) close that gap.
+  the boundary between host code and data, not which kernels a GPU needs. The CUDA backend (G2)
+  closes that gap.
+- Residuals are pointwise. `PointFunction` returns `f` at one point from a `Patch`, the values at
+  the point and its stencil neighbors, which panics on reads outside the stencil or the grid.
+  `Da::eval_points` runs it over the owned points on the CPU. ex19, ex14, ex78, and `dm-check` use
+  it, and the region-based `LocalFunction` is gone. On ex19 at 257x257 an evaluation takes 65
+  instructions per point against 58 for the region loop, from the reach and offset checks.
+- `AdJacobian` differentiates each point against its stencil and adds the derivatives at
+  positions found once per matrix, with no coloring. Offsets that wrap onto one point of a short
+  periodic grid add up. On ex19 it takes 6 percent fewer instructions than the colored version.
+- `AdProduct` gives exact Jacobian-vector products with `Dual<T, 1>`, packing `x` and the
+  direction into one ghost update, and `Jacobian::Product` makes Newton's method use them. ex19
+  with `-jacobian ad_product` matches C's `-snes_mf` runs in Newton, linear, and line search steps
+  in 18 configurations, with norms differing by the finite-difference error.
