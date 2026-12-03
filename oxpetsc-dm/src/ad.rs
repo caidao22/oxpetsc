@@ -199,7 +199,7 @@ impl<T: RealScalar, F> Pass<'_, T, F> {
                 };
             }
             let xv = self.da.ghosted_view::<_, D>(xd)?;
-            let mut fv = self.da.owned_slice_view::<_, D>(fd)?;
+            let mut fv = self.da.owned_view::<_, D>(fd)?;
             self.fun.eval(&xv, &mut fv)?;
             for (block, colors) in [
                 (&mut *diag, self.owned_colors),
@@ -302,7 +302,7 @@ mod tests {
                     .collect();
                 fun.eval(
                     &da.ghosted_view::<_, 2>(&xd)?,
-                    &mut da.owned_slice_view::<_, 2>(&mut f)?,
+                    &mut da.owned_view::<_, 2>(&mut f)?,
                 )?;
                 for (r, fr) in f.iter().enumerate() {
                     let entry = j.row(r).into_iter().find(|&(c, _)| c as usize == g);

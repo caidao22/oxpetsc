@@ -1,7 +1,8 @@
 //! Distributed vectors (PETSc's `Vec`).
 
-use crate::Layout;
-use oxpetsc_core::{ReduceOp, Result, Scalar, ensure, log, log_event};
+use crate::{Layout, MemSpace};
+use oxpetsc_core::{ReduceOp, Result, Scalar, bail, ensure, log, log_event};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 /// Vector norms.
@@ -15,10 +16,17 @@ pub enum NormType {
     Infinity,
 }
 
-/// A distributed vector. Each process stores the entries its [`Layout`] assigns to it.
+/// A distributed vector. Each process stores the entries its [`Layout`] assigns to it, in the
+/// layout's [`MemSpace`].
 ///
 /// Operations that combine vectors require the same layout. Reductions such as
 /// [`Vector::dot`] and [`Vector::norm`] are collective. Elementwise operations are local.
+///
+/// Host code reads and writes the entries of a host vector with [`Vector::as_slice`] and
+/// [`Vector::as_mut_slice`]. In other memory spaces it copies them explicitly, with
+/// [`Vector::host_view`], [`Vector::host_view_mut`], [`Vector::copy_to_host`], and
+/// [`Vector::copy_from_host`]. Kernels, which run in the vector's memory space, use
+/// [`Vector::cpu`] and [`Vector::cpu_mut`].
 ///
 /// # Examples
 ///
@@ -50,7 +58,7 @@ pub struct Vector<T: Scalar> {
 const LANES: usize = 8;
 
 /// The products `sum_i x[i] conj(y[i])` for `N` vectors in one pass over `x`.
-fn dots<T: Scalar, const N: usize>(x: &[T], ys: [&[T]; N]) -> [T; N] {
+pub(crate) fn dots<T: Scalar, const N: usize>(x: &[T], ys: [&[T]; N]) -> [T; N] {
     assert!(ys.iter().all(|y| y.len() == x.len()));
     let mut acc = [[T::zero(); LANES]; N];
     let body = x.len() - x.len() % LANES;
@@ -74,7 +82,7 @@ fn dots<T: Scalar, const N: usize>(x: &[T], ys: [&[T]; N]) -> [T; N] {
 }
 
 /// `sum_i |x[i]|^2`, with partial sums per lane as [`dots`].
-fn sum_sqr<T: Scalar>(x: &[T]) -> T::Real {
+pub(crate) fn sum_sqr<T: Scalar>(x: &[T]) -> T::Real {
     let mut acc = [<T::Real as Scalar>::zero(); LANES];
     let chunks = x.chunks_exact(LANES);
     let rest = chunks.remainder();
@@ -88,6 +96,19 @@ fn sum_sqr<T: Scalar>(x: &[T]) -> T::Real {
         s += v.abs_sqr();
     }
     s
+}
+
+/// `max_i |x[i]|`, NaN if an entry is NaN.
+pub(crate) fn max_abs<T: Scalar>(x: &[T]) -> T::Real {
+    use oxpetsc_core::RealScalar;
+    x.iter().fold(<T::Real as Scalar>::zero(), |m, v| {
+        let a = v.abs();
+        if a.is_nan() || m.is_nan() {
+            a + m
+        } else {
+            m.max(a)
+        }
+    })
 }
 
 /// Pairwise sum of the lanes.
@@ -104,7 +125,7 @@ fn lanes_sum<T: Scalar>(a: &[T; LANES]) -> T {
     v[0]
 }
 
-fn flops(n: usize) {
+pub(crate) fn flops(n: usize) {
     log::add_flops(n as f64);
 }
 
@@ -117,7 +138,7 @@ impl<T: Scalar> Vector<T> {
         }
     }
 
-    /// Creates a vector from this process's entries.
+    /// Creates a vector from this process's entries, copied to the layout's memory space.
     ///
     /// # Errors
     ///
@@ -131,6 +152,7 @@ impl<T: Scalar> Vector<T> {
             data.len(),
             layout.local_size()
         );
+        let _e = (layout.space() != MemSpace::Host).then(|| log_event!("VecCopyFromHost"));
         Ok(Vector {
             layout: layout.clone(),
             data,
@@ -152,19 +174,124 @@ impl<T: Scalar> Vector<T> {
         self.layout.comm()
     }
 
+    #[track_caller]
+    fn assert_host(&self) {
+        assert!(
+            self.layout.space() == MemSpace::Host,
+            "the vector is in {:?} memory; use host_view() or copy_to_host()",
+            self.layout.space()
+        );
+    }
+
     /// This process's entries.
+    ///
+    /// # Panics
+    ///
+    /// If the vector is not in host memory.
+    #[track_caller]
     pub fn as_slice(&self) -> &[T] {
+        self.assert_host();
         &self.data
     }
 
     /// This process's entries, for writing.
+    ///
+    /// # Panics
+    ///
+    /// If the vector is not in host memory.
+    #[track_caller]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.assert_host();
         &mut self.data
     }
 
-    /// Returns this process's entries.
+    /// Returns this process's entries, copied to host memory.
     pub fn into_vec(self) -> Vec<T> {
+        let _e = (self.layout.space() != MemSpace::Host).then(|| log_event!("VecCopyToHost"));
         self.data
+    }
+
+    /// This process's entries for a kernel that runs on the CPU, which reaches host and
+    /// separate memory.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if the memory space has no CPU kernels.
+    #[track_caller]
+    pub fn cpu(&self) -> Result<&[T]> {
+        match self.layout.space() {
+            MemSpace::Host | MemSpace::Separate => Ok(&self.data),
+            #[allow(unreachable_patterns)]
+            space => bail!(Unsupported, "no CPU kernel for {space:?} memory"),
+        }
+    }
+
+    /// This process's entries for writing by a kernel that runs on the CPU, as [`Vector::cpu`].
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if the memory space has no CPU kernels.
+    #[track_caller]
+    pub fn cpu_mut(&mut self) -> Result<&mut [T]> {
+        self.cpu()?;
+        Ok(&mut self.data)
+    }
+
+    /// The entries in host memory, for reading: borrowed for a host vector, copied otherwise.
+    pub fn host_view(&self) -> HostView<'_, T> {
+        if self.layout.space() == MemSpace::Host {
+            return HostView(std::borrow::Cow::Borrowed(&self.data));
+        }
+        let _e = log_event!("VecCopyToHost");
+        HostView(std::borrow::Cow::Owned(self.data.clone()))
+    }
+
+    /// The entries in host memory, for writing. For a vector in another memory space the
+    /// entries are copied in now and copied back when the view is dropped.
+    pub fn host_view_mut(&mut self) -> HostViewMut<'_, T> {
+        let copy = (self.layout.space() != MemSpace::Host).then(|| {
+            let _e = log_event!("VecCopyToHost");
+            self.data.clone()
+        });
+        HostViewMut { vector: self, copy }
+    }
+
+    /// Copies this process's entries into `out`.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `out` does not have the local size.
+    #[track_caller]
+    pub fn copy_to_host(&self, out: &mut [T]) -> Result<()> {
+        ensure!(
+            out.len() == self.data.len(),
+            Incompatible,
+            "{} values do not match the local size {}",
+            out.len(),
+            self.data.len()
+        );
+        let _e = log_event!("VecCopyToHost");
+        out.copy_from_slice(&self.data);
+        Ok(())
+    }
+
+    /// Sets this process's entries from `src`, in host memory.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `src` does not have the local size.
+    #[track_caller]
+    pub fn copy_from_host(&mut self, src: &[T]) -> Result<()> {
+        ensure!(
+            src.len() == self.data.len(),
+            Incompatible,
+            "{} values do not match the local size {}",
+            src.len(),
+            self.data.len()
+        );
+        let _e = log_event!("VecCopyFromHost");
+        self.data.copy_from_slice(src);
+        Ok(())
     }
 
     #[track_caller]
@@ -410,7 +537,6 @@ impl<T: Scalar> Vector<T> {
     pub fn norm(&self, kind: NormType) -> Result<T::Real> {
         let _e = log_event!("VecNorm");
         let comm = self.comm();
-        let zero = <T::Real as Scalar>::zero();
         match kind {
             NormType::One => {
                 let local: T::Real = self.data.iter().map(|v| v.abs()).sum();
@@ -422,18 +548,7 @@ impl<T: Scalar> Vector<T> {
                 flops(2 * self.data.len());
                 Ok(comm.all_reduce(local, ReduceOp::Sum)?.sqrt())
             }
-            NormType::Infinity => {
-                use oxpetsc_core::RealScalar;
-                let local = self.data.iter().fold(zero, |m, v| {
-                    let a = v.abs();
-                    if a.is_nan() || m.is_nan() {
-                        a + m
-                    } else {
-                        m.max(a)
-                    }
-                });
-                comm.all_reduce(local, ReduceOp::Max)
-            }
+            NormType::Infinity => comm.all_reduce(max_abs(&self.data), ReduceOp::Max),
         }
     }
 
@@ -487,6 +602,50 @@ impl<T: Scalar> Vector<T> {
     }
 }
 
+/// A vector's entries in host memory, from [`Vector::host_view`].
+#[derive(Debug)]
+pub struct HostView<'a, T: Clone>(std::borrow::Cow<'a, [T]>);
+
+impl<T: Clone> Deref for HostView<'_, T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+/// A vector's entries in host memory for writing, from [`Vector::host_view_mut`]. Dropping it
+/// copies the entries back to the vector's memory space.
+#[derive(Debug)]
+pub struct HostViewMut<'a, T: Scalar> {
+    vector: &'a mut Vector<T>,
+    copy: Option<Vec<T>>,
+}
+
+impl<T: Scalar> Deref for HostViewMut<'_, T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.copy.as_deref().unwrap_or(&self.vector.data)
+    }
+}
+
+impl<T: Scalar> DerefMut for HostViewMut<'_, T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        match &mut self.copy {
+            Some(c) => c,
+            None => &mut self.vector.data,
+        }
+    }
+}
+
+impl<T: Scalar> Drop for HostViewMut<'_, T> {
+    fn drop(&mut self) {
+        if let Some(c) = self.copy.take() {
+            let _e = log_event!("VecCopyFromHost");
+            self.vector.data = c;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,6 +695,22 @@ mod tests {
         // i * conj(1 + i) = i * (1 - i) = 1 + i
         assert_eq!(x.dot(&y)?, Complex::new(1.0, 1.0));
         assert_eq!(x.norm(NormType::Two)?, 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn separate_memory_needs_explicit_copies() -> Result<()> {
+        let l = layout(3).in_space(MemSpace::Separate);
+        let mut x = Vector::from_vec(&l, vec![1.0, 2.0, 3.0])?;
+        x.scale(2.0);
+        assert_eq!(&*x.host_view(), [2.0, 4.0, 6.0]);
+        x.host_view_mut()[0] = -1.0;
+        let mut out = [0.0; 3];
+        x.copy_to_host(&mut out)?;
+        assert_eq!(out, [-1.0, 4.0, 6.0]);
+        assert!(std::panic::catch_unwind(|| x.as_slice()[0]).is_err());
+        let host = Vector::<f64>::new(&layout(3));
+        assert_eq!(x.dot(&host).unwrap_err().kind(), ErrorKind::Incompatible);
         Ok(())
     }
 

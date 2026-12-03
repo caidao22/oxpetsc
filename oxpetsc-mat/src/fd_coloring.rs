@@ -241,7 +241,7 @@ impl<T: Scalar> FdColoring<T> {
             FdStep::Ds => {
                 let umin = real(self.umin);
                 let vscale: Vec<T> = x
-                    .as_slice()
+                    .cpu()?
                     .iter()
                     .map(|&v| {
                         let mut d = v;
@@ -264,7 +264,7 @@ impl<T: Scalar> FdColoring<T> {
         let (diag, offd) = self.mat.blocks_mut();
         for group in &self.colors {
             self.w3.copy_from(x)?;
-            let w3 = self.w3.as_mut_slice();
+            let w3 = self.w3.cpu_mut()?;
             for &j in &group.columns {
                 w3[j] += match step {
                     FdStep::Wp => T::one() / dx,
@@ -273,7 +273,7 @@ impl<T: Scalar> FdColoring<T> {
             }
             f(&self.w3, &mut self.w2)?;
             self.w2.axpy(-T::one(), fx)?;
-            let dy = self.w2.as_slice();
+            let dy = self.w2.cpu()?;
             let dv = diag.values_mut();
             for &(i, p, j) in &group.diag {
                 dv[p] = dy[i]

@@ -151,7 +151,9 @@ fn initial_guess<T: Scalar>(p: &Params, da: &Da, x: &mut Vector<T>) -> Result<()
     let dx = 1.0 / (da.mx() - 1) as f64;
     let heated = if p.grashof > 0.0 { 1.0 } else { 0.0 };
     let r = da.owned();
-    let mut x = da.owned_view_mut::<T, 4>(x)?;
+    // A host view works in any memory space, with a copy where the vector is not on the host.
+    let mut host = x.host_view_mut();
+    let mut x = da.owned_view::<T, 4>(&mut host)?;
     for j in r.ys..r.ye {
         for i in r.xs..r.xe {
             x[(i, j)] = [

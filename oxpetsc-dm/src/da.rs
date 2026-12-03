@@ -2,7 +2,7 @@
 
 use oxpetsc_core::{Comm, GlobalIndex, Options, Result, Scalar, ensure, log_event};
 use oxpetsc_mat::{CsrMat, MatBuilder};
-use oxpetsc_vec::{Layout, Sf, Vector};
+use oxpetsc_vec::{Layout, MemSpace, Sf, Vector};
 use std::fmt::Debug;
 use std::ops::{Index, IndexMut};
 use std::sync::Arc;
@@ -159,6 +159,7 @@ pub struct DaBuilder {
     procs: Vec<Option<usize>>,
     // The number of refinements and the factor in each direction, applied by `build`.
     refine: (usize, [GlobalIndex; 3]),
+    space: MemSpace,
 }
 
 impl DaBuilder {
@@ -173,6 +174,7 @@ impl DaBuilder {
             stencil: Stencil::Star,
             procs: vec![None; dim],
             refine: (0, [2; 3]),
+            space: MemSpace::Host,
         }
     }
 
@@ -222,6 +224,12 @@ impl DaBuilder {
         self
     }
 
+    /// Sets the memory space of the grid's vectors and matrices.
+    pub fn mem_space(mut self, space: MemSpace) -> Self {
+        self.space = space;
+        self
+    }
+
     /// Refines the grid `times` times when it is built. Each refinement turns `m` points into `r
     /// (m - 1) + 1`, or `r m` in a periodic direction, with the factor `r` of each direction.
     pub fn refine(mut self, times: usize, factors: [GlobalIndex; 3]) -> Self {
@@ -263,6 +271,7 @@ impl DaBuilder {
             ensure!(factors[d] >= 1, Options, "-{key} must be at least 1");
         }
         self.refine = (times, factors);
+        self.space = MemSpace::read(options, self.space)?;
         Ok(self)
     }
 
@@ -357,7 +366,7 @@ impl DaBuilder {
             zs,
             ze,
         };
-        let layout = Layout::from_local(&self.comm, owned.len() * self.dof)?;
+        let layout = Layout::from_local(&self.comm, owned.len() * self.dof)?.in_space(self.space);
         let (periods, five_point) = color_periods(dim, sizes, boundary, self.width, self.stencil);
         let mut da = Da {
             comm: self.comm,
@@ -752,12 +761,13 @@ impl Da {
         );
         let _e = log_event!("DMGlobalToLocal");
         let sf = self.ghost_sf.as_ref().expect("build() sets up the ghosts");
-        let pending = sf.bcast_begin(global.as_slice())?;
+        let global = global.cpu()?;
+        let pending = sf.bcast_begin(global)?;
         let row = o.xm() * dof;
         let rows = (o.zs..o.ze).flat_map(|k| (o.ys..o.ye).map(move |j| (j, k)));
         for (n, (j, k)) in rows.enumerate() {
             let at = g.offset((o.xs, j, k)) * dof;
-            local[at..at + row].copy_from_slice(&global.as_slice()[n * row..(n + 1) * row]);
+            local[at..at + row].copy_from_slice(&global[n * row..(n + 1) * row]);
         }
         let mut ghosts = vec![T::zero(); self.ghost_positions.len()];
         pending.end(&mut ghosts)?;
@@ -787,13 +797,15 @@ impl Da {
         })
     }
 
-    /// A view of the owned values of a global vector by point, `D` values per point, for reading
-    /// and writing.
+    /// A view of the owned values of a global vector in host memory by point, `D` values per
+    /// point, for reading and writing. For a vector in another memory space, take
+    /// [`Vector::host_view_mut`] and pass it to [`Da::owned_view`].
     ///
     /// # Errors
     ///
-    /// `Incompatible` if `D` is not the number of degrees of freedom, or `global` does not have
-    /// the grid's layout.
+    /// - `Incompatible` if `D` is not the number of degrees of freedom, or `global` does not have
+    ///   the grid's layout.
+    /// - `Unsupported` if `global` is not in host memory.
     #[track_caller]
     pub fn owned_view_mut<'a, T: Scalar, const D: usize>(
         &self,
@@ -804,7 +816,13 @@ impl Da {
             Incompatible,
             "the vector does not belong to this grid"
         );
-        self.owned_slice_view(global.as_mut_slice())
+        ensure!(
+            self.layout.space() == MemSpace::Host,
+            Unsupported,
+            "the vector is in {:?} memory; view its host_view_mut() with owned_view()",
+            self.layout.space()
+        );
+        self.owned_view(global.as_mut_slice())
     }
 
     #[track_caller]
@@ -929,9 +947,15 @@ impl Da {
         Self::points(self.ghosted)
     }
 
-    /// A view of the owned points of `data`, which holds `D` values per owned point.
+    /// A view by point of `data`, which holds `D` values for each owned point in the order of
+    /// global vectors, for example a [`Vector::host_view_mut`].
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `D` is not the number of degrees of freedom or `data` does not hold `D`
+    /// values per owned point.
     #[track_caller]
-    pub(crate) fn owned_slice_view<'a, T, const D: usize>(
+    pub fn owned_view<'a, T, const D: usize>(
         &self,
         data: &'a mut [T],
     ) -> Result<OwnedViewMut<'a, T, D>> {
@@ -960,8 +984,13 @@ impl Da {
         local: &mut [T],
     ) -> Result<()> {
         self.global_to_local(x, local)?;
+        ensure!(
+            f.layout().same(&self.layout),
+            Incompatible,
+            "the vector does not belong to this grid"
+        );
         let x = self.ghosted_view::<T, D>(local)?;
-        let mut f = self.owned_view_mut::<T, D>(f)?;
+        let mut f = self.owned_view::<T, D>(f.cpu_mut()?)?;
         fun.eval(&x, &mut f)
     }
 }

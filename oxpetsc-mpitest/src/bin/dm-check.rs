@@ -3,8 +3,8 @@
 
 use oxpetsc::{
     AdJacobian, Boundary, CsrMat, Da, DaBuilder, Env, FdColoring, FdStep, GhostedView, GlobalIndex,
-    Jacobian, LocalFunction, OwnedViewMut, Result, Scalar, Snes, SnesConvergedReason, Stencil,
-    Vector,
+    Jacobian, LocalFunction, MemSpace, OwnedViewMut, Result, Scalar, Snes, SnesConvergedReason,
+    Stencil, Vector,
 };
 
 /// The value at point `p`, wrapped into the grid, and degree of freedom `c`.
@@ -184,8 +184,14 @@ fn main() -> Result<()> {
         }
     }
 
+    // Each Jacobian, with data in host memory and in separate memory, where host access would
+    // panic: the solvers need no host copies.
     let mut its = Vec::new();
-    for kind in ["wp", "ds", "exact", "ad", "mf"] {
+    let separate = DaBuilder::new_2d(world, 17, 13)
+        .mem_space(MemSpace::Separate)
+        .build()?;
+    let kinds = ["wp", "ds", "exact", "ad", "mf"];
+    for (kind, da) in kinds.iter().flat_map(|k| [(*k, &da), (*k, &separate)]) {
         let mut x = da.global_vector::<f64>();
         let mut local = da.local_vec();
         let residual =
@@ -201,12 +207,12 @@ fn main() -> Result<()> {
             "exact" => {
                 let mut j = da.create_matrix()?;
                 let mut jacobian =
-                    |x: &Vector<f64>, j: &mut CsrMat<f64>| bratu_jacobian(&da, &bratu, x, j);
+                    |x: &Vector<f64>, j: &mut CsrMat<f64>| bratu_jacobian(da, &bratu, x, j);
                 snes.solve(residual, Jacobian::Matrix(&mut j, &mut jacobian), &mut x)?
             }
             "mf" => snes.solve(residual, Jacobian::MatrixFree, &mut x)?,
             _ => {
-                let mut ad = AdJacobian::new(&da);
+                let mut ad = AdJacobian::new(da);
                 let mut j = da.create_matrix()?;
                 let mut jacobian = |x: &Vector<f64>, j: &mut CsrMat<f64>| ad.compute(&bratu, x, j);
                 snes.solve(residual, Jacobian::Matrix(&mut j, &mut jacobian), &mut x)?

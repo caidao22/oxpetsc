@@ -154,7 +154,8 @@ fn initial_guess(p: &Bratu, da: &Da, x: &mut Vector<f64>) -> Result<()> {
     let [hx, hy, hz] = p.m.map(|m| 1.0 / (m - 1) as f64);
     let scale = p.lambda / (p.lambda + 1.0);
     let r = da.owned();
-    let mut x = da.owned_view_mut::<f64, 1>(x)?;
+    let mut host = x.host_view_mut();
+    let mut x = da.owned_view::<f64, 1>(&mut host)?;
     for k in r.zs..r.ze {
         let tk = k.min(mz - k - 1) as f64 * hz;
         for j in r.ys..r.ye {

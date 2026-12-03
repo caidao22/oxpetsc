@@ -3,7 +3,7 @@
 use crate::ksp::{Context, re, work};
 use crate::{ConvergedReason, SolveInfo};
 use oxpetsc_core::{RealScalar, Result, Scalar};
-use oxpetsc_vec::{NormType, Vector};
+use oxpetsc_vec::{NormType, Reductions, Vector};
 
 fn sign(x: f64) -> f64 {
     if x > 0.0 {
@@ -13,6 +13,16 @@ fn sign(x: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+/// `||z||` and `z . r` in one all-reduce. Computing `z . r` before the convergence test costs a
+/// local dot product in the last iteration and saves a reduction in every other.
+fn norm_and_dot<T: Scalar>(z: &Vector<T>, r: &Vector<T>) -> Result<(f64, T)> {
+    let mut red = Reductions::new(z.layout());
+    let norm = red.norm(z, NormType::Two)?;
+    let dot = red.dot(z, r)?;
+    let done = red.finish()?;
+    Ok((done.norm(norm).to_f64(), done.dot(dot)))
 }
 
 pub(crate) fn solve<T: Scalar>(
@@ -29,7 +39,7 @@ pub(crate) fn solve<T: Scalar>(
         r.aypx(-T::one(), b)?;
     }
     ctx.pc.apply(r, z)?;
-    let mut dp = z.norm(NormType::Two)?.to_f64();
+    let (mut dp, mut beta) = norm_and_dot(z, r)?;
     ctx.monitor(0, dp);
     let done = |reason, iterations, residual_norm| {
         Ok(SolveInfo {
@@ -41,7 +51,6 @@ pub(crate) fn solve<T: Scalar>(
     if let Some(reason) = ctx.test(0, dp) {
         return done(reason, 0, dp);
     }
-    let mut beta = z.dot(r)?;
     let mut beta_old = T::one();
     let mut dpi = T::zero();
     let mut i = 0;
@@ -73,12 +82,11 @@ pub(crate) fn solve<T: Scalar>(
         x.axpy(a, p)?;
         r.axpy(-a, w)?;
         ctx.pc.apply(r, z)?;
-        dp = z.norm(NormType::Two)?.to_f64();
+        (dp, beta) = norm_and_dot(z, r)?;
         ctx.monitor(i + 1, dp);
         if let Some(reason) = reason.or_else(|| ctx.test(i + 1, dp)) {
             return done(reason, i + 1, dp);
         }
-        beta = z.dot(r)?;
         i += 1;
     }
     done(ConvergedReason::DivergedIts, i, dp)

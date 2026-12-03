@@ -408,3 +408,20 @@ write residual kernels in CUDA C through NVRTC, without the generic code and AD.
    matches C PETSc's CUDA build (`-vec_type cuda -mat_type aijcusparse`) and is timed against it.
 3. Residuals, AD Jacobians, and the AD Jacobian-vector product on the device, assembly on the
    device, CUDA Graphs, and GPU preconditioners.
+
+**Progress in G1.**
+
+- `Reductions` combines dot products and norms into one all-reduce, as PETSc's `VecNormBegin()`
+  and `VecDotEnd()` do. CG uses it for `||z||` and `z . r`: 2 all-reduces per iteration instead
+  of 3, with the same results to the last printed digit. GMRES keeps 2, since merging its norm
+  into the orthogonalization would change the rounding. Fused updates wait for the CUDA kernels,
+  where they save launches.
+- The memory space is part of `Layout`, chosen with `-vec_type (host|separate)` or
+  `DaBuilder::mem_space`. Host code uses `as_slice()` only on host vectors, and `host_view()`,
+  `host_view_mut()`, `copy_to_host()`, and `copy_from_host()` elsewhere, each logged as
+  `VecCopyToHost` or `VecCopyFromHost`. Kernels use `Vector::cpu()`. In separate memory, ex2,
+  ex19, ex14, and ex78 print the same output as in host memory. ex2 and ex78 make no copies, and
+  ex19 and ex14 copy only their initial guess. `dm-check` runs every Jacobian in both spaces.
+- The separate space still runs CPU kernels, including the user residual and ILU, so it checks
+  the boundary between host code and data, not which kernels a GPU needs. The pointwise residual
+  (step 1) and the CUDA backend (G2) close that gap.

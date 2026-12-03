@@ -139,12 +139,13 @@ impl<T: Scalar> CsrMat<T> {
     pub fn mult(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         self.check_vectors(x, y)?;
         let _e = log_event!("MatMult");
-        let pending = self.sf.bcast_begin(x.as_slice())?;
-        self.diag.mult_unchecked(x.as_slice(), y.as_mut_slice());
+        let (x, y) = (x.cpu()?, y.cpu_mut()?);
+        let pending = self.sf.bcast_begin(x)?;
+        self.diag.mult_unchecked(x, y);
         let mut ghosts = vec![T::zero(); self.garray.len()];
         pending.end(&mut ghosts)?;
         self.offd
-            .mult_add_groups_unchecked(&self.offd_groups, &ghosts, y.as_mut_slice());
+            .mult_add_groups_unchecked(&self.offd_groups, &ghosts, y);
         log::add_flops((2 * self.local_nnz()).saturating_sub(self.diag.nrows()) as f64);
         Ok(())
     }
@@ -168,11 +169,7 @@ impl<T: Scalar> CsrMat<T> {
     pub fn diagonal(&self) -> Result<Vector<T>> {
         self.check_square()?;
         let mut d = Vector::new(&self.rows);
-        for (di, pos) in d
-            .as_mut_slice()
-            .iter_mut()
-            .zip(self.diag.diagonal_positions())
-        {
+        for (di, pos) in d.cpu_mut()?.iter_mut().zip(self.diag.diagonal_positions()) {
             *di = pos.map_or(T::zero(), |k| self.diag.values()[k]);
         }
         Ok(d)
@@ -202,7 +199,7 @@ impl<T: Scalar> CsrMat<T> {
             );
         }
         let values = self.diag.values_mut();
-        for (k, &v) in positions.into_iter().flatten().zip(d.as_slice()) {
+        for (k, &v) in positions.into_iter().flatten().zip(d.cpu()?) {
             values[k] = v;
         }
         self.state += 1;

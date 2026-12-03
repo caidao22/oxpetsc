@@ -6,9 +6,11 @@
 //! product.
 
 mod layout;
+mod reduce;
 mod sf;
 mod vector;
 
-pub use layout::Layout;
+pub use layout::{Layout, MemSpace};
+pub use reduce::{PendingDot, PendingNorm, Reduced, Reductions};
 pub use sf::{Sf, SfBcast};
-pub use vector::{NormType, Vector};
+pub use vector::{HostView, HostViewMut, NormType, Vector};

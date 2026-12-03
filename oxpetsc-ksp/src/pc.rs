@@ -219,7 +219,7 @@ impl<T: Scalar> Pc<T> for BlockPc<T> {
             "the vectors need the layout of the preconditioner matrix"
         );
         let _e = log_event!("PCApply");
-        self.local.apply(x.as_slice(), y.as_mut_slice());
+        self.local.apply(x.cpu()?, y.cpu_mut()?);
         Ok(())
     }
 
