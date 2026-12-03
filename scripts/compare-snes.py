@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Compares oxpetsc's nonlinear examples with PETSc's src/snes/tutorials over solver configurations.
+
+Usage: compare-snes.py (ex19|ex14|ex78)
+
+Needs PETSC_DIR and PETSC_ARCH. Builds the C example in target/petsc-ref, outside PETSC_DIR.
+Both runs print the SNES monitor, the line search monitor, and the converged reasons. A
+configuration passes when the converged reasons, the iteration counts, and the line search steps
+agree, and each function norm agrees to RTOL relative to itself plus SNES_RTOL relative to the
+initial norm. The second term allows roundoff-level differences below the solver's tolerance.
+A configuration "common | ox | c" gives options to both runs, to oxpetsc only, and to C only, for
+example oxpetsc's exact Jacobian by AD against C's finite-difference Jacobian. Configurations
+with such options also allow JAC_RTOL relative to the previous norm, since the truncation error of
+the finite differences changes each Newton step by that much.
+"""
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+RTOL = float(os.environ.get("RTOL", "1e-5"))
+SNES_RTOL = 1e-8
+JAC_RTOL = 1e-4
+MONITOR = "-snes_monitor -snes_linesearch_monitor -ksp_converged_reason -snes_converged_reason"
+EX19 = [
+    "",
+    "-snes_linesearch_type basic",
+    "-mat_fd_type ds",
+    "-ksp_type fgmres",
+    "-pc_type jacobi -ksp_gmres_restart 10",
+    "-pc_type bjacobi -sub_pc_type jacobi",
+    "-grashof 1e4 -lidvelocity 10",
+    "-grashof 1e4 -lidvelocity 10 -snes_linesearch_order 2",
+    "-grashof 1e5 -lidvelocity 100 -snes_max_it 12",
+    "-snes_mf",
+    "-snes_mf_operator",
+    "-snes_mf_operator -mat_mffd_type ds -ksp_type fgmres",
+    "| -jacobian ad",
+    "-ksp_type fgmres | -jacobian ad",
+    "-grashof 1e4 -lidvelocity 10 | -jacobian ad",
+]
+EX14 = [
+    "",
+    "-snes_linesearch_type basic",
+    "-ksp_type fgmres -pc_type jacobi",
+    "-pc_type bjacobi -sub_pc_type jacobi",
+    "-par 3",
+    "-snes_mf",
+    "-snes_mf_operator",
+    "| -jacobian fd | -fdcoloring",
+    "-mat_fd_type ds | -jacobian fd | -fdcoloring",
+    "| -jacobian ad",
+]
+# The source is an eigenvector of the periodic Laplacian, so one Krylov step solves each system.
+EX78 = [
+    "-pc_type jacobi",
+    "-pc_type none -ksp_type cg",
+    "-snes_mf",
+    "-pc_type jacobi | -jacobian ad",
+    "-pc_type jacobi | -jacobian fd",
+]
+EXAMPLES = {
+    "ex19": (EX19, ["", "-da_refine 2", "-da_grid_x 20 -da_grid_y 11"]),
+    "ex14": (EX14, ["", "-da_refine 1", "-da_grid_x 9 -da_grid_y 7 -da_grid_z 6"]),
+    "ex78": (EX78, ["-da_refine 3", "-n 7 -da_refine 2"]),
+}
+PROCS = [1, 2, 4]
+
+NUMBER = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?")
+
+
+def parse(out):
+    """The function norms, and every other line with its numbers masked, except iteration counts."""
+    norms, lines = [], []
+    for line in out.splitlines():
+        m = re.match(r"\s*\d+ SNES Function norm (\S+)", line)
+        if m:
+            norms.append(float(m.group(1)))
+        elif "Line search:" in line:
+            lines.append(NUMBER.sub("#", line.strip()))
+        elif line.strip():
+            # GMRES reports CONVERGED_ATOL when a happy breakdown makes the residual estimate
+            # exactly zero, which depends on roundoff when one step solves the system.
+            line = line.strip().replace("CONVERGED_ATOL", "CONVERGED_RTOL")
+            lines.append(re.sub(r"fnorm \S+", "fnorm #", line))
+    return norms, lines
+
+
+def main():
+    example = sys.argv[1] if len(sys.argv) > 1 else "ex19"
+    configs, grids = EXAMPLES[example]
+    petsc_dir, arch = os.environ["PETSC_DIR"], os.environ["PETSC_ARCH"]
+    root = Path(__file__).resolve().parent.parent
+    out = root / "target" / "petsc-ref"
+    out.mkdir(parents=True, exist_ok=True)
+    prefix = Path(petsc_dir) / arch
+    variables = (prefix / "lib/petsc/conf/petscvariables").read_text()
+    cc = re.search(r"^CC = (.*)$", variables, re.M).group(1)
+    mpiexec = os.environ.get("MPIEXEC") or re.search(r"^MPIEXEC = (.*)$", variables, re.M).group(1)
+    subprocess.run(
+        [cc, "-O1", f"-I{petsc_dir}/include", f"-I{prefix}/include",
+         f"{petsc_dir}/src/snes/tutorials/{example}.c", "-o", str(out / example),
+         f"-L{prefix}/lib", f"-Wl,-rpath,{prefix}/lib", "-lpetsc", "-lm"],
+        check=True)
+    subprocess.run(["cargo", "build", "-q", "--example", example], cwd=root, check=True)
+    ox = root / "target" / "debug" / "examples" / example
+
+    def run(program, np, options):
+        cmd = [mpiexec, "-n", str(np), str(program)] + options.split()
+        return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+
+    failures = 0
+    print(example)
+    print(f"{'np':<3} {'grid':<28} {'options':<52} {'its':>4} {'max rel diff':>12} result")
+    for np in PROCS:
+        for grid in grids:
+            for cfg in configs:
+                common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
+                options = f"{grid} {common} {MONITOR}"
+                c_norms, c_lines = parse(run(out / example, np, f"{options} {c_only}"))
+                o_norms, o_lines = parse(run(ox, np, f"{options} {ox_only}"))
+                ok = c_lines == o_lines and len(c_norms) == len(o_norms) and c_norms
+                worst = 0.0
+                if ok:
+                    previous = [0.0] + c_norms[:-1]
+                    for a, b, p in zip(c_norms, o_norms, previous):
+                        d = abs(a - b)
+                        worst = max(worst, d / max(abs(a), 1e-300))
+                        tol = RTOL * abs(a) + SNES_RTOL * c_norms[0]
+                        ok = ok and d <= tol + (JAC_RTOL * p if "|" in cfg else 0.0)
+                failures += not ok
+                its = len(c_norms) - 1
+                print(f"{np:<3} {grid or '(default)':<28} {cfg or '(default)':<52} {its:>4} "
+                      f"{worst:>12.2e} {'ok' if ok else 'MISMATCH'}")
+                if not ok and os.environ.get("VERBOSE"):
+                    for a, b in zip(c_lines, o_lines):
+                        if a != b:
+                            print(f"    C:  {a}\n    ox: {b}")
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

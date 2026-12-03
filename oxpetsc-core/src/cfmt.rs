@@ -46,6 +46,16 @@ pub fn fmt_g(x: f64) -> String {
     }
 }
 
+/// Formats `x` like PETSc's `%g`, which is C's `%g` with a decimal point added when the result has
+/// neither a point nor an exponent, for example `1.` for one.
+pub fn fmt_g_point(x: f64) -> String {
+    let mut s = fmt_g(x);
+    if !s.contains(['.', 'e']) {
+        s.push('.');
+    }
+    s
+}
+
 fn strip_zeros(s: &str) -> &str {
     if s.contains('.') {
         s.trim_end_matches('0').trim_end_matches('.')
@@ -82,5 +92,8 @@ mod tests {
         assert_eq!(fmt_g(0.0), "0");
         assert_eq!(fmt_g(f64::NAN), "nan");
         assert_eq!(fmt_g(999999.5), "1e+06");
+        assert_eq!(fmt_g_point(1.0), "1.");
+        assert_eq!(fmt_g_point(0.0625), "0.0625");
+        assert_eq!(fmt_g_point(1e10), "1e+10");
     }
 }

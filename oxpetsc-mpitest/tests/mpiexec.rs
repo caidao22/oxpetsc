@@ -89,3 +89,22 @@ fn solver_check() {
         "{iterations:?}"
     );
 }
+
+#[test]
+fn dm_check() {
+    let mut iterations = Vec::new();
+    for &n in process_counts() {
+        let out = run(env!("CARGO_BIN_EXE_dm-check"), n);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let prefix = format!("dm-check: ok on {n} processes, newton iterations ");
+        let its = stdout
+            .trim()
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("{stdout}"));
+        iterations.push(its.to_owned());
+    }
+    assert!(
+        iterations.windows(2).all(|w| w[0] == w[1]),
+        "{iterations:?}"
+    );
+}

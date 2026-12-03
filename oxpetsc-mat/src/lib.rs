@@ -2,12 +2,14 @@
 //!
 //! Anything that implements [`Operator`] can be solved with: a [`CsrMat`] or a matrix-free type of
 //! the user's. A [`CsrMat`] is assembled from entries with a [`MatBuilder`], which needs no
-//! preallocation.
+//! preallocation. An [`FdColoring`] computes a sparse Jacobian by finite differences.
 
 mod csr;
 mod csr_mat;
+mod fd_coloring;
 mod operator;
 
 pub use csr::Csr;
 pub use csr_mat::{CsrMat, InsertMode, MatBuilder};
+pub use fd_coloring::{FdColoring, FdStep, VectorFn};
 pub use operator::Operator;

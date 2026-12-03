@@ -13,6 +13,7 @@
 
 pub mod cfmt;
 pub mod comm;
+mod dual;
 pub mod env;
 pub mod error;
 pub mod log;
@@ -20,6 +21,7 @@ pub mod options;
 pub mod scalar;
 
 pub use comm::{Comm, CommData, DataKind, Exchange, ReduceOp};
+pub use dual::Dual;
 pub use env::{Env, EnvBuilder, ThreadLevel};
 pub use error::{Error, ErrorKind, Result, ResultExt};
 pub use num_complex::Complex;

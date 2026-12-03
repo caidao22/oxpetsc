@@ -186,8 +186,10 @@ name = "oxpetsc"
 version = "0.1.0"
 dependencies = [
  "oxpetsc-core",
+ "oxpetsc-dm",
  "oxpetsc-ksp",
  "oxpetsc-mat",
+ "oxpetsc-snes",
  "oxpetsc-vec",
 ]
 
@@ -197,6 +199,15 @@ version = "0.1.0"
 dependencies = [
  "mpi-sys",
  "num-complex",
+]
+
+[[package]]
+name = "oxpetsc-dm"
+version = "0.1.0"
+dependencies = [
+ "oxpetsc-core",
+ "oxpetsc-mat",
+ "oxpetsc-vec",
 ]
 
 [[package]]
@@ -222,6 +233,16 @@ version = "0.1.0"
 dependencies = [
  "num-complex",
  "oxpetsc",
+]
+
+[[package]]
+name = "oxpetsc-snes"
+version = "0.1.0"
+dependencies = [
+ "oxpetsc-core",
+ "oxpetsc-ksp",
+ "oxpetsc-mat",
+ "oxpetsc-vec",
 ]
 
 [[package]]

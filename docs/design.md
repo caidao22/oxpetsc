@@ -96,8 +96,11 @@ The crates follow PETSc's package layers. A crate depends only on the crates bel
 ## 7. Options
 
 - The options database keeps PETSc's syntax: `-prefix_ksp_type gmres`.
-- Every configurable object has `from_options(prefix)` and an equivalent typed builder for
+- Every configurable object has `set_from_options` and an equivalent typed builder for
   configuration in code.
+- An object declares each option where it reads it, with `Options::read(key, default, help)`.
+  The declaration feeds `-help`, the options tables in the crate documentation, and suggestions
+  for misspelled options.
 - Options are typed when read. A wrong value is an error that names the option.
 - Unused options are reported at the end of the run, as `-options_left` does.
 
@@ -105,8 +108,8 @@ The crates follow PETSc's package layers. A crate depends only on the crates bel
 
 - `Vector<T>` owns its local storage. `as_slice()` and `as_mut_slice()` replace
   `VecGetArray()` and `VecRestoreArray()`.
-- Storage is a type behind the vector from the start, so a device memory space can be added
-  without changing the vector API.
+- Storage is a type behind the vector, so a device memory space can be added without changing
+  the vector API. Section 15 gives the GPU design.
 - The first matrix formats are CSR (PETSc's AIJ) and dense, sequential and MPI. The MPI CSR matrix
   splits each local row block into diagonal and off-diagonal parts, as in PETSc.
 
@@ -119,8 +122,10 @@ The crates follow PETSc's package layers. A crate depends only on the crates bel
 - `Snes<T>` and `Ts<T>` take residual and Jacobian closures or traits, with no `void *` context.
 - `Ts` supports adjoints from the start, with checkpointing strategies as a trait.
 - Jacobians come from user code, finite differences with coloring, or automatic differentiation.
-  Rust's automatic differentiation (Enzyme) is experimental and needs nightly Rust, so it is an
-  optional feature.
+  Forward mode works on stable Rust: `Dual<T, N>` is a `Scalar`, so a residual written once over
+  `Scalar` runs on dual numbers seeded by the grid's coloring and gives the exact Jacobian.
+  Rust's built-in reverse mode (`std::autodiff`, Enzyme) is experimental and needs nightly Rust,
+  so it is an optional feature, for adjoints with many parameters.
 
 ## 10. Errors and logging
 
@@ -152,10 +157,12 @@ Documentation comes from the code or is tested against it, so it cannot drift fr
 | Tutorials | `examples/` | ported PETSc tutorials | `make compare` against C PETSc |
 | Developer documents | `docs/` | this design, decisions, conventions, benchmark method | review |
 
-- **Options are declared once.** Each configurable object declares its options in a table with
-  name, type, default, choices, and a one-line description. The same table drives parsing,
-  `-help` output, the options section of the object's rustdoc page, an options index in the
-  manual, and suggestions for misspelled options left unused.
+- **Options are declared once.** Each configurable object declares its options as it reads them,
+  with name, type, default, choices, and a one-line description. The declarations drive parsing,
+  `-help` output, the options tables of the crate documentation, and suggestions for misspelled
+  options left unused. The tables are files (`options.md` in each crate) that a test compares
+  with the declarations; `OXPETSC_BLESS=1` rewrites them. An options index in the manual comes
+  with the manual.
 - **Doc comments have required parts**, listed in `docs/conventions.md`: whether the function is
   collective, an `# Errors` section that names the error kinds, and on main entry points an
   `# Examples` section that runs as a doctest on one process. MPI behavior is shown in
@@ -180,20 +187,24 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
 | M3 | time integrators with adjoints, GAMG or hypre, MUMPS | a TS adjoint tutorial matches C PETSc |
 | M4 | unstructured meshes (like DMPlex), TAO | to be planned after M3 |
+| G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
+| G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
+
+G1 and G2 come before M3.
 
 ### M1 results
 
 - `make compare` builds PETSc's `ex2.c` against a PETSc installation and runs it beside the
-  oxpetsc port. Over 117 configurations (CG and GMRES; no preconditioner, Jacobi, ILU(0), and
-  block Jacobi; three grids; 1, 2, and 4 processes), iteration counts are equal and error norms
+  oxpetsc port. Over 144 configurations (CG, GMRES, and FGMRES; no preconditioner, Jacobi, ILU(0),
+  and block Jacobi; three grids; 1, 2, and 4 processes), iteration counts are equal and error norms
   agree to the printed six digits, with at most a difference in the last one. Residual histories
   agree to about 1e-11 relative.
 - The comparison runs both programs and compares their output, so M1 needs no C bindings.
 - A single-precision preconditioner inside a double-precision solve gives the same iteration
   counts on ex2. Because rounding makes the preconditioner nonlinear, left-preconditioned GMRES
-  and CG then reach an error floor of a few single-precision ulps of the solution. Flexible
-  GMRES removes the floor and is planned for M2.
-- `scripts/bench-ex2.py` times both versions of ex2 against PETSc built with `-O3` and OpenBLAS
+  and CG then reach an error floor of a few single-precision ulps of the solution. FGMRES
+  (`-ksp_type fgmres`, added in M2) removes the floor.
+- `scripts/bench.py ex2` times both versions of ex2 against PETSc built with `-O3` and OpenBLAS
   0.3.20 (AVX-512 kernels, one thread). On 300x300 and 1000x1000 grids and 1, 2, and 4 processes,
   the oxpetsc solve takes 0.94 to 1.05 of the C time. With PETSc's own loops in VecMDot
   (`-vec_mdot_use_gemv 0`) the range is 0.82 to 1.03.
@@ -218,6 +229,66 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
   monitors and convergence tests as closures. `Ksp` has a fixed monitor and the PETSc default
   test.
 
+### M2 results
+
+- New crates: `oxpetsc-dm` with `Da`, a structured grid like DMDA in one, two, and three
+  dimensions (dof, star and box stencils, periodic boundaries, PETSc's process grid and ordering,
+  ghost updates, matrix preallocation, and colorings), and `oxpetsc-snes` with `Snes`, Newton's
+  method with the `bt` and `basic` line searches and PETSc's convergence test. `oxpetsc-mat`
+  gains `FdColoring` (MatFDColoring, with the `wp` and `ds` step rules) and `oxpetsc-ksp` gains
+  FGMRES.
+- `oxpetsc/examples/ex19.rs` ports SNES ex19, the driven cavity. Over 108 configurations (three
+  grids; ILU(0), Jacobi, and block Jacobi; GMRES and FGMRES; both line searches and quadratic and
+  cubic backtracking; both step rules; matrix-free; Grashof numbers up to 1e5; 1, 2, and 4
+  processes), the convergence reasons, Newton and linear iteration counts, and line search steps
+  equal C PETSc's, and the function norms agree to about 1e-7 relative (`scripts/compare-snes.py
+  ex19`). The finite-difference Jacobian depends on the last bit of `||x||`, so the norms do not
+  agree as closely as in ex2.
+- Matrix-free Newton (MatMFFD): `-snes_mf` forms no matrix and defaults to no preconditioner,
+  `-snes_mf_operator` builds the preconditioner from the Jacobian matrix, and
+  `Jacobian::MatrixFree` asks for the first in code. Both PETSc step rules (`-mat_mffd_type
+  wp|ds`) are implemented. In 27 ex19 configurations all steps equal C's.
+- `ex14.rs` ports SNES ex14, the Bratu problem in 3-D, with its exact Jacobian, finite
+  differences with coloring, AD, and matrix-free. Over 90 configurations (three grids, 1, 2, and 4
+  processes) all steps equal C's. `ex78.rs` ports SNES ex78, `u'' = f` on a periodic 1-D grid, in
+  30 configurations. Its source is an eigenvector of the operator, so one Krylov step solves each
+  system; the comparison checks the periodic coupling and colorings rather than the solvers. C
+  attaches a constant null space, which oxpetsc does not have yet; the system is consistent, so
+  the results agree. When GMRES solves a system in one step, whether its residual estimate is
+  exactly zero (reported as CONVERGED_ATOL) depends on roundoff, so the comparison counts it as
+  CONVERGED_RTOL.
+- A periodic direction whose size `2 s + 1` does not divide gets the smallest larger color period
+  that does, where PETSc stops with an error. ex78 on 40 points uses 4 colors.
+- Options: every option is declared where it is read (section 7). `-help` lists the options as
+  objects read them, unused options get a suggestion such as `-ksp_rtol` for `-ksp_rtl`, and the
+  crate documentation of `oxpetsc-ksp`, `oxpetsc-snes`, and `oxpetsc-dm` holds tables generated
+  from the declarations.
+- Automatic differentiation: `oxpetsc-core` has `Dual<T, N>`, a dual number that implements
+  `Scalar`. A residual on a `Da` implements `LocalFunction`, which is generic over the scalar.
+  `Da::eval_local` evaluates it, and `AdJacobian` runs it on duals seeded by the coloring for the
+  exact Jacobian. One evaluation covers up to 20 colors, with the lanes rounded up to a multiple
+  of 4. Each extra evaluation costs about one function evaluation, and unused lanes cost more than
+  their arithmetic: on ex19 (20 colors), 20 lanes take 0.033 s per two Jacobians, 8 lanes
+  0.048 s, and 24 lanes 0.049 s. ex19 selects it with `-jacobian ad` without changing
+  its residual code. The AD Jacobian equals a hand-coded one to 1e-14 (Bratu in `dm-check`) and
+  equals column-by-column differentiation exactly. `compare-snes.py ex19` runs 27 AD configurations
+  against C's finite-difference Jacobian. Iteration counts and line search steps are equal, and
+  norms differ by at most 7e-6 of the previous norm, the effect of the finite-difference error.
+- Rows with the same columns, such as the dof rows of one grid point, are handled together in the
+  matrix product and the ILU(0) solves, as PETSc's inode routines do. Each column index and entry
+  of `x` is read once per group. The terms still add in column order, so results do not change.
+- `scripts/bench.py ex19` times ex19 with ILU(0) and GMRES or FGMRES on 129x129 and 257x257 grids,
+  and with the AD Jacobian against C's finite differences. The total time is 0.79 to 1.00 of the C
+  time. The ILU(0) solves take 0.64 to 0.92 of the C time, and the matrix product 0.76 to 1.03.
+  The AD Jacobian takes 0.41 to 0.49 of the time of C's finite-difference Jacobian, and oxpetsc's
+  own finite-difference Jacobian 0.48 to 0.90. The factorization is about 2.5 times slower than
+  C's on 1 process, and the function evaluations 1.2 to 1.7 times slower, but together they take
+  under 4 percent of the time. These times are from after the grid gained 1-D, 3-D, and periodic
+  support.
+- ex2 after M2: the solve takes 0.95 to 1.04 of the C time and the total 0.95 to 1.02.
+- M2 is complete. Left for later from section 12: the manual with its options index and PETSc
+  guide, and `CHANGELOG.md`. Null spaces (`MatNullSpace`) are not done.
+
 ## 14. Decisions
 
 1. **Decided: stable core, nightly optional.** Everything builds on stable Rust. Cargo features
@@ -234,3 +305,106 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 5. **Decided: independent until M1.** oxpetsc is presented to the PETSc team with M1 results.
    Upstream `petsc-rs` is a possible dependency for the reference tests, not a merge target.
    Hosting is chosen later. Until then the repository is local only.
+6. **Decided: GPU data has a single home.** No host mirror. Transfers are explicit and logged,
+   synchronization is visible, and the execution context is passed explicitly. NVIDIA first,
+   through `cudarc`. See section 15.
+
+## 15. GPUs
+
+NVIDIA GPUs come first, through CUDA. The design keeps the parts of PETSc and other libraries
+that fit a solver's workload and avoids the parts that GPU support retrofitted onto a host API.
+A solver runs vectors of fixed size through the same loop many times, across MPI ranks, and its
+results must be reproducible. Designs made for changing shapes and many small operations, such
+as PyTorch's, solve a different problem.
+
+**Data has a single home.** Each vector and matrix lives in one memory space, chosen when it is
+created, from options or a device handle. There is no host mirror and no offload mask.
+
+- PETSc keeps a host copy because `VecGetArray` must work on every vector. The mirror makes every
+  operation check a coherence state, and copies happen that nobody asked for. Its one benefit,
+  caching repeated host reads, rarely matters in a solver.
+- Kernels run where the data lives. Mixing memory spaces in one operation is an error, not a
+  silent copy. The memory space is part of the `Layout`, so the existing layout checks catch it.
+- Crossing memory spaces is explicit: `copy_to_host`, `copy_from_host`, or a scoped
+  `host_view()` or `host_view_mut()` that copies in when created and, if writable, back when
+  dropped. Views are logged as transfers. `as_slice()` on a device vector is an error.
+- Small solver state, such as the GMRES Hessenberg matrix and reduction results, stays on the
+  host on purpose. Matrices are staged, not mirrored: assembled, uploaded, and the host copy
+  dropped, unless a host preconditioner such as ILU or an external package needs it.
+- On hardware with coherent shared memory, such as Grace Hopper, the device home can be managed
+  memory and host views skip the copy, with no change to the API.
+
+**The execution context is explicit.** A device and a CUDA stream travel with the objects, as
+`Comm` does. There is no global current device or stream, and precision is chosen per object
+(`-pc_precision single`), not by an ambient mode. PyTorch's thread-local current stream and
+automatic precision make code behave differently depending on where it runs.
+
+**Synchronization is visible.** Reductions return a pending value that the caller reads with a
+visible call. No other operation waits for the device. A missing device kernel is an error, not
+a silent fallback to the host. Hidden synchronizations in PyTorch (`.item()`, printing) and
+hidden copies in PETSc are the same mistake in two forms.
+
+**Solver iterations stay on the device.**
+
+- Krylov methods use fused vector operations and pending reductions, so an iteration makes no
+  host decision until its convergence test. Fewer reductions also mean fewer MPI all-reduces on
+  the CPU.
+- Device reductions across ranks use NCCL, whose collectives are queued on the stream like
+  kernels. MPI is not stream-aware and forces a synchronization before each call. MPI stays for
+  setup, host data, and the star forest, which passes device buffers to GPU-aware MPI.
+- With fixed buffers and no host decisions, one iteration is captured as a CUDA Graph and
+  replayed, which removes launch overhead for small and medium problems. Solver workloads meet
+  the graph's requirement of fixed shapes and addresses, which most of PyTorch's do not.
+
+**Memory is allocated at setup.** Solvers already preallocate their work vectors. Temporaries come
+from a small pool keyed by layout. A general caching allocator, as in PyTorch, is not needed,
+because sizes do not change after setup. Buffers are freed in stream order (`cudaFreeAsync`),
+and Rust lifetimes tie each buffer to the pending work of its stream, so memory is never reused
+while a kernel reads it. PyTorch leaves that to the user (`record_stream`).
+
+**Results are deterministic by default.** Reductions use a fixed order, and cuBLAS and cuSPARSE
+algorithms are chosen among those documented as deterministic, which is checked per routine.
+The comparisons with C PETSc need iteration counts that do not change from run to run. Faster
+nondeterministic kernels are an option, and an operation without a deterministic version fails
+instead of varying silently.
+
+**User residuals are pointwise.** A residual is a function of one grid point and its stencil
+neighbors, generic over `Scalar`. The library runs it as a CPU loop or as one GPU thread per
+point. Today's `LocalFunction` loops over a region, which cannot run on a GPU without copying
+vectors to the host at every evaluation, as `FormFunction` does in PETSc's CUDA runs.
+
+- The Jacobian comes per point, by AD against the point's stencil, with no global coloring, and
+  goes into known positions of the matrix.
+- `Dual<T, 1>` on the pointwise residual gives the exact Jacobian-vector product, a matrix-free
+  operator without a differencing step. It suits GPUs, as matrix-free operators do in MFEM and
+  libCEED. It needs preconditioners that suit GPUs: Jacobi from an AD diagonal, Chebyshev,
+  geometric multigrid on `Da`, and AMG through hypre or AmgX. ILU is slow on GPUs.
+
+**Kernels.** Library kernels use cuBLAS, cuSPARSE, and a few CUDA C kernels compiled at run time
+with NVRTC, through the `cudarc` crate. `cudarc` loads CUDA at run time, so builds and `make
+check` need no CUDA, and the `cuda` feature costs nothing when off. User pointwise kernels in
+Rust are evaluated in a spike: CubeCL, and Rust-CUDA, which needs nightly (decision 1). The
+spike checks double precision and generic scalar types such as `Dual`. If neither works, users
+write residual kernels in CUDA C through NVRTC, without the generic code and AD.
+
+**Debugging and testing.**
+
+- A "separate memory" backend runs on the CPU but keeps device buffers apart from host memory and
+  counts transfers. `make check` tests the single-home rules and copy counts without a GPU.
+- `-device_sync_debug` synchronizes after every kernel, so an asynchronous error reports the
+  operation that caused it. Errors name the event that failed.
+- Log events are emitted as NVTX ranges, so Nsight shows them. `-log_view` reports GPU time from
+  CUDA events and host-device copy counts and sizes, as PETSc does.
+- Device buffers can later be exchanged without copies through DLPack, so a residual written in
+  PyTorch or JAX could drive oxpetsc solvers.
+
+**Order of work.**
+
+1. CPU only, checked by `make compare`: memory space in `Layout`, allocation through a pool
+   interface, no `as_slice()` in library code, fused vector operations and pending reductions in
+   CG and GMRES, the separate-memory backend, and the pointwise residual API with ex19, ex14, and
+   ex78 moved to it. The Rust kernel spike runs alongside.
+2. CUDA backend: vectors, cuSPARSE products, star forest packing, NCCL reductions, Jacobi. ex2
+   matches C PETSc's CUDA build (`-vec_type cuda -mat_type aijcusparse`) and is timed against it.
+3. Residuals, AD Jacobians, and the AD Jacobian-vector product on the device, assembly on the
+   device, CUDA Graphs, and GPU preconditioners.

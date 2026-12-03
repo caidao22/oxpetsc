@@ -1,7 +1,8 @@
 # Usage: make check
 #   Checks formatting, lints, documentation, and tests, with MPI and without (--no-default-features).
 # Usage: make compare PETSC_DIR=... PETSC_ARCH=...
-#   Compares the ex2 example with PETSc's ex2.c over solver configurations and process counts.
+#   Compares the examples ex2, ex19, ex14, and ex78 with their PETSc originals over solver configurations
+#   and process counts.
 
 .PHONY: check compare
 
@@ -15,3 +16,6 @@ check:
 
 compare:
 	scripts/compare-ex2.sh
+	scripts/compare-snes.py ex19
+	scripts/compare-snes.py ex14
+	scripts/compare-snes.py ex78

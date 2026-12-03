@@ -1,0 +1,39 @@
+//! Structured grids.
+//!
+//! A [`Da`] (PETSc's `DMDA`) distributes a logically rectangular grid over the processes. It
+//! creates vectors and matrices for the grid, updates ghost points, and colors the grid for
+//! Jacobians by finite differences or, with [`AdJacobian`], by automatic differentiation.
+//!
+#![doc = include_str!("../options.md")]
+
+mod ad;
+mod da;
+
+pub use ad::AdJacobian;
+pub use da::{
+    Boundary, Da, DaBuilder, GhostedView, GridPoint, LocalFunction, OwnedViewMut, Region, Stencil,
+};
+
+#[cfg(test)]
+mod tests {
+    /// The options table in the crate documentation matches the options the objects read. Run
+    /// with `OXPETSC_BLESS=1` to rewrite it.
+    #[test]
+    fn options_table_is_current() {
+        let options = oxpetsc_core::Options::new();
+        let comm = oxpetsc_core::Comm::serial();
+        crate::DaBuilder::new_3d(&comm, 4, 4, 4)
+            .set_from_options(&options)
+            .unwrap();
+        let table = options.table(&["Structured grid (DMDA)"]);
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/options.md");
+        if std::env::var_os("OXPETSC_BLESS").is_some() {
+            std::fs::write(path, &table).unwrap();
+        }
+        let current = std::fs::read_to_string(path).unwrap_or_default();
+        assert!(
+            current == table,
+            "options.md is out of date; run with OXPETSC_BLESS=1"
+        );
+    }
+}

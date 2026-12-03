@@ -7,29 +7,29 @@
 //!   mpiexec -n 2 ex2 -m 32 -n 32 -ksp_type cg -pc_precision single -ksp_monitor
 
 use oxpetsc::{
-    Comm, Env, FromOption, GlobalIndex, Ksp, Layout, MatBuilder, NormType, Options, RealScalar,
-    Result, Scalar, Vector, cfmt, ensure, options::parse_choice,
+    Comm, Env, GlobalIndex, Ksp, Layout, MatBuilder, NormType, Options, RealScalar, Result, Scalar,
+    Vector, cfmt, ensure,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum ScalarType {
     F64,
     F32,
 }
 
-impl FromOption for ScalarType {
-    fn parse_option(value: &str) -> std::result::Result<Self, String> {
-        parse_choice(value, &[("f64", ScalarType::F64), ("f32", ScalarType::F32)])
-    }
-}
+oxpetsc::option_choices!(ScalarType {
+    "f64" => ScalarType::F64,
+    "f32" => ScalarType::F32,
+});
 
 fn main() -> Result<()> {
     let env = Env::init()?;
     let options = env.options();
-    let m: GlobalIndex = options.get_or("m", 8)?;
-    let n: GlobalIndex = options.get_or("n", 7)?;
+    options.section("ex2");
+    let m: GlobalIndex = options.read("m", 8, "grid points in x")?;
+    let n: GlobalIndex = options.read("n", 7, "grid points in y")?;
     ensure!(m > 0 && n > 0, Options, "-m and -n must be positive");
-    match options.get_or("scalar", ScalarType::F64)? {
+    match options.read("scalar", ScalarType::F64, "scalar type")? {
         ScalarType::F64 => run::<f64>(env.world(), options, m, n)?,
         ScalarType::F32 => run::<f32>(env.world(), options, m, n)?,
     }

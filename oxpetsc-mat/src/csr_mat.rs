@@ -29,8 +29,8 @@ pub struct CsrMat<T: Scalar> {
     cols: Arc<Layout>,
     diag: Csr<T>,
     offd: Csr<T>,
-    // The rows with off-diagonal entries.
-    offd_rows: Vec<usize>,
+    // The groups of rows with off-diagonal entries.
+    offd_groups: Vec<(usize, usize)>,
     garray: Vec<GlobalIndex>,
     sf: Arc<Sf>,
     id: u64,
@@ -66,6 +66,18 @@ impl<T: Scalar> CsrMat<T> {
     /// The global column of each off-diagonal block column, increasing.
     pub fn garray(&self) -> &[GlobalIndex] {
         &self.garray
+    }
+
+    /// The diagonal and off-diagonal blocks, for changing values. The sparsity pattern stays
+    /// fixed. Marks the values as changed.
+    pub fn blocks_mut(&mut self) -> (&mut Csr<T>, &mut Csr<T>) {
+        self.state += 1;
+        (&mut self.diag, &mut self.offd)
+    }
+
+    /// The star forest from owned columns to the off-diagonal block's columns.
+    pub(crate) fn column_sf(&self) -> &Sf {
+        &self.sf
     }
 
     /// The number of entries stored on this process.
@@ -132,7 +144,7 @@ impl<T: Scalar> CsrMat<T> {
         let mut ghosts = vec![T::zero(); self.garray.len()];
         pending.end(&mut ghosts)?;
         self.offd
-            .mult_add_rows_unchecked(&self.offd_rows, &ghosts, y.as_mut_slice());
+            .mult_add_groups_unchecked(&self.offd_groups, &ghosts, y.as_mut_slice());
         log::add_flops((2 * self.local_nnz()).saturating_sub(self.diag.nrows()) as f64);
         Ok(())
     }
@@ -164,6 +176,37 @@ impl<T: Scalar> CsrMat<T> {
             *di = pos.map_or(T::zero(), |k| self.diag.values()[k]);
         }
         Ok(d)
+    }
+
+    /// Sets the diagonal entries to the values of `d` (PETSc's `MatDiagonalSet()` with
+    /// `INSERT_VALUES`). Every row must store its diagonal entry.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if the matrix is not square or `d` does not have its layout.
+    /// - `ArgWrong` if a row stores no diagonal entry.
+    #[track_caller]
+    pub fn set_diagonal(&mut self, d: &Vector<T>) -> Result<()> {
+        self.check_square()?;
+        ensure!(
+            self.rows.same(d.layout()),
+            Incompatible,
+            "the diagonal needs the layout of the matrix"
+        );
+        let positions = self.diag.diagonal_positions();
+        if let Some(i) = positions.iter().position(Option::is_none) {
+            oxpetsc_core::bail!(
+                ArgWrong,
+                "row {} stores no diagonal entry",
+                self.rows.start() + i as GlobalIndex
+            );
+        }
+        let values = self.diag.values_mut();
+        for (k, &v) in positions.into_iter().flatten().zip(d.as_slice()) {
+            values[k] = v;
+        }
+        self.state += 1;
+        Ok(())
     }
 
     /// Multiplies all entries by `a`.
@@ -221,7 +264,7 @@ impl<T: Scalar> CsrMat<T> {
             cols: self.cols.clone(),
             diag: self.diag.cast(),
             offd: self.offd.cast(),
-            offd_rows: self.offd_rows.clone(),
+            offd_groups: self.offd_groups.clone(),
             garray: self.garray.clone(),
             sf: self.sf.clone(),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -591,11 +634,11 @@ fn build<T: Scalar, E>(
         orow.push(ocol.len());
     }
     let sf = Sf::from_global_indices(&cols, &garray)?;
-    let offd_rows = (0..nrows).filter(|&i| orow[i] < orow[i + 1]).collect();
+    let offd = Csr::from_parts(nrows, garray.len(), orow, ocol, oval);
     Ok(CsrMat {
         diag: Csr::from_parts(nrows, ncols, drow, dcol, dval),
-        offd: Csr::from_parts(nrows, garray.len(), orow, ocol, oval),
-        offd_rows,
+        offd_groups: offd.nonempty_groups(),
+        offd,
         rows,
         cols,
         garray,

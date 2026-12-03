@@ -1,7 +1,7 @@
 //! Scalar and index types.
 //!
 //! oxpetsc is generic over [`Scalar`]: `f32`, `f64`, `Complex<f32>`, and `Complex<f64>` all work
-//! in one build. Index types are fixed (see `docs/design.md`, section 4).
+//! in one build, and [`Dual`](crate::Dual) gives derivatives of generic code. Index types are fixed (see `docs/design.md`, section 4).
 
 use crate::comm::CommData;
 use num_complex::Complex;
@@ -70,6 +70,10 @@ pub trait Scalar:
     fn abs_sqr(self) -> Self::Real;
     /// The principal square root.
     fn sqrt(self) -> Self;
+    /// The exponential.
+    fn exp(self) -> Self;
+    /// The natural logarithm, the principal value for complex types.
+    fn ln(self) -> Self;
     /// Whether the value has no infinite or NaN part.
     fn is_finite(self) -> bool;
     /// Converts to another scalar type, rounding to its precision. Real targets drop the imaginary part.
@@ -80,6 +84,8 @@ pub trait Scalar:
 
 /// A real [`Scalar`]: `f32` or `f64`.
 pub trait RealScalar: Scalar<Real = Self> + PartialOrd {
+    /// Zero, usable in constants.
+    const ZERO: Self;
     /// The machine epsilon.
     const EPSILON: Self;
     /// Converts to `f64`.
@@ -109,10 +115,13 @@ macro_rules! real_scalar {
             fn abs(self) -> Self { $t::abs(self) }
             fn abs_sqr(self) -> Self { self * self }
             fn sqrt(self) -> Self { $t::sqrt(self) }
+            fn exp(self) -> Self { $t::exp(self) }
+            fn ln(self) -> Self { $t::ln(self) }
             fn is_finite(self) -> bool { $t::is_finite(self) }
         }
 
         impl RealScalar for $t {
+            const ZERO: Self = 0.0;
             const EPSILON: Self = $t::EPSILON;
             fn to_f64(self) -> f64 { self as f64 }
             fn max(self, other: Self) -> Self { $t::max(self, other) }
@@ -144,6 +153,8 @@ macro_rules! complex_scalar {
             fn abs(self) -> $t { self.norm() }
             fn abs_sqr(self) -> $t { self.norm_sqr() }
             fn sqrt(self) -> Self { Complex::sqrt(self) }
+            fn exp(self) -> Self { Complex::exp(self) }
+            fn ln(self) -> Self { Complex::ln(self) }
             fn is_finite(self) -> bool { Complex::is_finite(self) }
         }
     )*};

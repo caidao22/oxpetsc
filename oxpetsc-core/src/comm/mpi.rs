@@ -433,6 +433,35 @@ impl<T: CommData> Drop for Pending<T> {
     }
 }
 
+/// The committed MPI datatype of `count` contiguous `base` values that describes `T`, created on
+/// first use. MPI must be initialized.
+pub(crate) fn contiguous_datatype<T: 'static>(
+    base: ffi::MPI_Datatype,
+    count: usize,
+) -> ffi::MPI_Datatype {
+    struct Cached(std::any::TypeId, ffi::MPI_Datatype);
+    // SAFETY: a datatype handle is an identifier that any thread may hold.
+    unsafe impl Send for Cached {}
+    static CACHE: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
+    let key = std::any::TypeId::of::<T>();
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(c) = cache.iter().find(|c| c.0 == key) {
+        return c.1;
+    }
+    let mut datatype = std::mem::MaybeUninit::uninit();
+    // SAFETY: base is a valid datatype and datatype receives the new handle. The cache lock keeps
+    // other threads of this library out of these calls.
+    let datatype = unsafe {
+        let rc = ffi::MPI_Type_contiguous(count as c_int, base, datatype.as_mut_ptr());
+        assert_eq!(rc, ffi::MPI_SUCCESS as c_int, "MPI_Type_contiguous failed");
+        let rc = ffi::MPI_Type_commit(datatype.as_mut_ptr());
+        assert_eq!(rc, ffi::MPI_SUCCESS as c_int, "MPI_Type_commit failed");
+        datatype.assume_init()
+    };
+    cache.push(Cached(key, datatype));
+    datatype
+}
+
 /// Converts an MPI return code into a `Result`.
 #[track_caller]
 fn check(name: &str, rc: c_int) -> Result<()> {

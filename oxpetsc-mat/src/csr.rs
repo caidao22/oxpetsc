@@ -6,6 +6,9 @@ use oxpetsc_core::{LocalIndex, Result, Scalar, ensure};
 ///
 /// Row `i` holds the column indices `col_indices()[rowptr()[i]..rowptr()[i + 1]]`, strictly
 /// increasing, and the matching values.
+///
+/// The matrix product treats consecutive rows with the same columns together, as PETSc's inode
+/// routines do, so it reads their column indices and the entries of `x` once.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Csr<T> {
     nrows: usize,
@@ -13,6 +16,29 @@ pub struct Csr<T> {
     rowptr: Vec<usize>,
     cols: Vec<LocalIndex>,
     values: Vec<T>,
+    // First row and size of each group of rows with the same columns, if any group has more than
+    // one row.
+    groups: Option<Vec<(usize, usize)>>,
+}
+
+/// The largest group of rows the product treats together.
+const MAX_GROUP: usize = 5;
+
+/// The groups of consecutive rows with the same columns, or `None` if every group has one row.
+fn find_groups(rowptr: &[usize], cols: &[LocalIndex]) -> Option<Vec<(usize, usize)>> {
+    let n = rowptr.len() - 1;
+    let row = |i: usize| &cols[rowptr[i]..rowptr[i + 1]];
+    let mut groups = Vec::new();
+    let mut start = 0;
+    while start < n {
+        let mut k = 1;
+        while k < MAX_GROUP && start + k < n && row(start + k) == row(start) {
+            k += 1;
+        }
+        groups.push((start, k));
+        start += k;
+    }
+    (groups.len() < n).then_some(groups)
 }
 
 impl<T: Scalar> Csr<T> {
@@ -54,12 +80,14 @@ impl<T: Scalar> Csr<T> {
                 "row {i} needs strictly increasing column indices in 0..{ncols}"
             );
         }
+        let groups = find_groups(&rowptr, &cols);
         Ok(Csr {
             nrows,
             ncols,
             rowptr,
             cols,
             values,
+            groups,
         })
     }
 
@@ -72,12 +100,14 @@ impl<T: Scalar> Csr<T> {
         values: Vec<T>,
     ) -> Self {
         debug_assert!(Csr::new(nrows, ncols, rowptr.clone(), cols.clone(), values.clone()).is_ok());
+        let groups = find_groups(&rowptr, &cols);
         Csr {
             nrows,
             ncols,
             rowptr,
             cols,
             values,
+            groups,
         }
     }
 
@@ -114,6 +144,11 @@ impl<T: Scalar> Csr<T> {
     /// The values of all rows, for writing. The sparsity pattern cannot change.
     pub fn values_mut(&mut self) -> &mut [T] {
         &mut self.values
+    }
+
+    /// The row pointers and column indices with the values for writing.
+    pub fn pattern_values_mut(&mut self) -> (&[usize], &[LocalIndex], &mut [T]) {
+        (&self.rowptr, &self.cols, &mut self.values)
     }
 
     /// The column indices and values of row `i`.
@@ -173,21 +208,84 @@ impl<T: Scalar> Csr<T> {
     }
 
     pub(crate) fn mult_unchecked(&self, x: &[T], y: &mut [T]) {
-        for (yi, w) in y.iter_mut().zip(self.rowptr.windows(2)) {
-            *yi = self.dot(w[0], w[1], x);
+        match &self.groups {
+            None => {
+                for (yi, w) in y.iter_mut().zip(self.rowptr.windows(2)) {
+                    *yi = self.dot(w[0], w[1], x);
+                }
+            }
+            Some(groups) => {
+                for &(start, k) in groups {
+                    self.group_dot(start, k, x, &mut y[start..start + k], false);
+                }
+            }
+        }
+    }
+
+    /// The groups of rows for [`Csr::mult_add_groups_unchecked`]: those with entries, or each
+    /// row with entries alone if no rows group.
+    pub(crate) fn nonempty_groups(&self) -> Vec<(usize, usize)> {
+        let nonempty = |&(start, _): &(usize, usize)| self.rowptr[start] < self.rowptr[start + 1];
+        match &self.groups {
+            Some(groups) => groups.iter().copied().filter(nonempty).collect(),
+            None => (0..self.nrows).map(|i| (i, 1)).filter(nonempty).collect(),
+        }
+    }
+
+    /// `y[i] += (A x)[i]` for the rows of the given groups only.
+    pub(crate) fn mult_add_groups_unchecked(
+        &self,
+        groups: &[(usize, usize)],
+        x: &[T],
+        y: &mut [T],
+    ) {
+        for &(start, k) in groups {
+            self.group_dot(start, k, x, &mut y[start..start + k], true);
+        }
+    }
+
+    /// The products of the `k` rows from `start`, which have the same columns, with `x`, stored in
+    /// or added to `y`. Each row adds its terms in column order, as [`Csr::dot`].
+    #[inline(always)]
+    fn group_dot(&self, start: usize, k: usize, x: &[T], y: &mut [T], add: bool) {
+        match k {
+            1 => {
+                let d = self.dot(self.rowptr[start], self.rowptr[start + 1], x);
+                if add { y[0] += d } else { y[0] = d }
+            }
+            2 => self.group_dot_k::<2>(start, x, y, add),
+            3 => self.group_dot_k::<3>(start, x, y, add),
+            4 => self.group_dot_k::<4>(start, x, y, add),
+            _ => self.group_dot_k::<MAX_GROUP>(start, x, y, add),
+        }
+    }
+
+    #[inline(always)]
+    fn group_dot_k<const K: usize>(&self, start: usize, x: &[T], y: &mut [T], add: bool) {
+        let len = self.rowptr[start + 1] - self.rowptr[start];
+        let cols = &self.cols[self.rowptr[start]..self.rowptr[start] + len];
+        let rows: [&[T]; K] =
+            std::array::from_fn(|a| &self.values[self.rowptr[start + a]..][..len]);
+        let mut s = [T::zero(); K];
+        for (p, &c) in cols.iter().enumerate() {
+            let xc = x[c as usize];
+            for a in 0..K {
+                s[a] += rows[a][p] * xc;
+            }
+        }
+        for (yi, si) in y.iter_mut().zip(s) {
+            if add { *yi += si } else { *yi = si }
         }
     }
 
     pub(crate) fn mult_add_unchecked(&self, x: &[T], y: &mut [T]) {
-        for (yi, w) in y.iter_mut().zip(self.rowptr.windows(2)) {
-            *yi += self.dot(w[0], w[1], x);
-        }
-    }
-
-    /// `y[i] += (A x)[i]` for the given rows only.
-    pub(crate) fn mult_add_rows_unchecked(&self, rows: &[usize], x: &[T], y: &mut [T]) {
-        for &i in rows {
-            y[i] += self.dot(self.rowptr[i], self.rowptr[i + 1], x);
+        match &self.groups {
+            None => {
+                for (yi, w) in y.iter_mut().zip(self.rowptr.windows(2)) {
+                    *yi += self.dot(w[0], w[1], x);
+                }
+            }
+            Some(groups) => self.mult_add_groups_unchecked(groups, x, y),
         }
     }
 
@@ -209,6 +307,7 @@ impl<T: Scalar> Csr<T> {
             rowptr: self.rowptr.clone(),
             cols: self.cols.clone(),
             values: self.values.iter().map(|v| v.cast()).collect(),
+            groups: self.groups.clone(),
         }
     }
 }
@@ -256,5 +355,33 @@ mod tests {
             kind(Csr::new(1, 2, vec![1, 1], vec![], vec![])),
             ErrorKind::ArgWrong
         );
+    }
+
+    #[test]
+    fn grouped_rows_match_row_products() {
+        // Runs of 1 to 7 rows with the same columns, so groups of every size and a split run.
+        let (mut rowptr, mut cols) = (vec![0], Vec::new());
+        for (run, &len) in [1usize, 2, 3, 4, 5, 7, 0, 2].iter().enumerate() {
+            for _ in 0..len {
+                cols.extend((0..=run as LocalIndex).map(|c| 2 * c));
+                rowptr.push(cols.len());
+            }
+            if len == 0 {
+                rowptr.push(cols.len());
+            }
+        }
+        let n = rowptr.len() - 1;
+        let values: Vec<f64> = (0..cols.len()).map(|k| 1.0 + k as f64 / 7.0).collect();
+        let a = Csr::new(n, 16, rowptr.clone(), cols.clone(), values.clone()).unwrap();
+        assert!(a.groups.is_some());
+        let x: Vec<f64> = (0..16).map(|c| 0.3 * c as f64 - 1.0).collect();
+        let (mut y, mut z) = (vec![1.0; n], vec![1.0; n]);
+        a.mult_add(&x, &mut y).unwrap();
+        a.mult(&x, &mut z).unwrap();
+        for i in 0..n {
+            let row = rowptr[i]..rowptr[i + 1];
+            let dot = row.fold(0.0, |s, k| s + values[k] * x[cols[k] as usize]);
+            assert_eq!((y[i], z[i]), (1.0 + dot, dot), "row {i}");
+        }
     }
 }

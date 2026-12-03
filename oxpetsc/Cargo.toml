@@ -9,13 +9,22 @@ publish.workspace = true
 
 [features]
 default = ["mpi"]
-mpi = ["oxpetsc-core/mpi", "oxpetsc-vec/mpi", "oxpetsc-mat/mpi", "oxpetsc-ksp/mpi"]
+mpi = [
+    "oxpetsc-core/mpi",
+    "oxpetsc-vec/mpi",
+    "oxpetsc-mat/mpi",
+    "oxpetsc-ksp/mpi",
+    "oxpetsc-dm/mpi",
+    "oxpetsc-snes/mpi",
+]
 
 [dependencies]
 oxpetsc-core.workspace = true
 oxpetsc-vec.workspace = true
 oxpetsc-mat.workspace = true
 oxpetsc-ksp.workspace = true
+oxpetsc-dm.workspace = true
+oxpetsc-snes.workspace = true
 
 [lints]
 workspace = true

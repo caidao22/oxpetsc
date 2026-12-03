@@ -1,0 +1,20 @@
+[package]
+name = "oxpetsc-dm"
+description = "oxpetsc structured grids"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["mpi"]
+mpi = ["oxpetsc-core/mpi", "oxpetsc-vec/mpi", "oxpetsc-mat/mpi"]
+
+[dependencies]
+oxpetsc-core.workspace = true
+oxpetsc-vec.workspace = true
+oxpetsc-mat.workspace = true
+
+[lints]
+workspace = true

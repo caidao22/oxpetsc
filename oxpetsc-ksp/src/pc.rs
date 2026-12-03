@@ -1,8 +1,7 @@
 //! Preconditioners.
 
 use oxpetsc_core::{
-    Comm, FromOption, LocalIndex, Prefixed, RealScalar, Result, Scalar, bail, ensure, log,
-    log_event, options::parse_choice,
+    Comm, LocalIndex, Prefixed, RealScalar, Result, Scalar, bail, ensure, log, log_event,
 };
 use oxpetsc_mat::{Csr, CsrMat};
 use oxpetsc_vec::{Layout, Vector};
@@ -25,6 +24,20 @@ pub trait Pc<T: Scalar>: Send + Sync {
     /// Implementations return `ArgWrong` if the preconditioner is not set up, and `Incompatible` if
     /// `x` or `y` does not have the layout of the matrix given to `setup`.
     fn apply(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()>;
+    /// Sets up the preconditioner for vectors of `layout` without a matrix, as for a matrix-free
+    /// operator.
+    ///
+    /// # Errors
+    ///
+    /// `ArgWrong` if the preconditioner needs a matrix, which the default implementation assumes.
+    #[track_caller]
+    fn setup_without_matrix(&mut self, layout: &Arc<Layout>) -> Result<()> {
+        let _ = layout;
+        bail!(
+            ArgWrong,
+            "the preconditioner needs a matrix; use -pc_type none or give a preconditioner matrix"
+        )
+    }
 }
 
 /// A preconditioner for a sequential matrix: the diagonal block a process owns.
@@ -40,6 +53,10 @@ pub trait LocalPc<T: Scalar>: Send + Sync {
     fn setup(&mut self, a: &Csr<T>) -> Result<()>;
     /// Computes `y = B x`. The slices have the size of the matrix given to `setup`.
     fn apply(&self, x: &[T], y: &mut [T]);
+    /// Whether `setup` needs a matrix. Only the identity does not.
+    fn needs_matrix(&self) -> bool {
+        true
+    }
 }
 
 /// The preconditioner types that options can select.
@@ -55,19 +72,12 @@ pub enum PcType {
     BJacobi,
 }
 
-impl FromOption for PcType {
-    fn parse_option(value: &str) -> std::result::Result<Self, String> {
-        parse_choice(
-            value,
-            &[
-                ("none", PcType::None),
-                ("jacobi", PcType::Jacobi),
-                ("ilu", PcType::Ilu),
-                ("bjacobi", PcType::BJacobi),
-            ],
-        )
-    }
-}
+oxpetsc_core::option_choices!(PcType {
+    "none" => PcType::None,
+    "jacobi" => PcType::Jacobi,
+    "ilu" => PcType::Ilu,
+    "bjacobi" => PcType::BJacobi,
+});
 
 /// The precision a local preconditioner stores and applies its data in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,43 +88,76 @@ pub enum Precision {
     Single,
 }
 
-impl FromOption for Precision {
-    fn parse_option(value: &str) -> std::result::Result<Self, String> {
-        parse_choice(
-            value,
-            &[("same", Precision::Same), ("single", Precision::Single)],
-        )
-    }
-}
+oxpetsc_core::option_choices!(Precision {
+    "same" => Precision::Same,
+    "single" => Precision::Single,
+});
 
 /// Creates the preconditioner the options select (`-pc_type`, `-pc_precision`, `-sub_pc_type`,
 /// `-sub_pc_precision`). The default is ILU(0) on one process and block Jacobi with ILU(0) on
 /// more. The block Jacobi precision defaults to `-pc_precision`.
-pub(crate) fn from_options<T: Scalar>(opts: &Prefixed, comm: &Comm) -> Result<Box<dyn Pc<T>>> {
-    let default = if comm.size() == 1 {
+/// The preconditioner type when no option chooses one: ILU(0) on one process, block Jacobi on more.
+pub(crate) fn default_type(comm: &Comm) -> PcType {
+    if comm.size() == 1 {
         PcType::Ilu
     } else {
         PcType::BJacobi
-    };
-    let precision = opts.get_or("pc_precision", Precision::Same)?;
-    let local = match opts.get("pc_type")?.unwrap_or(default) {
-        PcType::Ilu if comm.size() > 1 => bail!(
-            Unsupported,
-            "pc_type ilu needs one process; use pc_type bjacobi with sub_pc_type ilu"
-        ),
-        PcType::BJacobi => {
-            let sub = opts.with_prefix("sub_");
-            let ty = sub.get("pc_type")?.unwrap_or(PcType::Ilu);
-            ensure!(
-                ty != PcType::BJacobi,
-                Options,
-                "sub_pc_type cannot be bjacobi"
-            );
-            local_in(ty, sub.get_or("pc_precision", precision)?)
-        }
-        ty => local_in(ty, precision),
-    };
-    Ok(Box::new(BlockPc::new(local)))
+    }
+}
+
+/// The preconditioner options: types left out take the defaults when the preconditioner is built.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PcConfig {
+    ty: Option<PcType>,
+    precision: Option<Precision>,
+    sub_ty: Option<PcType>,
+    sub_precision: Option<Precision>,
+}
+
+impl PcConfig {
+    /// Reads `-pc_type`, `-pc_precision`, `-sub_pc_type`, and `-sub_pc_precision`.
+    pub(crate) fn read(opts: &Prefixed) -> Result<PcConfig> {
+        opts.section("Preconditioner (PC)");
+        let sub = opts.with_prefix("sub_");
+        let precision = "precision of the preconditioner inside the solve";
+        Ok(PcConfig {
+            ty: opts.read_optional(
+                "pc_type",
+                "ilu on one process, bjacobi on more",
+                "preconditioner",
+            )?,
+            precision: opts.read_optional("pc_precision", "same", precision)?,
+            sub_ty: sub.read_optional("pc_type", "ilu", "block preconditioner of bjacobi")?,
+            sub_precision: sub.read_optional(
+                "pc_precision",
+                "the -pc_precision value",
+                "precision of the block preconditioner",
+            )?,
+        })
+    }
+
+    /// Builds the preconditioner, with `default` as the type if none was given.
+    #[track_caller]
+    pub(crate) fn build<T: Scalar>(&self, comm: &Comm, default: PcType) -> Result<Box<dyn Pc<T>>> {
+        let precision = self.precision.unwrap_or(Precision::Same);
+        let local = match self.ty.unwrap_or(default) {
+            PcType::Ilu if comm.size() > 1 => bail!(
+                Unsupported,
+                "pc_type ilu needs one process; use pc_type bjacobi with sub_pc_type ilu"
+            ),
+            PcType::BJacobi => {
+                let ty = self.sub_ty.unwrap_or(PcType::Ilu);
+                ensure!(
+                    ty != PcType::BJacobi,
+                    Options,
+                    "sub_pc_type cannot be bjacobi"
+                );
+                local_in(ty, self.sub_precision.unwrap_or(precision))
+            }
+            ty => local_in(ty, precision),
+        };
+        Ok(Box::new(BlockPc::new(local)))
+    }
 }
 
 fn local_in<T: Scalar>(ty: PcType, precision: Precision) -> Box<dyn LocalPc<T>> {
@@ -179,6 +222,17 @@ impl<T: Scalar> Pc<T> for BlockPc<T> {
         self.local.apply(x.as_slice(), y.as_mut_slice());
         Ok(())
     }
+
+    #[track_caller]
+    fn setup_without_matrix(&mut self, layout: &Arc<Layout>) -> Result<()> {
+        ensure!(
+            !self.local.needs_matrix(),
+            ArgWrong,
+            "the preconditioner needs a matrix; use -pc_type none or give a preconditioner matrix"
+        );
+        self.layout = Some(layout.clone());
+        Ok(())
+    }
 }
 
 /// The identity.
@@ -192,6 +246,10 @@ impl<T: Scalar> LocalPc<T> for PcNone {
 
     fn apply(&self, x: &[T], y: &mut [T]) {
         y.copy_from_slice(x);
+    }
+
+    fn needs_matrix(&self) -> bool {
+        false
     }
 }
 
@@ -236,14 +294,40 @@ impl<T: Scalar> LocalPc<T> for Jacobi<T> {
 /// The factors keep the sparsity pattern of the matrix. A missing diagonal entry or a pivot
 /// smaller than `100 * EPSILON` times its row's absolute sum is an error of kind
 /// [`ZeroPivot`](oxpetsc_core::ErrorKind::ZeroPivot).
+///
+/// The triangular solves treat consecutive rows with the same columns together, as PETSc's
+/// inode routines do, so a matrix with several degrees of freedom per grid point reads each
+/// value of the solution once per point instead of once per row.
 #[derive(Clone, Debug)]
 pub struct Ilu0<T> {
-    // Strictly lower part of L, which has a unit diagonal.
-    lower: Rows<T>,
-    // Strictly upper part of U, rows in reverse order so the backward solve reads forward.
-    upper: Rows<T>,
-    // Inverse diagonal of U, in reverse order.
-    inverse_diag: Vec<T>,
+    factors: Factors<T>,
+    flops: f64,
+}
+
+#[derive(Clone, Debug)]
+enum Factors<T> {
+    /// No two consecutive rows have the same columns: the solves go row by row.
+    Rows {
+        // Strictly lower part of L, which has a unit diagonal.
+        lower: Rows<T>,
+        // Strictly upper part of U, rows in reverse order so the backward solve reads forward.
+        upper: Rows<T>,
+        // Inverse diagonal of U, in reverse order.
+        inverse_diag: Vec<T>,
+    },
+    /// The solves go by groups of rows with the same columns.
+    Groups {
+        // First row and size of each group.
+        groups: Vec<(usize, usize)>,
+        // The part of L left of each group, in group order.
+        lower: Panels<T>,
+        // The part of U right of each group, in reverse group order.
+        upper: Panels<T>,
+        // The square block of each group, row by row: L below the diagonal, U above, and the
+        // inverse pivots on the diagonal.
+        blocks: Vec<T>,
+        block_ptr: Vec<usize>,
+    },
 }
 
 /// Rows of a sparse matrix in compressed form.
@@ -255,14 +339,6 @@ struct Rows<T> {
 }
 
 impl<T: Scalar> Rows<T> {
-    fn new(n: usize) -> Self {
-        Rows {
-            ptr: Vec::with_capacity(n + 1),
-            cols: Vec::new(),
-            values: Vec::new(),
-        }
-    }
-
     fn push(&mut self, cols: &[LocalIndex], values: &[T]) {
         if self.ptr.is_empty() {
             self.ptr.push(0);
@@ -285,14 +361,112 @@ impl<T: Scalar> Rows<T> {
     }
 }
 
+/// The largest group of rows the solves treat together.
+const MAX_GROUP: usize = 5;
+
+/// For each group, columns outside the group and their values, column by column with one value
+/// per row of the group.
+#[derive(Clone, Debug, Default)]
+struct Panels<T> {
+    col_ptr: Vec<usize>,
+    cols: Vec<LocalIndex>,
+    value_ptr: Vec<usize>,
+    values: Vec<T>,
+}
+
+impl<T: Scalar> Panels<T> {
+    fn push(&mut self, cols: &[LocalIndex], values: impl IntoIterator<Item = T>) {
+        if self.col_ptr.is_empty() {
+            self.col_ptr.push(0);
+            self.value_ptr.push(0);
+        }
+        self.cols.extend_from_slice(cols);
+        self.values.extend(values);
+        self.col_ptr.push(self.cols.len());
+        self.value_ptr.push(self.values.len());
+    }
+
+    /// `s[a] -= sum_c panel[c][a] y[c]` for the `K` rows of panel `k`, where `y[near] = value`
+    /// is given in a register to save a reload of the value just computed. Each row subtracts
+    /// its terms in column order.
+    #[inline(always)]
+    fn minus_dot<const K: usize>(&self, k: usize, s: &mut [T; K], y: &[T], near: usize, value: T) {
+        let cols = &self.cols[self.col_ptr[k]..self.col_ptr[k + 1]];
+        let values = &self.values[self.value_ptr[k]..self.value_ptr[k + 1]];
+        for (&c, v) in cols.iter().zip(values.chunks_exact(K)) {
+            let c = c as usize;
+            let yc = if c == near { value } else { y[c] };
+            for a in 0..K {
+                s[a] -= v[a] * yc;
+            }
+        }
+    }
+}
+
 impl<T: Scalar> Ilu0<T> {
     /// Creates a preconditioner to set up.
     pub fn new() -> Self {
         Ilu0 {
-            lower: Rows::new(0),
-            upper: Rows::new(0),
-            inverse_diag: Vec::new(),
+            factors: Factors::Rows {
+                lower: Rows::default(),
+                upper: Rows::default(),
+                inverse_diag: Vec::new(),
+            },
+            flops: 0.0,
         }
+    }
+}
+
+/// The triangular solves by groups of rows.
+struct GroupSolve<'a, T> {
+    lower: &'a Panels<T>,
+    upper: &'a Panels<T>,
+    blocks: &'a [T],
+    block_ptr: &'a [usize],
+}
+
+impl<T: Scalar> GroupSolve<'_, T> {
+    /// The forward solve with group `g` of `K` rows starting at `start`. Returns the value of
+    /// its last row.
+    #[inline(always)]
+    fn forward<const K: usize>(&self, g: usize, start: usize, x: &[T], y: &mut [T], last: T) -> T {
+        let mut s: [T; K] = std::array::from_fn(|a| x[start + a]);
+        self.lower
+            .minus_dot(g, &mut s, y, start.wrapping_sub(1), last);
+        let block = &self.blocks[self.block_ptr[g]..self.block_ptr[g] + K * K];
+        for a in 1..K {
+            for b in 0..a {
+                let t = s[b];
+                s[a] -= block[a * K + b] * t;
+            }
+        }
+        y[start..start + K].copy_from_slice(&s);
+        s[K - 1]
+    }
+
+    /// The backward solve with group `g` of `K` rows starting at `start`, which is panel `k`
+    /// of the upper part. Returns the value of its first row.
+    #[inline(always)]
+    fn backward<const K: usize>(
+        &self,
+        g: usize,
+        k: usize,
+        start: usize,
+        y: &mut [T],
+        last: T,
+    ) -> T {
+        let mut s: [T; K] = std::array::from_fn(|a| y[start + a]);
+        self.upper.minus_dot(k, &mut s, y, start + K, last);
+        let block = &self.blocks[self.block_ptr[g]..self.block_ptr[g] + K * K];
+        for a in (0..K).rev() {
+            for b in a + 1..K {
+                let t = s[b];
+                s[a] -= block[a * K + b] * t;
+            }
+            s[a] *= block[a * K + a];
+        }
+        y[start..start + K].copy_from_slice(&s);
+        s[0]
     }
 }
 
@@ -353,37 +527,143 @@ impl<T: Scalar> LocalPc<T> for Ilu0<T> {
                 position[cols[k] as usize] = usize::MAX;
             }
         }
-        let (mut lower, mut upper) = (Rows::new(n), Rows::new(n));
-        for i in 0..n {
-            let range = rowptr[i]..diag[i];
-            lower.push(&cols[range.clone()], &v[range]);
+
+        // Rows with the same columns contain each other's diagonals, so their block is dense.
+        let row_cols = |i: usize| &cols[rowptr[i]..rowptr[i + 1]];
+        let mut groups = Vec::new();
+        let mut start = 0;
+        while start < n {
+            let mut k = 1;
+            while k < MAX_GROUP && start + k < n && row_cols(start + k) == row_cols(start) {
+                k += 1;
+            }
+            groups.push((start, k));
+            start += k;
         }
-        for i in (0..n).rev() {
-            let range = diag[i] + 1..rowptr[i + 1];
-            upper.push(&cols[range.clone()], &v[range]);
+        // Flops of the solves without the unit diagonal of L.
+        let flops = (2 * (a.nnz() - n) + n) as f64;
+        if groups.len() == n {
+            let (mut lower, mut upper) = (Rows::default(), Rows::default());
+            for i in 0..n {
+                let range = rowptr[i]..diag[i];
+                lower.push(&cols[range.clone()], &v[range]);
+            }
+            for i in (0..n).rev() {
+                let range = diag[i] + 1..rowptr[i + 1];
+                upper.push(&cols[range.clone()], &v[range]);
+            }
+            inverse_diag.reverse();
+            self.factors = Factors::Rows {
+                lower,
+                upper,
+                inverse_diag,
+            };
+            self.flops = flops;
+            return Ok(());
         }
-        inverse_diag.reverse();
-        *self = Ilu0 {
+        let mut lower = Panels::default();
+        let mut upper = Panels::default();
+        let mut blocks = Vec::new();
+        let mut block_ptr = vec![0];
+        for &(start, k) in &groups {
+            let m = diag[start] - rowptr[start];
+            let value = |a: usize, p: usize| v[rowptr[start + a] + p];
+            lower.push(
+                &row_cols(start)[..m],
+                (0..m)
+                    .flat_map(|p| (0..k).map(move |a| (a, p)))
+                    .map(|(a, p)| value(a, p)),
+            );
+            for a in 0..k {
+                for b in 0..k {
+                    blocks.push(if a == b {
+                        inverse_diag[start + a]
+                    } else {
+                        value(a, m + b)
+                    });
+                }
+            }
+            block_ptr.push(blocks.len());
+        }
+        for &(start, k) in groups.iter().rev() {
+            let (m, len) = (
+                diag[start] - rowptr[start],
+                rowptr[start + 1] - rowptr[start],
+            );
+            let value = |a: usize, p: usize| v[rowptr[start + a] + p];
+            upper.push(
+                &row_cols(start)[m + k..],
+                (m + k..len)
+                    .flat_map(|p| (0..k).map(move |a| (a, p)))
+                    .map(|(a, p)| value(a, p)),
+            );
+        }
+        self.factors = Factors::Groups {
+            groups,
             lower,
             upper,
-            inverse_diag,
+            blocks,
+            block_ptr,
         };
+        self.flops = flops;
         Ok(())
     }
 
     fn apply(&self, x: &[T], y: &mut [T]) {
-        let n = self.inverse_diag.len();
         let mut last = T::zero();
-        for i in 0..n {
-            last = self.lower.minus_dot(i, x[i], y, i.wrapping_sub(1), last);
-            y[i] = last;
+        match &self.factors {
+            Factors::Rows {
+                lower,
+                upper,
+                inverse_diag,
+            } => {
+                let n = inverse_diag.len();
+                for i in 0..n {
+                    last = lower.minus_dot(i, x[i], y, i.wrapping_sub(1), last);
+                    y[i] = last;
+                }
+                for (k, &d) in inverse_diag.iter().enumerate() {
+                    let i = n - 1 - k;
+                    last = upper.minus_dot(k, y[i], y, i + 1, last) * d;
+                    y[i] = last;
+                }
+            }
+            Factors::Groups {
+                groups,
+                lower,
+                upper,
+                blocks,
+                block_ptr,
+            } => {
+                let solve = GroupSolve {
+                    lower,
+                    upper,
+                    blocks,
+                    block_ptr,
+                };
+                for (g, &(start, k)) in groups.iter().enumerate() {
+                    last = match k {
+                        1 => solve.forward::<1>(g, start, x, y, last),
+                        2 => solve.forward::<2>(g, start, x, y, last),
+                        3 => solve.forward::<3>(g, start, x, y, last),
+                        4 => solve.forward::<4>(g, start, x, y, last),
+                        _ => solve.forward::<MAX_GROUP>(g, start, x, y, last),
+                    };
+                }
+                let ngroups = groups.len();
+                for (k, &(start, size)) in groups.iter().rev().enumerate() {
+                    let g = ngroups - 1 - k;
+                    last = match size {
+                        1 => solve.backward::<1>(g, k, start, y, last),
+                        2 => solve.backward::<2>(g, k, start, y, last),
+                        3 => solve.backward::<3>(g, k, start, y, last),
+                        4 => solve.backward::<4>(g, k, start, y, last),
+                        _ => solve.backward::<MAX_GROUP>(g, k, start, y, last),
+                    };
+                }
+            }
         }
-        for (k, &d) in self.inverse_diag.iter().enumerate() {
-            let i = n - 1 - k;
-            last = self.upper.minus_dot(k, y[i], y, i + 1, last) * d;
-            y[i] = last;
-        }
-        log::add_flops((2 * (self.lower.cols.len() + self.upper.cols.len()) + n) as f64);
+        log::add_flops(self.flops);
     }
 }
 
@@ -412,6 +692,10 @@ impl<T: Scalar> LocalPc<T> for SinglePrecision<T> {
         for (yi, v) in y.iter_mut().zip(ys) {
             *yi = v.cast();
         }
+    }
+
+    fn needs_matrix(&self) -> bool {
+        self.inner.needs_matrix()
     }
 }
 
@@ -456,6 +740,59 @@ mod tests {
         single.apply(&b, &mut y);
         let errors: Vec<f64> = y.iter().zip(&x).map(|(yi, xi)| (yi - xi).abs()).collect();
         assert!(errors.iter().all(|&e| e < 1e-5) && errors.iter().any(|&e| e > 1e-12));
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_ilu_of_block_tridiagonal_is_exact() -> Result<()> {
+        // Dense blocks of size dof on a tridiagonal block pattern have no fill outside the
+        // pattern, so ILU(0) is the LU factorization. The last row stands alone.
+        for dof in 1..=6_usize {
+            let points = 4_usize;
+            let n = dof * points + 1;
+            let (mut rowptr, mut cols, mut values) = (vec![0], Vec::new(), Vec::new());
+            for i in 0..n {
+                let p = (i / dof).min(points - 1);
+                let range = if i == n - 1 {
+                    vec![n - 2, n - 1]
+                } else {
+                    let first = p.saturating_sub(1) * dof;
+                    let end = ((p + 2) * dof).min(dof * points);
+                    let mut r: Vec<usize> = (first..end).collect();
+                    if p == points - 1 && i == n - 2 {
+                        r.push(n - 1);
+                    }
+                    r
+                };
+                for j in range {
+                    cols.push(j as LocalIndex);
+                    let d = if i == j {
+                        10.0
+                    } else {
+                        -1.0 / (1.0 + (i + 2 * j) as f64)
+                    };
+                    values.push(d);
+                }
+                rowptr.push(cols.len());
+            }
+            let a = Csr::new(n, n, rowptr, cols, values).unwrap();
+            let x: Vec<f64> = (0..n).map(|i| 1.0 + 0.1 * i as f64).collect();
+            let mut b = vec![0.0; n];
+            a.mult(&x, &mut b)?;
+            let mut pc = Ilu0::new();
+            pc.setup(&a)?;
+            match &pc.factors {
+                Factors::Rows { .. } => assert_eq!(dof, 1),
+                Factors::Groups { groups, .. } => {
+                    assert!(dof > 1 && groups.iter().all(|&(_, k)| k <= MAX_GROUP));
+                }
+            }
+            let mut y = vec![0.0; n];
+            pc.apply(&b, &mut y);
+            for (yi, xi) in y.iter().zip(&x) {
+                assert!((yi - xi).abs() < 1e-13, "dof {dof}: {yi} != {xi}");
+            }
+        }
         Ok(())
     }
 

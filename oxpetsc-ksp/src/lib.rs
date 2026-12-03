@@ -2,6 +2,8 @@
 //!
 //! A [`Ksp`] solves `A x = b` with CG or GMRES, preconditioned by a [`Pc`]. The preconditioner
 //! is built from a [`CsrMat`](oxpetsc_mat::CsrMat) and rebuilt only when that matrix changes.
+//!
+#![doc = include_str!("../options.md")]
 
 mod cg;
 mod gmres;
@@ -10,3 +12,25 @@ mod pc;
 
 pub use ksp::{ConvergedReason, Ksp, KspType, SolveInfo};
 pub use pc::{BlockPc, Ilu0, Jacobi, LocalPc, Pc, PcNone, PcType, Precision, SinglePrecision};
+
+#[cfg(test)]
+mod tests {
+    /// The options table in the crate documentation matches the options the objects read. Run
+    /// with `OXPETSC_BLESS=1` to rewrite it.
+    #[test]
+    fn options_table_is_current() {
+        let options = oxpetsc_core::Options::new();
+        let mut ksp = crate::Ksp::<f64>::new(&oxpetsc_core::Comm::serial());
+        ksp.set_from_options(&options).unwrap();
+        let table = options.table(&["Krylov solver (KSP)", "Preconditioner (PC)"]);
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/options.md");
+        if std::env::var_os("OXPETSC_BLESS").is_some() {
+            std::fs::write(path, &table).unwrap();
+        }
+        let current = std::fs::read_to_string(path).unwrap_or_default();
+        assert!(
+            current == table,
+            "options.md is out of date; run with OXPETSC_BLESS=1"
+        );
+    }
+}

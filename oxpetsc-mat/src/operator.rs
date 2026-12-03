@@ -5,7 +5,10 @@ use oxpetsc_vec::{Layout, Vector};
 use std::sync::Arc;
 
 /// A linear operator `y = A x`. Implement it for matrix-free operators (PETSc's `MatShell`).
-pub trait Operator<T: Scalar>: Send + Sync {
+///
+/// The trait does not require `Send` or `Sync`, so an operator can wrap a closure that is neither.
+/// Code that shares operators between threads asks for `Operator<T> + Sync`.
+pub trait Operator<T: Scalar> {
     /// The layout of `y`.
     fn rows(&self) -> &Arc<Layout>;
     /// The layout of `x`.

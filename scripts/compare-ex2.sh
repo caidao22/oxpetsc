@@ -31,6 +31,9 @@ configs=(
   "-ksp_type cg -ksp_rtol 1e-10"
   "-ksp_max_it 3"
   "-ksp_initial_guess_nonzero"
+  "-ksp_type fgmres"
+  "-ksp_type fgmres -ksp_gmres_restart 5 -pc_type jacobi"
+  "-ksp_type fgmres -ksp_initial_guess_nonzero"
 )
 grids=("8 7" "32 32" "100 50")
 procs=(1 2 4)

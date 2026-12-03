@@ -1,0 +1,62 @@
+# oxpetsc
+
+oxpetsc is a Rust-native redesign of PETSc. The goal is a toolkit better than C PETSc, not a
+port: C PETSc is the reference that oxpetsc is tested and benchmarked against. C API or ABI
+compatibility and bit-for-bit agreement are non-goals.
+
+Read before working:
+
+- `docs/design.md`: design, decisions (section 14), roadmap (section 13), GPU design (section 15),
+  and M1 and M2 results.
+- `docs/conventions.md`: rules for code, doc comments, options, errors, and commits.
+- `README.md`: crates and build commands.
+
+## Rules
+
+- The PETSc checkout is a read-only reference. Never modify it.
+- The repository is local only. Do not create remotes, push, or contact the PETSc team. The user
+  decides when and how oxpetsc is presented.
+- Commit only when the user asks. Credit LLM assistance with an `Assisted-by:` trailer that names
+  the tool and model, for example `Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>`. Never
+  use `Co-authored-by:` for an LLM.
+- `PETSC_ARCH` is the user's choice. Pass `PETSC_DIR` and `PETSC_ARCH` explicitly on every
+  command that uses C PETSc. Never infer or change the architecture.
+- Keep the M1 results and status in `docs/design.md` and `README.md` current when measurements
+  or features change.
+- Do not run benchmarks at the same time as other heavy jobs, since they disturb the timing.
+
+## Local setup
+
+These names are specific to this machine. Remove this section before the repository is
+published.
+
+- PETSc checkout: `PETSC_DIR=/nfs/gce/projects/TSAdjoint/petsc`.
+- Correctness comparisons: `PETSC_ARCH=arch-leapfrog-double-debug`.
+- Timing: `PETSC_ARCH=arch-leapfrog-double-opt`, built with `-O3` and the system OpenBLAS.
+- GPU comparisons and timing: `PETSC_ARCH=arch-leapfrog-cuda-opt`.
+
+## Commands
+
+```sh
+make check                                                     # fmt, clippy, docs, tests, with and without MPI
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (144), ex19 (135), ex14 (90), ex78 (30) against C PETSc
+PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19); C_OPTS adds options to the C runs only
+cargo test -p oxpetsc-ksp                                      # one crate
+```
+
+`make check` runs the MPI tests through `oxpetsc-mpitest` with 1 to 4 processes. `MPIEXEC`
+selects the launcher.
+
+## Status
+
+- M0, M1, and M2 are done. ex2 matches C PETSc in 144 configurations, ex19 in 135 (27 with the
+  AD Jacobian, 27 matrix-free), ex14 (3-D) in 90, and ex78 (1-D periodic) in 30. Solve and total
+  times are 0.79 to 1.02 of an optimized C PETSc on 1, 2, and 4 processes. The AD Jacobian of ex19 takes
+  0.41 to 0.49 of the time of C's finite-difference Jacobian.
+- Known gaps: VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
+  vector width). The ex2 matrix product is up to 6 percent slower. In ex19, the ILU(0)
+  factorization is 2.5 times slower and the function evaluation 1.2 to 1.7 times slower, under 4
+  percent of the time together.
+- Not done: null spaces, the manual, and `CHANGELOG.md` (design section 12).
+- Next: the GPU work, G1 then G2 (design section 15), then M3 (time integrators with adjoints,
+  GAMG or hypre, MUMPS).

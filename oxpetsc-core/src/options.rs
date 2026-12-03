@@ -4,6 +4,11 @@
 //! case-insensitive. An object reads its options through a prefix, so `-sub_ksp_type` configures
 //! the object whose prefix is `sub_`. Later settings of a key override earlier ones.
 //!
+//! Objects declare each option once, where they read it, with [`Options::read`]: the key, the
+//! default, and a description. The database records these declarations ([`OptionInfo`]). They
+//! drive `-help`, which prints each option as it is read, the options tables in the documentation
+//! ([`Options::table`]), and the suggestions for misspelled options ([`Options::suggestion`]).
+//!
 //! ```
 //! use oxpetsc_core::Options;
 //!
@@ -28,6 +33,25 @@ pub struct Options {
 struct Db {
     entries: BTreeMap<String, Entry>,
     positional: Vec<String>,
+    known: Vec<OptionInfo>,
+    section: String,
+    print_help: bool,
+    printed_section: Option<String>,
+}
+
+/// An option that an object reads, as declared with [`Options::read`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptionInfo {
+    /// The object that reads it, as set by [`Options::section`], for example `Krylov solver (KSP)`.
+    pub section: String,
+    /// The key with its prefix, without the leading `-`.
+    pub name: String,
+    /// The values it takes, from [`FromOption::kind`], for example `real` or `(cg|gmres)`.
+    pub kind: String,
+    /// The value it has when not given.
+    pub default: String,
+    /// What it sets.
+    pub help: String,
 }
 
 struct Entry {
@@ -146,6 +170,133 @@ impl Options {
         }
     }
 
+    /// Reads an option that an object declares: `key`, the value `default` it has when not
+    /// given, and a description `help`. The declaration is recorded for `-help`, the options
+    /// tables, and suggestions.
+    ///
+    /// # Errors
+    ///
+    /// As [`Options::get`].
+    #[track_caller]
+    pub fn read<T: FromOption>(&self, key: &str, default: T, help: &str) -> Result<T> {
+        let shown = default.to_option();
+        let value = self.get::<T>(key)?.unwrap_or(default);
+        self.declare(key, T::kind(), shown, help, value.to_option());
+        Ok(value)
+    }
+
+    /// Reads an option without a default value, as [`Options::read`]. `default` says what
+    /// happens when it is not given, for example `ilu on one process`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Options::get`].
+    #[track_caller]
+    pub fn read_optional<T: FromOption>(
+        &self,
+        key: &str,
+        default: &str,
+        help: &str,
+    ) -> Result<Option<T>> {
+        let value = self.get::<T>(key)?;
+        let current = value
+            .as_ref()
+            .map_or_else(|| default.to_owned(), T::to_option);
+        self.declare(key, T::kind(), default.to_owned(), help, current);
+        Ok(value)
+    }
+
+    /// Starts the options of an object, such as `Krylov solver (KSP)`. Later declarations belong
+    /// to it.
+    pub fn section(&self, title: &str) {
+        self.lock().section = title.to_owned();
+    }
+
+    /// Makes [`Options::read`] print each option the first time it is read, as `-help` does.
+    /// [`Env`](crate::Env) turns this on for `-help` on rank 0.
+    pub fn set_print_help(&self, on: bool) {
+        self.lock().print_help = on;
+    }
+
+    fn declare(&self, key: &str, kind: String, default: String, help: &str, current: String) {
+        let mut db = self.lock();
+        let name = normalize(key);
+        if db.known.iter().any(|k| k.name == name) {
+            return;
+        }
+        if db.print_help {
+            if db.printed_section.as_ref() != Some(&db.section) {
+                println!("{} options:", db.section);
+                db.printed_section = Some(db.section.clone());
+            }
+            let kind = if kind.starts_with('(') {
+                kind.clone()
+            } else {
+                format!("({kind})")
+            };
+            println!("  -{name} <{current}>: {help} {kind}");
+        }
+        let section = db.section.clone();
+        db.known.push(OptionInfo {
+            section,
+            name,
+            kind,
+            default,
+            help: help.to_owned(),
+        });
+    }
+
+    /// The options declared so far, in the order they were first read.
+    pub fn known(&self) -> Vec<OptionInfo> {
+        self.lock().known.clone()
+    }
+
+    /// A Markdown table of the declared options of the given sections, under the heading
+    /// `# Options`, for the documentation of the objects that read them.
+    pub fn table(&self, sections: &[&str]) -> String {
+        let mut out = String::from("# Options\n");
+        for &section in sections {
+            out.push_str(&format!(
+                "\n{section}:\n\n| Option | Values | Default | Description |\n| --- | --- | --- | --- |\n"
+            ));
+            for k in self.known().iter().filter(|k| k.section == section) {
+                let escape = |s: &str| s.replace('|', "\\|");
+                out.push_str(&format!(
+                    "| `-{}` | `{}` | `{}` | {} |\n",
+                    k.name,
+                    escape(&k.kind),
+                    escape(&k.default),
+                    escape(&k.help)
+                ));
+            }
+        }
+        out
+    }
+
+    /// The declared option closest to `key` in spelling, if one is close, for messages about
+    /// misspelled options.
+    pub fn suggestion(&self, key: &str) -> Option<String> {
+        let key = normalize(key);
+        let limit = (key.len() / 4).clamp(1, 3);
+        self.lock()
+            .known
+            .iter()
+            .map(|k| (edit_distance(&key, &k.name), &k.name))
+            .filter(|&(d, _)| d <= limit)
+            .min_by_key(|&(d, _)| d)
+            .map(|(_, name)| format!("-{name}"))
+    }
+
+    /// The keys of the options that were set but never read.
+    pub fn unused_keys(&self) -> Vec<String> {
+        self.lock()
+            .entries
+            .iter()
+            .filter(|(_, e)| !e.used)
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// A view that adds `prefix` to every key.
     pub fn with_prefix(&self, prefix: &str) -> Prefixed<'_> {
         Prefixed {
@@ -223,6 +374,37 @@ impl<'a> Prefixed<'a> {
         self.options.contains(&self.key(key))
     }
 
+    /// Reads and declares the option `prefix` + `key`, as [`Options::read`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Options::get`].
+    #[track_caller]
+    pub fn read<T: FromOption>(&self, key: &str, default: T, help: &str) -> Result<T> {
+        self.options.read(&self.key(key), default, help)
+    }
+
+    /// Reads and declares the option `prefix` + `key` without a default value, as
+    /// [`Options::read_optional`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Options::get`].
+    #[track_caller]
+    pub fn read_optional<T: FromOption>(
+        &self,
+        key: &str,
+        default: &str,
+        help: &str,
+    ) -> Result<Option<T>> {
+        self.options.read_optional(&self.key(key), default, help)
+    }
+
+    /// Starts the options of an object, as [`Options::section`].
+    pub fn section(&self, title: &str) {
+        self.options.section(title);
+    }
+
     fn key(&self, key: &str) -> String {
         format!("{}{}", self.prefix, normalize(key))
     }
@@ -241,6 +423,31 @@ fn normalize(key: &str) -> String {
     key.trim_start_matches('-').to_ascii_lowercase()
 }
 
+/// The number of single-character insertions, deletions, substitutions, and swaps of neighbors
+/// that turn `a` into `b`.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, v) in d[0].iter_mut().enumerate() {
+        *v = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
+}
+
 fn is_key(arg: &str) -> bool {
     let mut chars = arg.chars();
     chars.next() == Some('-')
@@ -249,7 +456,8 @@ fn is_key(arg: &str) -> bool {
             .is_some_and(|c| !(c.is_ascii_digit() || c == '.'))
 }
 
-/// Types that an option value can be parsed into.
+/// Types that an option value can be parsed into. Enumerations implement it with
+/// [`option_choices!`](crate::option_choices).
 pub trait FromOption: Sized {
     /// The value of an option given without a value, if this type has one.
     fn from_flag() -> Option<Self> {
@@ -262,11 +470,49 @@ pub trait FromOption: Sized {
     ///
     /// A message that says what was expected, if `value` does not parse.
     fn parse_option(value: &str) -> std::result::Result<Self, String>;
+
+    /// The values the type takes, for `-help` and the options tables: `bool`, `int`, `real`,
+    /// `string`, or the choices as `(a|b|c)`.
+    fn kind() -> String;
+
+    /// The value written as an option value, which [`FromOption::parse_option`] reads back.
+    fn to_option(&self) -> String;
+}
+
+/// Implements [`FromOption`] for an enumeration from its option names, as
+/// `option_choices!(KspType { "cg" => KspType::Cg, "gmres" => KspType::Gmres })`. The first name
+/// of a value is the one written. The enumeration must be `Copy` and `PartialEq`.
+#[macro_export]
+macro_rules! option_choices {
+    ($t:ty { $($name:literal => $value:expr),+ $(,)? }) => {
+        impl $crate::FromOption for $t {
+            fn parse_option(value: &str) -> ::std::result::Result<Self, ::std::string::String> {
+                $crate::options::parse_choice(value, &[$(($name, $value)),+])
+            }
+            fn kind() -> ::std::string::String {
+                ::std::format!("({})", [$($name),+].join("|"))
+            }
+            fn to_option(&self) -> ::std::string::String {
+                [$(($name, $value)),+]
+                    .iter()
+                    .find(|(_, v)| v == self)
+                    .map_or_else(::std::string::String::new, |(name, _)| (*name).to_owned())
+            }
+        }
+    };
 }
 
 impl FromOption for bool {
     fn from_flag() -> Option<Self> {
         Some(true)
+    }
+
+    fn kind() -> String {
+        "bool".to_owned()
+    }
+
+    fn to_option(&self) -> String {
+        self.to_string()
     }
 
     fn parse_option(value: &str) -> std::result::Result<Self, String> {
@@ -287,20 +533,43 @@ impl FromOption for bool {
 }
 
 macro_rules! from_str_option {
-    ($($t:ty),*) => {$(
+    ($kind:literal, $show:ident; $($t:ty),*) => {$(
         impl FromOption for $t {
             fn parse_option(value: &str) -> std::result::Result<Self, String> {
                 value.parse().map_err(|e| format!("expected {}: {e}", stringify!($t)))
+            }
+            fn kind() -> String {
+                $kind.to_owned()
+            }
+            fn to_option(&self) -> String {
+                $show(*self as f64, self.to_string())
             }
         }
     )*};
 }
 
-from_str_option!(i32, i64, u32, u64, usize, f32, f64);
+fn show_int(_: f64, s: String) -> String {
+    s
+}
+
+fn show_real(v: f64, _: String) -> String {
+    crate::cfmt::fmt_g(v)
+}
+
+from_str_option!("int", show_int; i32, i64, u32, u64, usize);
+from_str_option!("real", show_real; f32, f64);
 
 impl FromOption for String {
     fn parse_option(value: &str) -> std::result::Result<Self, String> {
         Ok(value.to_owned())
+    }
+
+    fn kind() -> String {
+        "string".to_owned()
+    }
+
+    fn to_option(&self) -> String {
+        self.clone()
     }
 }
 
@@ -314,6 +583,14 @@ impl<T: FromOption> FromOption for Vec<T> {
             .split(',')
             .map(|item| T::parse_option(item.trim()))
             .collect()
+    }
+
+    fn kind() -> String {
+        format!("list of {}", T::kind())
+    }
+
+    fn to_option(&self) -> String {
+        self.iter().map(T::to_option).collect::<Vec<_>>().join(",")
     }
 }
 

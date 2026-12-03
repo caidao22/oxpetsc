@@ -74,7 +74,14 @@ impl EnvBuilder {
             None => options.parse_args(std::env::args().skip(1)),
         }
         let (world, self_comm, provided) = init_comms(self.thread_level)?;
-        if options.get_or("log_view", false)? {
+        options.section("Program");
+        let help = options.read("help", false, "print the options as objects read them")?;
+        options.set_print_help(help && world.rank() == 0);
+        if options.read(
+            "log_view",
+            false,
+            "print a summary of the time spent in each event",
+        )? {
             log::enable();
         }
         Ok(Env {
@@ -99,8 +106,9 @@ fn init_comms(_level: ThreadLevel) -> Result<(Comm, Comm, ThreadLevel)> {
 
 /// The program environment. Create it once, at the start of `main`.
 ///
-/// Finalizing the environment prints the `-log_view` summary and warns about options that were
-/// never read, unless `-options_left false` is given. Dropping it finalizes it too, but
+/// `-help` prints each option on rank 0 as objects read it. Finalizing the environment prints the
+/// `-log_view` summary and warns about options that were never read, with the closest declared
+/// option as a suggestion, unless `-options_left false` is given. Dropping it finalizes it too, but
 /// [`Env::finalize`] reports errors instead of printing them. MPI is finalized when the last
 /// communicator, including clones of [`Env::world`], is dropped.
 ///
@@ -185,13 +193,21 @@ impl Env {
                 print!("{summary}");
             }
         }
-        if self.options.get_or("options_left", true)? {
+        self.options.section("Program");
+        let warn = self.options.read(
+            "options_left",
+            true,
+            "warn about options that were set but never read",
+        )?;
+        if warn && root {
             let unused = self.options.unused();
-            if root && !unused.is_empty() {
-                eprintln!(
-                    "oxpetsc warning: options set but never used: {}",
-                    unused.join(" ")
-                );
+            for (key, shown) in self.options.unused_keys().iter().zip(&unused) {
+                match self.options.suggestion(key) {
+                    Some(s) => eprintln!(
+                        "oxpetsc warning: option {shown} was set but never used; did you mean {s}?"
+                    ),
+                    None => eprintln!("oxpetsc warning: option {shown} was set but never used"),
+                }
             }
         }
         Ok(())

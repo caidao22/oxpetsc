@@ -1,11 +1,8 @@
 //! The Krylov solver object.
 
-use crate::pc::{self, BlockPc, Ilu0, Pc};
+use crate::pc::{self, BlockPc, Ilu0, Pc, PcType};
 use crate::{cg, gmres};
-use oxpetsc_core::{
-    Comm, FromOption, Options, RealScalar, Result, Scalar, bail, cfmt, ensure, log_event,
-    options::parse_choice,
-};
+use oxpetsc_core::{Comm, Options, RealScalar, Result, Scalar, bail, cfmt, ensure, log_event};
 use oxpetsc_mat::{CsrMat, Operator};
 use oxpetsc_vec::{NormType, Vector};
 
@@ -16,13 +13,16 @@ pub enum KspType {
     Cg,
     /// Restarted GMRES with left preconditioning and classical Gram-Schmidt.
     Gmres,
+    /// Restarted flexible GMRES with right preconditioning, which may vary between iterations.
+    /// Its residual norm is that of the unpreconditioned residual.
+    Fgmres,
 }
 
-impl FromOption for KspType {
-    fn parse_option(value: &str) -> std::result::Result<Self, String> {
-        parse_choice(value, &[("cg", KspType::Cg), ("gmres", KspType::Gmres)])
-    }
-}
+oxpetsc_core::option_choices!(KspType {
+    "cg" => KspType::Cg,
+    "gmres" => KspType::Gmres,
+    "fgmres" => KspType::Fgmres,
+});
 
 /// Why a solve stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +86,7 @@ pub struct SolveInfo {
     /// The number of iterations.
     pub iterations: usize,
     /// The last residual norm the method computed, in its norm: the preconditioned residual
-    /// for CG and GMRES.
+    /// for CG and GMRES, the unpreconditioned residual for FGMRES.
     pub residual_norm: f64,
 }
 
@@ -145,8 +145,11 @@ pub struct Ksp<T: Scalar> {
     error_if_not_converged: bool,
     monitor: bool,
     print_reason: bool,
+    tab_level: usize,
     pc: Box<dyn Pc<T>>,
     pc_from_user: bool,
+    pc_default: PcType,
+    pc_config: pc::PcConfig,
     pc_key: Option<(u64, u64)>,
     // Work vectors, kept across solves with the same layout.
     work: Vec<Vector<T>>,
@@ -168,8 +171,11 @@ impl<T: Scalar> Ksp<T> {
             error_if_not_converged: false,
             monitor: false,
             print_reason: false,
+            tab_level: 0,
             pc: Box::new(BlockPc::new(Box::new(Ilu0::new()))),
             pc_from_user: false,
+            pc_default: pc::default_type(comm),
+            pc_config: pc::PcConfig::default(),
             pc_key: None,
             work: Vec::new(),
         }
@@ -268,6 +274,13 @@ impl<T: Scalar> Ksp<T> {
         self
     }
 
+    /// Indents the monitor and converged-reason output by two spaces per level, as for a solver
+    /// inside another solver.
+    pub fn set_tab_level(&mut self, level: usize) -> &mut Self {
+        self.tab_level = level;
+        self
+    }
+
     /// Replaces the preconditioner. [`Ksp::set_from_options`] keeps it.
     pub fn set_pc(&mut self, pc: Box<dyn Pc<T>>) -> &mut Self {
         self.pc = pc;
@@ -281,11 +294,8 @@ impl<T: Scalar> Ksp<T> {
         &*self.pc
     }
 
-    /// Reads the options `-ksp_type (cg|gmres)`, `-ksp_rtol`, `-ksp_atol`, `-ksp_divtol`,
-    /// `-ksp_max_it`, `-ksp_gmres_restart`, `-ksp_initial_guess_nonzero`,
-    /// `-ksp_error_if_not_converged`, `-ksp_monitor`, `-ksp_converged_reason`, and, unless
-    /// [`Ksp::set_pc`] was called, the preconditioner options `-pc_type (none|jacobi|ilu|bjacobi)`,
-    /// `-pc_precision (same|single)`, `-sub_pc_type`, and `-sub_pc_precision`.
+    /// Reads the KSP options and, unless [`Ksp::set_pc`] was called, the PC options, listed in
+    /// the [crate documentation](crate#options).
     ///
     /// # Errors
     ///
@@ -294,24 +304,56 @@ impl<T: Scalar> Ksp<T> {
     /// - `Unsupported` if `-pc_type ilu` is given on more than one process.
     pub fn set_from_options(&mut self, options: &Options) -> Result<()> {
         let o = options.with_prefix(&self.prefix);
-        if let Some(t) = o.get("ksp_type")? {
-            self.ksp_type = t;
-        }
-        self.set_rtol(o.get_or("ksp_rtol", self.rtol)?)?;
-        self.set_atol(o.get_or("ksp_atol", self.atol)?)?;
-        self.set_divtol(o.get_or("ksp_divtol", self.divtol)?)?;
-        self.max_it = o.get_or("ksp_max_it", self.max_it)?;
-        self.set_gmres_restart(o.get_or("ksp_gmres_restart", self.restart)?)?;
-        self.guess_nonzero = o.get_or("ksp_initial_guess_nonzero", self.guess_nonzero)?;
-        self.error_if_not_converged =
-            o.get_or("ksp_error_if_not_converged", self.error_if_not_converged)?;
-        self.monitor = o.get_or("ksp_monitor", self.monitor)?;
-        self.print_reason = o.get_or("ksp_converged_reason", self.print_reason)?;
+        o.section("Krylov solver (KSP)");
+        self.ksp_type = o.read("ksp_type", self.ksp_type, "Krylov method")?;
+        let rtol = "relative decrease in the residual norm for convergence";
+        self.set_rtol(o.read("ksp_rtol", self.rtol, rtol)?)?;
+        let atol = "residual norm for convergence";
+        self.set_atol(o.read("ksp_atol", self.atol, atol)?)?;
+        let divtol = "residual norm growth, relative to the initial norm, for divergence";
+        self.set_divtol(o.read("ksp_divtol", self.divtol, divtol)?)?;
+        self.max_it = o.read("ksp_max_it", self.max_it, "maximum number of iterations")?;
+        let restart = "GMRES and FGMRES iterations before a restart";
+        self.set_gmres_restart(o.read("ksp_gmres_restart", self.restart, restart)?)?;
+        self.guess_nonzero = o.read(
+            "ksp_initial_guess_nonzero",
+            self.guess_nonzero,
+            "start from the given x instead of zero",
+        )?;
+        self.error_if_not_converged = o.read(
+            "ksp_error_if_not_converged",
+            self.error_if_not_converged,
+            "return an error if the solve does not converge",
+        )?;
+        let monitor = "print the residual norm of each iteration";
+        self.monitor = o.read("ksp_monitor", self.monitor, monitor)?;
+        let reason = "print why the solve stopped";
+        self.print_reason = o.read("ksp_converged_reason", self.print_reason, reason)?;
         if !self.pc_from_user {
-            self.pc = pc::from_options(&o, &self.comm)?;
+            self.pc_config = pc::PcConfig::read(&o)?;
+            self.pc = self.pc_config.build(&self.comm, self.pc_default)?;
             self.pc_key = None;
         }
         Ok(())
+    }
+
+    /// Sets the preconditioner type used when `-pc_type` is not given, `None` for the built-in
+    /// default: ILU(0) on one process and block Jacobi with ILU(0) on more. Unless
+    /// [`Ksp::set_pc`] was called, the preconditioner changes to it now.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if the type is ILU(0) on more than one process.
+    pub fn set_default_pc_type(&mut self, ty: Option<PcType>) -> Result<&mut Self> {
+        let ty = ty.unwrap_or_else(|| pc::default_type(&self.comm));
+        if ty != self.pc_default {
+            self.pc_default = ty;
+            if !self.pc_from_user {
+                self.pc = self.pc_config.build(&self.comm, ty)?;
+                self.pc_key = None;
+            }
+        }
+        Ok(self)
     }
 
     /// Solves `A x = b`, preconditioning with `A`. Collective.
@@ -320,18 +362,20 @@ impl<T: Scalar> Ksp<T> {
     ///
     /// As [`Ksp::solve_with`].
     pub fn solve(&mut self, a: &CsrMat<T>, b: &Vector<T>, x: &mut Vector<T>) -> Result<SolveInfo> {
-        self.solve_with(a, a, b, x)
+        self.solve_with(a, Some(a), b, x)
     }
 
     /// Solves `op x = b`, building the preconditioner from `pmat`. Collective.
     ///
     /// The preconditioner is rebuilt when `pmat` is a different matrix, or the same matrix with
-    /// changed values, than in the previous solve.
+    /// changed values, than in the previous solve. Without `pmat`, as for a matrix-free operator,
+    /// the preconditioner must need no matrix, as `-pc_type none`.
     ///
     /// # Errors
     ///
     /// - `Incompatible` if the operator is not square or `pmat`, `b`, and `x` do not share its
     ///   layout.
+    /// - `ArgWrong` if `pmat` is `None` and the preconditioner needs a matrix.
     /// - `ZeroPivot` if the preconditioner setup fails on this process.
     /// - `Remote` if the setup fails on another process.
     /// - `NotConverged` if the solve does not converge and [`Ksp::set_error_if_not_converged`] is
@@ -342,23 +386,31 @@ impl<T: Scalar> Ksp<T> {
     pub fn solve_with(
         &mut self,
         op: &dyn Operator<T>,
-        pmat: &CsrMat<T>,
+        pmat: Option<&CsrMat<T>>,
         b: &Vector<T>,
         x: &mut Vector<T>,
     ) -> Result<SolveInfo> {
         ensure!(
             op.rows().same(op.cols())
-                && op.rows().same(pmat.rows())
+                && pmat.is_none_or(|p| op.rows().same(p.rows()))
                 && op.rows().same(b.layout())
                 && op.rows().same(x.layout()),
             Incompatible,
             "the operator, the preconditioner matrix, b, and x need the same square layout"
         );
-        let key = (pmat.id(), pmat.state());
-        if self.pc_key != Some(key) {
-            self.pc_key = None;
-            self.pc.setup(pmat)?;
-            self.pc_key = Some(key);
+        match pmat {
+            Some(pmat) => {
+                let key = (pmat.id(), pmat.state());
+                if self.pc_key != Some(key) {
+                    self.pc_key = None;
+                    self.pc.setup(pmat)?;
+                    self.pc_key = Some(key);
+                }
+            }
+            None => {
+                self.pc_key = None;
+                self.pc.setup_without_matrix(op.rows())?;
+            }
         }
         let _e = log_event!("KSPSolve");
         if self
@@ -369,9 +421,14 @@ impl<T: Scalar> Ksp<T> {
             self.work.clear();
         }
         let initial_norm = if self.guess_nonzero {
-            let [z] = work(&mut self.work, b);
-            self.pc.apply(b, z)?;
-            Some(z.norm(NormType::Two)?.to_f64())
+            // The norm of b in the norm the method tests.
+            if self.ksp_type == KspType::Fgmres {
+                Some(b.norm(NormType::Two)?.to_f64())
+            } else {
+                let [z] = work(&mut self.work, b);
+                self.pc.apply(b, z)?;
+                Some(z.norm(NormType::Two)?.to_f64())
+            }
         } else {
             x.set(T::zero());
             None
@@ -382,6 +439,7 @@ impl<T: Scalar> Ksp<T> {
             max_it: self.max_it,
             guess_zero: !self.guess_nonzero,
             monitor: self.monitor && self.comm.rank() == 0,
+            indent: 2 * self.tab_level,
             rtol: self.rtol,
             atol: self.atol,
             divtol: self.divtol,
@@ -391,7 +449,8 @@ impl<T: Scalar> Ksp<T> {
         };
         let info = match self.ksp_type {
             KspType::Cg => cg::solve(&mut ctx, &mut self.work, b, x)?,
-            KspType::Gmres => gmres::solve(&mut ctx, &mut self.work, self.restart, b, x)?,
+            KspType::Gmres => gmres::solve(&mut ctx, &mut self.work, self.restart, false, b, x)?,
+            KspType::Fgmres => gmres::solve(&mut ctx, &mut self.work, self.restart, true, b, x)?,
         };
         if self.print_reason && self.comm.rank() == 0 {
             let solve = match self.prefix.trim_end_matches('_') {
@@ -404,8 +463,11 @@ impl<T: Scalar> Ksp<T> {
                 "did not converge"
             };
             println!(
-                "{solve} {outcome} due to {} iterations {}",
-                info.reason, info.iterations
+                "{:indent$}{solve} {outcome} due to {} iterations {}",
+                "",
+                info.reason,
+                info.iterations,
+                indent = 2 * (self.tab_level + 1)
             );
         }
         if self.error_if_not_converged && !info.reason.converged() {
@@ -440,6 +502,7 @@ pub(crate) struct Context<'a, T: Scalar> {
     pub max_it: usize,
     pub guess_zero: bool,
     monitor: bool,
+    indent: usize,
     rtol: f64,
     atol: f64,
     divtol: f64,
@@ -452,12 +515,17 @@ impl<T: Scalar> Context<'_, T> {
     /// Prints the residual norm of iteration `n` if monitoring.
     pub fn monitor(&self, n: usize, rnorm: f64) {
         if self.monitor {
-            println!("{n:3} KSP Residual norm {}", cfmt::fmt_e(rnorm, 12));
+            println!(
+                "{:indent$}{n:3} KSP Residual norm {}",
+                "",
+                cfmt::fmt_e(rnorm, 12),
+                indent = self.indent
+            );
         }
     }
 
     /// PETSc's default convergence test. With a nonzero initial guess, tolerances are relative
-    /// to the norm of the preconditioned right-hand side.
+    /// to the norm of the right-hand side, preconditioned for left-preconditioned methods.
     pub fn test(&mut self, n: usize, rnorm: f64) -> Option<ConvergedReason> {
         if n == 0 {
             self.rnorm0 = match self.initial_norm {

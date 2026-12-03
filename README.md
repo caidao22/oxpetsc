@@ -10,24 +10,39 @@ and commits are in [`docs/conventions.md`](docs/conventions.md).
 
 ## Status
 
-Milestone M1: distributed vectors, the star forest for communication, assembled sparse matrices,
-CG and GMRES, and the Jacobi, ILU(0), and block Jacobi preconditioners, in any scalar type.
-Preconditioners can run in single precision inside a double-precision solve (`-pc_precision
-single`).
+Milestone M2: distributed vectors, the star forest for communication, assembled sparse matrices,
+CG, GMRES, and FGMRES, the Jacobi, ILU(0), and block Jacobi preconditioners, structured grids in
+1, 2, and 3 dimensions with periodic boundaries, Jacobians by finite differences with coloring or
+by automatic differentiation, and Newton's method with line searches or matrix-free, in any scalar
+type. A residual written once over `Scalar` also runs on dual
+numbers, which gives its exact Jacobian on stable Rust. Preconditioners can run in single
+precision inside a double-precision solve (`-pc_precision single`).
 
-The `ex2` example, a port of PETSc's `src/ksp/ksp/tutorials/ex2.c`, matches PETSc in iteration
-counts and error norms over 117 configurations: CG and GMRES, four preconditioners, three grids,
-and 1, 2, and 4 processes (`make compare`). The residual histories agree to about 1e-11.
+`make compare` runs four PETSc tutorials beside their ports on 1, 2, and 4 processes:
+
+- `ex2` (`src/ksp/ksp/tutorials/ex2.c`), a linear solve, matches PETSc in iteration counts and
+  error norms over 144 configurations. The residual histories agree to about 1e-11.
+- `ex19` (`src/snes/tutorials/ex19.c`), the nonlinear driven cavity, matches PETSc in Newton,
+  linear, and line search steps over 108 configurations, matrix-free ones included. The function
+  norms agree to about 1e-7. With its exact Jacobian by AD (`-jacobian ad`), the steps still match
+  C's finite-difference runs in 27 more configurations.
+- `ex14` (`src/snes/tutorials/ex14.c`), the Bratu problem in 3-D, matches in 90 configurations.
+- `ex78` (`src/snes/tutorials/ex78.c`), a periodic problem in 1-D, matches in 30 configurations.
+
+Both run in 0.79 to 1.02 of the time of an optimized C PETSc (`scripts/bench.py`). The AD
+Jacobian of ex19 takes about half the time of C's finite-difference Jacobian.
 
 ## Crates
 
 | Crate | Contents |
 | --- | --- |
 | `oxpetsc` | re-exports the crates below |
-| `oxpetsc-core` | communicators, options, errors, logging |
+| `oxpetsc-core` | communicators, options, errors, logging, scalars and dual numbers |
 | `oxpetsc-vec` | layouts, distributed vectors, star forests |
 | `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
 | `oxpetsc-ksp` | Krylov solvers and preconditioners |
+| `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation |
+| `oxpetsc-snes` | Newton's method and line searches |
 | `oxpetsc-mpitest` | programs that check oxpetsc under `mpiexec`, and the tests that run them |
 
 ## Building
@@ -36,7 +51,7 @@ and 1, 2, and 4 processes (`make compare`). The residual histories agree to abou
 cargo build                         # with MPI, found through mpicc or MPI_PKG_CONFIG
 cargo build --no-default-features   # serial, needs no system libraries
 make check                          # formatting, lints, and tests, with and without MPI
-make compare PETSC_DIR=... PETSC_ARCH=...   # compare ex2 with C PETSc
+make compare PETSC_DIR=... PETSC_ARCH=...   # compare ex2, ex19, ex14, and ex78 with C PETSc
 ```
 
 The MPI build uses the `mpi-sys` crate, which needs an MPI library and `libclang`. The tests run
@@ -50,7 +65,7 @@ use oxpetsc::{Env, ReduceOp, Result};
 fn main() -> Result<()> {
     let env = Env::init()?;
     let world = env.world();
-    let rtol = env.options().get_or("rtol", 1e-8)?;
+    let rtol = env.options().read("rtol", 1e-8, "relative tolerance")?;
     let n = world.all_reduce(1_u64, ReduceOp::Sum)?;
     if world.rank() == 0 {
         println!("{n} processes, rtol {rtol}");
@@ -60,8 +75,10 @@ fn main() -> Result<()> {
 ```
 
 Run it with `mpiexec -n 4 ./program -rtol 1e-6 -log_view`. Options also come from the
-`OXPETSC_OPTIONS` environment variable. At the end, oxpetsc warns about options that were never
-read; `-options_left false` turns the warning off.
+`OXPETSC_OPTIONS` environment variable. `-help` lists each option as the program reads it, with
+its value and description. At the end, oxpetsc warns about options that were never read and
+suggests the closest known one; `-options_left false` turns the warning off. The crate
+documentation of `oxpetsc-ksp`, `oxpetsc-snes`, and `oxpetsc-dm` lists their options.
 
 ## Solving a linear system
 

@@ -1,5 +1,5 @@
-//! Restarted GMRES with left preconditioning, as PETSc's `KSPGMRES` with classical Gram-Schmidt
-//! and no refinement.
+//! Restarted GMRES, as PETSc's `KSPGMRES` with left preconditioning, and flexible GMRES, as
+//! `KSPFGMRES` with right preconditioning. Both use classical Gram-Schmidt without refinement.
 
 use crate::ksp::Context;
 use crate::{ConvergedReason, SolveInfo};
@@ -14,8 +14,12 @@ const BREAKDOWN_TOL: f64 = 0.1;
 /// The state kept across restarts.
 struct Gmres<T: Scalar> {
     restart: usize,
+    // Flexible GMRES: right preconditioning, which may change from one iteration to the next.
+    flexible: bool,
     // Krylov basis v_0..v_restart.
     vv: Vec<Vector<T>>,
+    // Flexible GMRES only: the preconditioned basis z_i = B v_i.
+    zz: Vec<Vector<T>>,
     // Rotated Hessenberg matrix, column-major with columns of length restart + 1.
     hh: Vec<T>,
     // Rotated right-hand side of the least-squares problem.
@@ -77,26 +81,31 @@ impl<T: Scalar> Gmres<T> {
             }
             let d = *self.h(k, k);
             if d == T::zero() {
+                // PETSc's FGMRES drops a last direction with a zero diagonal.
+                if self.flexible && k == n - 1 {
+                    continue;
+                }
                 return Ok(Some(ConvergedReason::DivergedBreakdown));
             }
             nrs[k] = t / d;
         }
         self.temp.set(T::zero());
-        let basis: Vec<&Vector<T>> = self.vv[..n].iter().collect();
+        let basis = if self.flexible { &self.zz } else { &self.vv };
+        let basis: Vec<&Vector<T>> = basis[..n].iter().collect();
         self.temp.maxpy(&nrs, &basis)?;
         x.axpy(T::one(), &self.temp)?;
         Ok(None)
     }
 
-    /// One cycle of at most `restart` iterations, starting from the preconditioned residual in
-    /// `vv[0]`. Returns the reason the solve stops, if it does, and the number of iterations.
+    /// One cycle of at most `restart` iterations, starting from the residual in `vv[0]`,
+    /// preconditioned unless flexible. Returns the reason the solve stops, if it does, and the number of iterations.
     fn cycle(
         &mut self,
         ctx: &mut Context<T>,
         x: &mut Vector<T>,
     ) -> Result<(Option<ConvergedReason>, usize)> {
         let mut res = self.vv[0].normalize()?.to_f64();
-        if let Some(prev) = self.rnorm {
+        if let Some(prev) = self.rnorm.filter(|_| !self.flexible) {
             if prev > 0.0 && (res - prev).abs() > BREAKDOWN_TOL * self.rnorm0 {
                 return Ok((Some(ConvergedReason::DivergedBreakdown), 0));
             }
@@ -118,7 +127,15 @@ impl<T: Scalar> Gmres<T> {
                 self.vv.push(self.temp.duplicate());
             }
             let (head, tail) = self.vv.split_at_mut(it + 1);
-            ctx.apply_ba(&head[it], &mut tail[0], &mut self.temp)?;
+            if self.flexible {
+                if self.zz.len() < it + 1 {
+                    self.zz.push(self.temp.duplicate());
+                }
+                ctx.pc.apply(&head[it], &mut self.zz[it])?;
+                ctx.op.apply(&self.zz[it], &mut tail[0])?;
+            } else {
+                ctx.apply_ba(&head[it], &mut tail[0], &mut self.temp)?;
+            }
             let h = {
                 let _e = log_event!("KSPGMRESOrthog");
                 let basis: Vec<&Vector<T>> = head.iter().collect();
@@ -166,23 +183,35 @@ impl<T: Scalar> Gmres<T> {
     }
 }
 
+/// Solves with GMRES, or flexible GMRES if `flexible`.
 pub(crate) fn solve<T: Scalar>(
     ctx: &mut Context<T>,
     pool: &mut Vec<Vector<T>>,
     restart: usize,
+    flexible: bool,
     b: &Vector<T>,
     x: &mut Vector<T>,
 ) -> Result<SolveInfo> {
-    // The pool holds temp, t, and the Krylov basis, which grows as needed.
+    // The pool holds temp, t, and the Krylov bases, which grow as needed. Flexible GMRES takes
+    // every second vector for its preconditioned basis.
     let mut vv = std::mem::take(pool);
     while vv.len() < 3 {
         vv.push(b.duplicate());
     }
     let mut t = vv.remove(1);
     let temp = vv.remove(0);
+    let mut zz = Vec::new();
+    if flexible {
+        let (even, odd): (Vec<_>, Vec<_>) =
+            vv.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
+        vv = even.into_iter().map(|(_, v)| v).collect();
+        zz = odd.into_iter().map(|(_, v)| v).collect();
+    }
     let mut g = Gmres {
         restart,
+        flexible,
         vv,
+        zz,
         hh: vec![T::zero(); (restart + 1) * restart],
         grs: vec![T::zero(); restart + 1],
         cc: vec![T::zero(); restart],
@@ -193,7 +222,13 @@ pub(crate) fn solve<T: Scalar>(
         rnorm0: 0.0,
     };
     let result = iterate(ctx, &mut g, &mut t, b, x);
-    *pool = [g.temp, t].into_iter().chain(g.vv).collect();
+    *pool = vec![g.temp, t];
+    let mut zz = g.zz.into_iter();
+    for v in g.vv {
+        pool.push(v);
+        pool.extend(zz.next());
+    }
+    pool.extend(zz);
     result
 }
 
@@ -207,12 +242,18 @@ fn iterate<T: Scalar>(
     let mut guess_zero = ctx.guess_zero;
     let mut total = 0;
     loop {
-        if guess_zero {
-            ctx.pc.apply(b, &mut g.vv[0])?;
-        } else {
-            ctx.op.apply(x, &mut g.temp)?;
-            t.waxpy(-T::one(), &g.temp, b)?;
-            ctx.pc.apply(t, &mut g.vv[0])?;
+        match (guess_zero, g.flexible) {
+            (true, false) => ctx.pc.apply(b, &mut g.vv[0])?,
+            (true, true) => g.vv[0].copy_from(b)?,
+            (false, false) => {
+                ctx.op.apply(x, &mut g.temp)?;
+                t.waxpy(-T::one(), &g.temp, b)?;
+                ctx.pc.apply(t, &mut g.vv[0])?;
+            }
+            (false, true) => {
+                ctx.op.apply(x, &mut g.temp)?;
+                g.vv[0].waxpy(-T::one(), &g.temp, b)?;
+            }
         }
         let (reason, its) = g.cycle(ctx, x)?;
         total += its;

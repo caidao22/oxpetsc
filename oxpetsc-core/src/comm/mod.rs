@@ -41,6 +41,8 @@ pub enum DataKind {
     Real,
     /// `Complex<f32>` and `Complex<f64>`.
     Complex,
+    /// [`Dual`](crate::Dual) numbers, which are sent but not reduced.
+    Dual,
 }
 
 impl ReduceOp {
@@ -48,7 +50,12 @@ impl ReduceOp {
     fn check<T: CommData>(self) -> Result<()> {
         let defined = match self {
             ReduceOp::And | ReduceOp::Or => T::KIND == DataKind::Bool,
-            ReduceOp::Sum | ReduceOp::Prod => T::KIND != DataKind::Bool,
+            ReduceOp::Sum | ReduceOp::Prod => {
+                matches!(
+                    T::KIND,
+                    DataKind::Integer | DataKind::Real | DataKind::Complex
+                )
+            }
             ReduceOp::Max | ReduceOp::Min => matches!(T::KIND, DataKind::Integer | DataKind::Real),
         };
         ensure!(
@@ -61,9 +68,12 @@ impl ReduceOp {
     }
 }
 
-mod sealed {
+pub(crate) mod sealed {
     pub trait Sealed {}
 }
+
+#[cfg(feature = "mpi")]
+pub(crate) use mpi::contiguous_datatype;
 
 /// Plain data that communicators send and reduce. This trait is sealed.
 pub trait CommData: sealed::Sealed + Copy + Default + Send + Sync + 'static {

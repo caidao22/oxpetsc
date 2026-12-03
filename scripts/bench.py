@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Times an oxpetsc example (release build) against its PETSc tutorial with -log_view.
+
+Usage: bench.py (ex2|ex19)
+
+Needs PETSC_DIR and PETSC_ARCH (an optimized PETSc build). Builds the C tutorial in
+target/petsc-bench. Reports the best of REPEAT runs of each configuration. Times are the maximum
+over processes. C_OPTS adds options to the C runs only, for example "-vec_mdot_use_gemv 0".
+Options after "|" in a configuration go to oxpetsc only, for example ex19's AD Jacobian.
+BLAS runs single-threaded, so it does not oversubscribe the MPI processes.
+"""
+
+import os
+import re
+import subprocess
+import sys
+
+REPEAT = int(os.environ.get("REPEAT", "3"))
+C_OPTS = os.environ.get("C_OPTS", "").split()
+PROCS = [1, 2, 4]
+# For each example: the C source, the events to report, the configurations, the grids as a name
+# and options, and the pattern of the iteration count in the output.
+EXAMPLES = {
+    "ex2": {
+        "source": "src/ksp/ksp/tutorials/ex2.c",
+        "events": ["KSPSolve", "MatMult", "PCApply", "VecMDot", "VecMAXPY", "VecNorm"],
+        "configs": [
+            ("gmres+ilu", ""),
+            ("cg+jacobi", "-ksp_type cg -pc_type jacobi"),
+            ("gmres+none", "-pc_type none"),
+        ],
+        "grids": [("300x300", "-m 300 -n 300"), ("1000x1000", "-m 1000 -n 1000 -ksp_max_it 300")],
+        "iterations": r"iterations (\d+)",
+    },
+    "ex19": {
+        "source": "src/snes/tutorials/ex19.c",
+        "events": ["SNESSolve", "SNESFunctionEval", "SNESJacobianEval", "KSPSolve", "MatMult",
+                   "PCSetUp", "PCApply"],
+        "configs": [
+            ("newton+ilu", ""),
+            ("fgmres", "-ksp_type fgmres"),
+            ("newton+ad", "| -jacobian ad"),
+        ],
+        "grids": [("129x129", "-da_refine 5"), ("257x257", "-da_refine 6")],
+        "iterations": r"Number of SNES iterations = (\d+)",
+    },
+}
+
+
+ENV = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
+
+
+def run(cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, text=True, env=ENV).stdout
+
+
+def parse_c(out, events):
+    times = {}
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) > 4 and f[0] in events and re.fullmatch(r"\d+", f[1]):
+            times[f[0]] = float(f[3])
+        if line.startswith("Time (sec):"):
+            times["total"] = float(f[2])
+    return times
+
+
+def parse_ox(out, events):
+    times = {}
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) == 6 and f[0] in events:
+            times[f[0]] = float(f[2])
+        m = re.match(r"oxpetsc performance summary: \d+ processes, (\S+) s", line)
+        if m:
+            times["total"] = float(m.group(1))
+    return times
+
+
+def best(cmd, parse, pattern):
+    runs = []
+    for _ in range(REPEAT):
+        out = run(cmd)
+        runs.append((int(re.search(pattern, out).group(1)), parse(out)))
+    its = {r[0] for r in runs}
+    assert len(its) == 1, f"iterations vary: {its}"
+    keys = runs[0][1].keys()
+    return its.pop(), {k: min(r[1][k] for r in runs) for k in keys}
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in EXAMPLES:
+        sys.exit(f"usage: {sys.argv[0]} ({'|'.join(EXAMPLES)})")
+    name = sys.argv[1]
+    ex = EXAMPLES[name]
+    events = ex["events"]
+    petsc_dir, arch = os.environ["PETSC_DIR"], os.environ["PETSC_ARCH"]
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    prefix = os.path.join(petsc_dir, arch)
+    variables = open(os.path.join(prefix, "lib/petsc/conf/petscvariables")).read()
+    cc = re.search(r"^CC = (.*)$", variables, re.M).group(1)
+    cflags = re.search(r"^CC_FLAGS = (.*)$", variables, re.M).group(1).split()
+    mpiexec = os.environ.get("MPIEXEC") or re.search(r"^MPIEXEC = (.*)$", variables, re.M).group(1)
+    out = os.path.join(root, "target/petsc-bench")
+    os.makedirs(out, exist_ok=True)
+    c_ex = os.path.join(out, name)
+    run([cc, *cflags, f"-I{petsc_dir}/include", f"-I{prefix}/include",
+         os.path.join(petsc_dir, ex["source"]), "-o", c_ex, f"-L{prefix}/lib",
+         f"-Wl,-rpath,{prefix}/lib", "-lpetsc", "-lm"])
+    subprocess.run(["cargo", "build", "-q", "--release", "--example", name], cwd=root, check=True)
+    ox_ex = os.path.join(root, "target/release/examples", name)
+
+    def parse_c_ex(out):
+        return parse_c(out, events)
+
+    def parse_ox_ex(out):
+        return parse_ox(out, events)
+
+    cols = ["total", *events]
+    print(f"{'np':>2} {'grid':>9} {'config':<10} {'its':>4}  " +
+          "  ".join(f"{c:>17}" for c in cols))
+    print(f"{'':>30}" + "  ".join(f"{'C / ox / ox:C':>17}" for _ in cols))
+    for np in PROCS:
+        for grid, grid_opts in ex["grids"]:
+            for config, opts in ex["configs"]:
+                common, _, ox_only = opts.partition("|")
+                args = [*grid_opts.split(), *common.split(), "-log_view"]
+                ic, c = best([mpiexec, "-n", str(np), c_ex, *args, *C_OPTS], parse_c_ex,
+                             ex["iterations"])
+                io, o = best([mpiexec, "-n", str(np), ox_ex, *args, *ox_only.split()], parse_ox_ex,
+                             ex["iterations"])
+                its = str(ic) if ic == io else f"{ic}/{io}"
+                cells = []
+                for k in cols:
+                    if k in c and k in o:
+                        cells.append(f"{c[k]:6.3f} {o[k]:6.3f} {o[k] / c[k]:4.2f}")
+                    else:
+                        cells.append(f"{'-':>17}")
+                print(f"{np:>2} {grid:>9} {config:<10} {its:>4}  " + "  ".join(cells), flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
