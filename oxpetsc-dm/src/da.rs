@@ -769,9 +769,9 @@ impl Da {
             let at = g.offset((o.xs, j, k)) * dof;
             local[at..at + row].copy_from_slice(&global[n * row..(n + 1) * row]);
         }
-        let mut ghosts = vec![T::zero(); self.ghost_positions.len()];
-        pending.end(&mut ghosts)?;
-        for (&p, v) in self.ghost_positions.iter().zip(ghosts) {
+        let mut ghosts = self.layout.buffer::<T>(self.ghost_positions.len());
+        pending.end(ghosts.cpu_mut()?)?;
+        for (&p, &v) in self.ghost_positions.iter().zip(ghosts.cpu()?) {
             local[p] = v;
         }
         Ok(())

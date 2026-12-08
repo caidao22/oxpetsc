@@ -54,13 +54,13 @@ selects the launcher.
   in 30. Solve and total times are 0.79 to 1.02 of an optimized C PETSc on 1, 2, and 4
   processes. The AD Jacobian of ex19 takes 0.41 to 0.49 of the time of C's finite-difference
   Jacobian.
-- G1 in progress: combined reductions, memory spaces with explicit host copies, and pointwise
-  residuals with per-point AD Jacobians and AD products. User GPU kernels are stable Rust
-  compiled to PTX (design decision 7). Left: the allocation pool.
+- G1 is done: combined reductions, memory spaces with explicit host copies, a pool of
+  temporaries per layout, and pointwise residuals with per-point AD Jacobians and AD products.
+  User GPU kernels are stable Rust compiled to PTX (design decision 7).
 - Known gaps: VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
   vector width). The ex2 matrix product is up to 6 percent slower. In ex19, the ILU(0)
   factorization is 2.5 times slower and the function evaluation 1.2 to 1.7 times slower, under 4
   percent of the time together.
 - Not done: null spaces, the manual, and `CHANGELOG.md` (design section 12).
-- Next: the GPU work, G1 then G2 (design section 15), then M3 (time integrators with adjoints,
+- Next: G2, the CUDA backend (design section 15), then M3 (time integrators with adjoints,
   GAMG or hypre, MUMPS).

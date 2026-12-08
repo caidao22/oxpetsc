@@ -6,11 +6,13 @@
 //! product.
 
 mod layout;
+mod pool;
 mod reduce;
 mod sf;
 mod vector;
 
 pub use layout::{Layout, MemSpace};
+pub use pool::Buffer;
 pub use reduce::{PendingDot, PendingNorm, Reduced, Reductions};
 pub use sf::{Sf, SfBcast};
 pub use vector::{HostView, HostViewMut, NormType, Vector};

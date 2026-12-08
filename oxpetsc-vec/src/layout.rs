@@ -42,6 +42,7 @@ pub struct Layout {
     comm: Comm,
     ranges: Vec<GlobalIndex>,
     space: MemSpace,
+    pub(crate) pool: Arc<crate::pool::Pool>,
 }
 
 impl Layout {
@@ -65,6 +66,7 @@ impl Layout {
             comm: comm.clone(),
             ranges,
             space: MemSpace::Host,
+            pool: Default::default(),
         }))
     }
 
@@ -95,6 +97,7 @@ impl Layout {
             comm: comm.clone(),
             ranges,
             space: MemSpace::Host,
+            pool: Default::default(),
         }))
     }
 
@@ -108,6 +111,7 @@ impl Layout {
             comm: self.comm.clone(),
             ranges: self.ranges.clone(),
             space,
+            pool: Default::default(),
         })
     }
 
@@ -212,6 +216,7 @@ mod tests {
             comm: Comm::serial(),
             ranges: vec![0, 3, 3, 3, 7],
             space: MemSpace::Host,
+            pool: Default::default(),
         };
         assert_eq!(layout.owner(2), Some(0));
         assert_eq!(layout.owner(3), Some(3));

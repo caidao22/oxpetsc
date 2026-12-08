@@ -142,10 +142,10 @@ impl<T: Scalar> CsrMat<T> {
         let (x, y) = (x.cpu()?, y.cpu_mut()?);
         let pending = self.sf.bcast_begin(x)?;
         self.diag.mult_unchecked(x, y);
-        let mut ghosts = vec![T::zero(); self.garray.len()];
-        pending.end(&mut ghosts)?;
+        let mut ghosts = self.cols.buffer::<T>(self.garray.len());
+        pending.end(ghosts.cpu_mut()?)?;
         self.offd
-            .mult_add_groups_unchecked(&self.offd_groups, &ghosts, y);
+            .mult_add_groups_unchecked(&self.offd_groups, ghosts.cpu()?, y);
         log::add_flops((2 * self.local_nnz()).saturating_sub(self.diag.nrows()) as f64);
         Ok(())
     }

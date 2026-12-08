@@ -430,6 +430,13 @@ precision and `Dual` work on the device without a second copy of the residual.
 - The separate space still runs CPU kernels, including the user residual and ILU, so it checks
   the boundary between host code and data, not which kernels a GPU needs. The CUDA backend (G2)
   closes that gap.
+- Each `Layout` has a pool of temporaries keyed by element type and length. `Layout::buffer`
+  returns a `Buffer` in the layout's memory space that goes back to the pool when dropped. The
+  matrix product's ghost values, the ghost update of `Da::global_to_local`, and the
+  finite-difference coloring's scale factors use it. Objects that know their sizes, such as the
+  single-precision preconditioner, allocate at setup. The star forest's message buffers and the
+  small host vectors of `Reductions` still allocate per call. G2 replaces them with device pack
+  buffers.
 - Residuals are pointwise. `PointFunction` returns `f` at one point from a `Patch`, the values at
   the point and its stencil neighbors, which panics on reads outside the stencil or the grid.
   `Da::eval_points` runs it over the owned points on the CPU. ex19, ex14, ex78, and `dm-check` use

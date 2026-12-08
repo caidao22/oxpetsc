@@ -5,7 +5,7 @@ use oxpetsc_core::{
 };
 use oxpetsc_mat::{Csr, CsrMat};
 use oxpetsc_vec::{Layout, Vector};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A preconditioner: an approximation `B` of the inverse of a matrix.
 pub trait Pc<T: Scalar>: Send + Sync {
@@ -671,25 +671,39 @@ impl<T: Scalar> LocalPc<T> for Ilu0<T> {
 /// matrix, and applied to a rounded copy of `x`.
 pub struct SinglePrecision<T: Scalar> {
     inner: Box<dyn LocalPc<T::Single>>,
+    // The rounded x and y, sized at setup.
+    work: Mutex<[Vec<T::Single>; 2]>,
 }
 
 impl<T: Scalar> SinglePrecision<T> {
     /// Wraps `inner`.
     pub fn new(inner: Box<dyn LocalPc<T::Single>>) -> Self {
-        SinglePrecision { inner }
+        SinglePrecision {
+            inner,
+            work: Mutex::new([Vec::new(), Vec::new()]),
+        }
     }
 }
 
 impl<T: Scalar> LocalPc<T> for SinglePrecision<T> {
     fn setup(&mut self, a: &Csr<T>) -> Result<()> {
+        let zero = <T::Single as Scalar>::zero();
+        let work = self.work.get_mut().unwrap_or_else(|e| e.into_inner());
+        *work = [vec![zero; a.ncols()], vec![zero; a.nrows()]];
         self.inner.setup(&a.cast())
     }
 
     fn apply(&self, x: &[T], y: &mut [T]) {
-        let xs: Vec<T::Single> = x.iter().map(|v| v.cast()).collect();
-        let mut ys = vec![<T::Single as Scalar>::zero(); y.len()];
-        self.inner.apply(&xs, &mut ys);
-        for (yi, v) in y.iter_mut().zip(ys) {
+        let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let [xs, ys] = &mut *work;
+        let zero = <T::Single as Scalar>::zero();
+        xs.resize(x.len(), zero);
+        ys.resize(y.len(), zero);
+        for (s, v) in xs.iter_mut().zip(x) {
+            *s = v.cast();
+        }
+        self.inner.apply(xs, ys);
+        for (yi, v) in y.iter_mut().zip(ys.iter()) {
             *yi = v.cast();
         }
     }

@@ -221,7 +221,7 @@ impl<T: Scalar> FdColoring<T> {
         x: &Vector<T>,
         fx: &Vector<T>,
     ) -> Result<()> {
-        let layout = self.mat.rows();
+        let layout = self.mat.rows().clone();
         ensure!(
             layout.same(x.layout()) && layout.same(fx.layout()),
             Incompatible,
@@ -230,36 +230,38 @@ impl<T: Scalar> FdColoring<T> {
         let _e = log_event!("MatFDColorApply");
         let real = |v: f64| <T::Real as Scalar>::from_f64(v);
         let eps = real(self.error_rel);
+        // The ds steps per column and per ghost column, in buffers reused across Jacobians.
+        let ds = matches!(self.step, FdStep::Ds);
+        let lens = [layout.local_size(), self.mat.garray().len()].map(|n| if ds { n } else { 0 });
+        let mut vscale = layout.buffer::<T>(lens[0]);
+        let mut ghost_vscale = self.mat.cols().buffer::<T>(lens[1]);
         // As in PETSc, `dx` is the reciprocal of the step.
-        let (dx, vscale, ghost_vscale) = match self.step {
+        let dx = match self.step {
             FdStep::Wp => {
                 let unorm = x.norm(NormType::Two)?;
                 let one = <T::Real as Scalar>::one();
-                let dx = T::from_real(one / ((one + unorm).sqrt() * eps));
-                (dx, Vec::new(), Vec::new())
+                T::from_real(one / ((one + unorm).sqrt() * eps))
             }
             FdStep::Ds => {
                 let umin = real(self.umin);
-                let vscale: Vec<T> = x
-                    .cpu()?
-                    .iter()
-                    .map(|&v| {
-                        let mut d = v;
-                        if v.abs() < umin {
-                            d = T::from_real(if v.re() >= <T::Real as Scalar>::zero() {
-                                umin
-                            } else {
-                                -umin
-                            });
-                        }
-                        T::one() / (d * T::from_real(eps))
-                    })
-                    .collect();
-                let mut ghosts = vec![T::zero(); self.mat.garray().len()];
-                self.mat.column_sf().bcast(&vscale, &mut ghosts)?;
-                (T::zero(), vscale, ghosts)
+                for (s, &v) in vscale.cpu_mut()?.iter_mut().zip(x.cpu()?) {
+                    let mut d = v;
+                    if v.abs() < umin {
+                        d = T::from_real(if v.re() >= <T::Real as Scalar>::zero() {
+                            umin
+                        } else {
+                            -umin
+                        });
+                    }
+                    *s = T::one() / (d * T::from_real(eps));
+                }
+                self.mat
+                    .column_sf()
+                    .bcast(vscale.cpu()?, ghost_vscale.cpu_mut()?)?;
+                T::zero()
             }
         };
+        let (vscale, ghost_vscale) = (vscale.cpu()?, ghost_vscale.cpu()?);
         let step = self.step;
         let (diag, offd) = self.mat.blocks_mut();
         for group in &self.colors {

@@ -16,8 +16,9 @@ CG, GMRES, and FGMRES, the Jacobi, ILU(0), and block Jacobi preconditioners, str
 by automatic differentiation, and Newton's method with line searches or matrix-free, in any scalar
 type. Residuals are given point by point, so they can later run on GPUs. A residual written once
 over `Scalar` also runs on dual numbers, which gives its exact Jacobian and exact matrix-free
-products on stable Rust. Preconditioners can run in single
-precision inside a double-precision solve (`-pc_precision single`).
+products on stable Rust. Preconditioners can run in single precision inside a double-precision
+solve (`-pc_precision single`). The CPU preparation for GPUs (G1) is done, and the CUDA backend
+(G2) is next.
 
 `make compare` runs four PETSc tutorials beside their ports on 1, 2, and 4 processes:
 
