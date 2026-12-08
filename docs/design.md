@@ -287,7 +287,7 @@ G1 and G2 come before M3.
   support.
 - ex2 after M2: the solve takes 0.95 to 1.04 of the C time and the total 0.95 to 1.02.
 - M2 is complete. Left for later from section 12: the manual with its options index and PETSc
-  guide, and `CHANGELOG.md`. Null spaces (`MatNullSpace`) are not done.
+  guide. Null spaces (`MatNullSpace`) are not done.
 
 ## 14. Decisions
 
@@ -304,7 +304,7 @@ G1 and G2 come before M3.
    bindings or our own generated ones.
 5. **Decided: independent until M1.** oxpetsc is presented to the PETSc team with M1 results.
    Upstream `petsc-rs` is a possible dependency for the reference tests, not a merge target.
-   Hosting is chosen later. Until then the repository is local only.
+   The repository is public on GitHub (`caidao22/oxpetsc`), where CI runs `make check`.
 6. **Decided: GPU data has a single home.** No host mirror. Transfers are explicit and logged,
    synchronization is visible, and the execution context is passed explicitly. NVIDIA first,
    through `cudarc`. See section 15.

@@ -14,8 +14,9 @@ Read before working:
 ## Rules
 
 - The PETSc checkout is a read-only reference. Never modify it.
-- The repository is local only. Do not create remotes, push, or contact the PETSc team. The user
-  decides when and how oxpetsc is presented.
+- The repository is public on GitHub (`caidao22/oxpetsc`). Push, open pull requests, or comment
+  there only when the user asks. Do not contact the PETSc team; the user decides how oxpetsc is
+  presented.
 - Commit only when the user asks. Credit LLM assistance with an `Assisted-by:` trailer that names
   the tool and model, for example `Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>`. Never
   use `Co-authored-by:` for an LLM.
@@ -72,6 +73,7 @@ selects the launcher.
   vector width). The ex2 matrix product is up to 7 percent slower on 2 and 4 processes. In ex19,
   the ILU(0) factorization is 2.5 times slower and the function evaluation 1.4 to 1.8 times
   slower, under 4 percent of the time together.
-- Not done: null spaces, the manual, and `CHANGELOG.md` (design section 12).
+- Not done: null spaces and the manual (design section 12). `CHANGELOG.md` records changes
+  users see.
 - Next: M3 (time integrators with adjoints, GAMG or hypre, MUMPS), or step 3 of design
   section 15 (residuals, AD, and assembly on the device).
