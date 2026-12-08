@@ -9,14 +9,17 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # The tests run up to 4 processes, more than the runner's cores.
+  OMPI_MCA_rmaps_base_oversubscribe: 1
 
 jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - name: Install MPICH and libclang
-        run: sudo apt-get update && sudo apt-get install -y mpich libmpich-dev libclang-dev
+      # Ubuntu 24.04's MPICH starts each process as its own job of one, so CI uses Open MPI.
+      - name: Install Open MPI and libclang
+        run: sudo apt-get update && sudo apt-get install -y openmpi-bin libopenmpi-dev libclang-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
