@@ -314,6 +314,16 @@ G1 and G2 come before M3.
    away when `abi_ptx` and the NVPTX intrinsics are stable. Library kernels that need shared
    memory or warp operations stay in CUDA C through NVRTC. Rust-CUDA is not planned: it pins a
    nightly and LLVM 7, against decision 1. See section 15.
+8. **Decided: the device belongs to the communicator.** A `Comm` may carry a device, chosen once
+   with `-device` or `Comm::with_device`, and every object created on it inherits that memory
+   space. No vector or matrix has its own device option, unlike PETSc's `-vec_type` and
+   `-mat_type`. The device `Comm` owns the NCCL communicator built from its MPI communicator and
+   device, and splits keep the device. Kernels dispatch at run time on the recorded memory
+   space. Data crosses spaces only in explicit components, such as a preconditioner that runs on
+   the host inside a device solve, in the way `-pc_precision single` wraps one in another
+   precision. libCEED's `Ceed` and Ginkgo's executors are the precedent. A compile-time backend
+   parameter, as in Kokkos, was rejected: it adds a type parameter to every solver type, and
+   dispatch costs nanoseconds against microsecond kernel launches. See section 15.
 
 ## 15. GPUs
 
@@ -323,8 +333,8 @@ A solver runs vectors of fixed size through the same loop many times, across MPI
 results must be reproducible. Designs made for changing shapes and many small operations, such
 as PyTorch's, solve a different problem.
 
-**Data has a single home.** Each vector and matrix lives in one memory space, chosen when it is
-created, from options or a device handle. There is no host mirror and no offload mask.
+**Data has a single home.** Each vector and matrix lives in one memory space, the device of the
+`Comm` it is created on (decision 8). There is no host mirror and no offload mask.
 
 - PETSc keeps a host copy because `VecGetArray` must work on every vector. The mirror makes every
   operation check a coherence state, and copies happen that nobody asked for. Its one benefit,
@@ -340,8 +350,8 @@ created, from options or a device handle. There is no host mirror and no offload
 - On hardware with coherent shared memory, such as Grace Hopper, the device home can be managed
   memory and host views skip the copy, with no change to the API.
 
-**The execution context is explicit.** A device and a CUDA stream travel with the objects, as
-`Comm` does. There is no global current device or stream, and precision is chosen per object
+**The execution context is explicit.** A device and a CUDA stream travel with the objects inside
+their `Comm`. There is no global current device or stream, and precision is chosen per object
 (`-pc_precision single`), not by an ambient mode. PyTorch's thread-local current stream and
 automatic precision make code behave differently depending on where it runs.
 
@@ -409,8 +419,10 @@ precision and `Dual` work on the device without a second copy of the residual.
    interface, no `as_slice()` in library code, fused vector operations and pending reductions in
    CG and GMRES, the separate-memory backend, and the pointwise residual API with ex19, ex14, and
    ex78 moved to it. The Rust kernel spike runs alongside.
-2. CUDA backend: vectors, cuSPARSE products, star forest packing, NCCL reductions, Jacobi. ex2
-   matches C PETSc's CUDA build (`-vec_type cuda -mat_type aijcusparse`) and is timed against it.
+2. CUDA backend: the device on `Comm` (decision 8), replacing `-vec_type` and
+   `DaBuilder::mem_space`, then vectors, cuSPARSE products, star forest packing, NCCL
+   reductions, Jacobi. ex2 with `-device cuda` matches C PETSc's CUDA build (`-vec_type cuda
+   -mat_type aijcusparse`) and is timed against it.
 3. Residuals, AD Jacobians, and the AD Jacobian-vector product on the device, assembly on the
    device, CUDA Graphs, and GPU preconditioners.
 
@@ -422,7 +434,7 @@ precision and `Dual` work on the device without a second copy of the residual.
   into the orthogonalization would change the rounding. Fused updates wait for the CUDA kernels,
   where they save launches.
 - The memory space is part of `Layout`, chosen with `-vec_type (host|separate)` or
-  `DaBuilder::mem_space`. Host code uses `as_slice()` only on host vectors, and `host_view()`,
+  `DaBuilder::mem_space`. G2 moves the choice to the `Comm` (decision 8). Host code uses `as_slice()` only on host vectors, and `host_view()`,
   `host_view_mut()`, `copy_to_host()`, and `copy_from_host()` elsewhere, each logged as
   `VecCopyToHost` or `VecCopyFromHost`. Kernels use `Vector::cpu()`. In separate memory, ex2,
   ex19, ex14, and ex78 print the same output as in host memory. ex2 and ex78 make no copies, and

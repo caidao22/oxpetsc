@@ -56,7 +56,8 @@ selects the launcher.
   Jacobian.
 - G1 is done: combined reductions, memory spaces with explicit host copies, a pool of
   temporaries per layout, and pointwise residuals with per-point AD Jacobians and AD products.
-  User GPU kernels are stable Rust compiled to PTX (design decision 7).
+  User GPU kernels are stable Rust compiled to PTX (design decision 7). The device belongs to
+  the `Comm`, not to individual objects (decision 8).
 - Known gaps: VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
   vector width). The ex2 matrix product is up to 6 percent slower. In ex19, the ILU(0)
   factorization is 2.5 times slower and the function evaluation 1.2 to 1.7 times slower, under 4
