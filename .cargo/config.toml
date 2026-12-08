@@ -1,0 +1,3 @@
+# Align loops to the 64-byte fetch granule so timings do not shift with unrelated code changes.
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))']
+rustflags = ["-C", "llvm-args=-align-loops=64"]

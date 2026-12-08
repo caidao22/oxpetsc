@@ -32,7 +32,7 @@ solve (`-pc_precision single`). The CPU preparation for GPUs (G1) is done, and t
 - `ex14` (`src/snes/tutorials/ex14.c`), the Bratu problem in 3-D, matches in 90 configurations.
 - `ex78` (`src/snes/tutorials/ex78.c`), a periodic problem in 1-D, matches in 30 configurations.
 
-Both run in 0.79 to 1.02 of the time of an optimized C PETSc (`scripts/bench.py`). The AD
+Both run in 0.78 to 1.04 of the time of an optimized C PETSc (`scripts/bench.py`). The AD
 Jacobian of ex19 takes about half the time of C's finite-difference Jacobian.
 
 ## Crates
@@ -59,6 +59,10 @@ make compare PETSC_DIR=... PETSC_ARCH=...   # compare ex2, ex19, ex14, and ex78 
 
 The MPI build uses the `mpi-sys` crate, which needs an MPI library and `libclang`. The tests run
 the check programs under `mpiexec` with 1 to 4 processes. Set `MPIEXEC` to choose the launcher.
+
+`.cargo/config.toml` aligns loops to 64 bytes on x86-64 and AArch64, so timings do not shift
+with unrelated code changes. A program that uses oxpetsc as a dependency can set the same flag:
+`RUSTFLAGS="-C llvm-args=-align-loops=64"`.
 
 ## A first program
 

@@ -461,6 +461,14 @@ precision and `Dual` work on the device without a second copy of the residual.
   direction into one ghost update, and `Jacobian::Product` makes Newton's method use them. ex19
   with `-jacobian ad_product` matches C's `-snes_mf` runs in Newton, linear, and line search steps
   in 18 configurations, with norms differing by the finite-difference error.
+- Timing after G1 (`scripts/bench.py`). ex2: the solve takes 0.93 to 1.04 of the C time and the
+  total 0.94 to 1.03. ex19: the total takes 0.79 to 0.99, the AD Jacobian 0.33 to 0.48 of C's
+  finite-difference Jacobian, and the function evaluation 1.4 to 1.8 times C's.
+- Before loops were aligned, CG in ex2 was 4 to 7 percent slower than in M2 on 1 process, with
+  the same instruction count. Unrelated changes had moved the matrix product's inner loop across
+  a fetch boundary, out of the loop stream detector. `.cargo/config.toml` now aligns loops to 64
+  bytes, the fetch granule of current x86-64 and AArch64 cores, which restores the M2 times.
+  PETSc has no such setting (`--with-memalign` aligns data) and relies on GCC's defaults.
 - Kernel spike, outside the repository, on the RTX 3090 (double precision at 1/64 of the single
   rate):
   - Stable Rust compiles generic `Scalar` code, `Dual` included, to PTX with the
