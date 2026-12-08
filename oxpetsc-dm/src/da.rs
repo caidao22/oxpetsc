@@ -400,7 +400,7 @@ fn process_grid(
         }
         m
     };
-    let quotient = |d: usize| if d == 0 { 0 } else { size / d };
+    let quotient = |d: usize| size.checked_div(d).unwrap_or(0);
     let [m, n, p] = match (dim, procs) {
         (1, [m, ..]) => [m.unwrap_or(size), 1, 1],
         (2, [Some(m), Some(n), _]) => [m, n, 1],

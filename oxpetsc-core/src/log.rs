@@ -90,10 +90,15 @@ pub fn is_enabled() -> bool {
 }
 
 fn add_f64(total: &AtomicU64, x: f64) {
-    // The closure always returns Some, so the update cannot fail.
-    let _ = total.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
-        Some((f64::from_bits(bits) + x).to_bits())
-    });
+    let mut bits = total.load(Ordering::Relaxed);
+    while let Err(now) = total.compare_exchange_weak(
+        bits,
+        (f64::from_bits(bits) + x).to_bits(),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        bits = now;
+    }
 }
 
 /// Adds floating-point operations to the running total. Events record the flops added while they run.

@@ -186,7 +186,7 @@ mod tests {
         let z = Complex::new(1.5_f64, -2.0);
         assert_eq!(z.cast::<Complex<f32>>(), Complex::new(1.5_f32, -2.0));
         assert_eq!(z.cast::<f64>(), 1.5);
-        assert_eq!((0.1_f64).cast::<f32>(), 0.1_f32);
+        assert_eq!(Scalar::cast::<f32>(0.1_f64), 0.1_f32);
         assert_eq!(<Complex<f64> as Scalar>::NAME, "complex<f64>");
         assert!(!(f64::NAN).is_finite());
         assert_eq!(z.conj(), Complex::new(1.5, 2.0));
