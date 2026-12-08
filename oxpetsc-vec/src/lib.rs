@@ -5,14 +5,18 @@
 //! that own them to the processes that need copies, for example the ghost values of a matrix
 //! product.
 
+#[cfg(feature = "cuda")]
+pub mod cuda;
 mod layout;
 mod pool;
 mod reduce;
 mod sf;
 mod vector;
 
-pub use layout::{Layout, MemSpace};
+pub use layout::Layout;
 pub use pool::Buffer;
 pub use reduce::{PendingDot, PendingNorm, Reduced, Reductions};
 pub use sf::{Sf, SfBcast};
+#[cfg(feature = "cuda")]
+pub use sf::{SfDeviceBcast, SfDeviceBuffers};
 pub use vector::{HostView, HostViewMut, NormType, Vector};

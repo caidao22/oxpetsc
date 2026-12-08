@@ -1,47 +1,17 @@
 //! Parallel layouts (PETSc's `PetscLayout`).
 
-use oxpetsc_core::{Comm, GlobalIndex, LocalIndex, Options, ReduceOp, Result, ensure};
+use oxpetsc_core::{Comm, GlobalIndex, LocalIndex, MemSpace, ReduceOp, Result, ensure};
 use std::sync::Arc;
-
-/// Where the entries of vectors and matrices live. Data has a single home: kernels run in its
-/// memory space, and host code reaches other spaces only through explicit copies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub enum MemSpace {
-    /// Host memory.
-    #[default]
-    Host,
-    /// Host memory treated as a separate device memory, for testing on machines without a GPU:
-    /// library kernels run on it, but host access needs the explicit copies a GPU would.
-    Separate,
-}
-
-oxpetsc_core::option_choices!(MemSpace {
-    "host" => MemSpace::Host,
-    "separate" => MemSpace::Separate,
-});
-
-impl MemSpace {
-    /// Reads `-vec_type (host|separate)`, with `default` when it is not given.
-    ///
-    /// # Errors
-    ///
-    /// `Options` if the value is invalid.
-    pub fn read(options: &Options, default: MemSpace) -> Result<MemSpace> {
-        options.read("vec_type", default, "memory space of vectors and matrices")
-    }
-}
 
 /// The division of the global indices `0..N` into contiguous parts, one per process.
 ///
-/// Process `r` owns the indices `ranges()[r]..ranges()[r + 1]`. The layout also names the
-/// [`MemSpace`] of the data. Vectors and matrices share their layouts through `Arc`, so layout
-/// checks also catch data in different memory spaces.
+/// Process `r` owns the indices `ranges()[r]..ranges()[r + 1]`. The data lives in the
+/// [`MemSpace`] of the communicator's device. Vectors and matrices share their layouts through
+/// `Arc`, so layout checks also catch data in different memory spaces.
 #[derive(Debug)]
 pub struct Layout {
     comm: Comm,
     ranges: Vec<GlobalIndex>,
-    space: MemSpace,
     pub(crate) pool: Arc<crate::pool::Pool>,
 }
 
@@ -65,7 +35,6 @@ impl Layout {
         Ok(Arc::new(Layout {
             comm: comm.clone(),
             ranges,
-            space: MemSpace::Host,
             pool: Default::default(),
         }))
     }
@@ -96,28 +65,13 @@ impl Layout {
         Ok(Arc::new(Layout {
             comm: comm.clone(),
             ranges,
-            space: MemSpace::Host,
             pool: Default::default(),
         }))
     }
 
-    /// The same division of indices with data in `space`. Returns this layout if it is
-    /// already in `space`.
-    pub fn in_space(self: &Arc<Self>, space: MemSpace) -> Arc<Layout> {
-        if self.space == space {
-            return self.clone();
-        }
-        Arc::new(Layout {
-            comm: self.comm.clone(),
-            ranges: self.ranges.clone(),
-            space,
-            pool: Default::default(),
-        })
-    }
-
-    /// The memory space of the data.
+    /// The memory space of the data, that of the communicator's device.
     pub fn space(&self) -> MemSpace {
-        self.space
+        self.comm.device().space()
     }
 
     /// The communicator.
@@ -164,13 +118,10 @@ impl Layout {
         (self.start()..self.end()).contains(&global)
     }
 
-    /// Whether two layouts divide the same indices the same way on the same communicator, with
-    /// data in the same memory space.
+    /// Whether two layouts divide the same indices the same way on the same communicator, which
+    /// includes its device.
     pub fn same(&self, other: &Layout) -> bool {
-        std::ptr::eq(self, other)
-            || (self.ranges == other.ranges
-                && self.space == other.space
-                && self.comm.is_same(&other.comm))
+        std::ptr::eq(self, other) || (self.ranges == other.ranges && self.comm.is_same(&other.comm))
     }
 }
 
@@ -188,6 +139,7 @@ fn check_local(local: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxpetsc_core::Device;
 
     #[test]
     fn serial_layouts() -> Result<()> {
@@ -203,9 +155,11 @@ mod tests {
         let b = Layout::from_local(&comm, 10)?;
         assert!(a.same(&b));
         assert!(!a.same(&*Layout::from_local(&comm, 9)?));
-        let s = a.in_space(MemSpace::Separate);
-        assert!(!a.same(&s) && s.same(&b.in_space(MemSpace::Separate)));
-        assert!(Arc::ptr_eq(&s, &s.in_space(MemSpace::Separate)));
+        // The same division on a communicator with another device is another layout.
+        let separate = comm.with_device(Device::new(MemSpace::Separate)?);
+        let s = Layout::from_global(&separate, 10)?;
+        assert_eq!(s.space(), MemSpace::Separate);
+        assert!(!a.same(&s) && s.same(&*Layout::from_local(&separate, 10)?));
         assert_eq!(Layout::from_global(&comm, 0)?.local_size(), 0);
         Ok(())
     }
@@ -215,7 +169,6 @@ mod tests {
         let layout = Layout {
             comm: Comm::serial(),
             ranges: vec![0, 3, 3, 3, 7],
-            space: MemSpace::Host,
             pool: Default::default(),
         };
         assert_eq!(layout.owner(2), Some(0));

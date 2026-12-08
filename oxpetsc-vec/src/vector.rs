@@ -1,7 +1,7 @@
 //! Distributed vectors (PETSc's `Vec`).
 
-use crate::{Layout, MemSpace};
-use oxpetsc_core::{ReduceOp, Result, Scalar, bail, ensure, log, log_event};
+use crate::Layout;
+use oxpetsc_core::{MemSpace, ReduceOp, Result, Scalar, bail, ensure, log, log_event};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
@@ -50,7 +50,21 @@ pub enum NormType {
 #[derive(Clone, Debug)]
 pub struct Vector<T: Scalar> {
     layout: Arc<Layout>,
+    // The entries in host or separate memory; empty in CUDA memory.
     data: Vec<T>,
+    #[cfg(feature = "cuda")]
+    dev: Option<DevVec>,
+}
+
+#[cfg(feature = "cuda")]
+use crate::cuda::DevVec;
+
+/// The device entries of a vector whose layout matched one in CUDA memory.
+#[cfg(feature = "cuda")]
+fn dev<U: Scalar>(v: &Vector<U>) -> &DevVec {
+    v.dev
+        .as_ref()
+        .expect("vectors with the same layout share a memory space")
 }
 
 /// Partial sums per SIMD lane, so the compiler can vectorize reductions without reordering
@@ -132,9 +146,19 @@ pub(crate) fn flops(n: usize) {
 impl<T: Scalar> Vector<T> {
     /// Creates a vector of zeros.
     pub fn new(layout: &Arc<Layout>) -> Self {
+        #[cfg(feature = "cuda")]
+        if let Some(c) = layout.comm().device().cuda() {
+            return Vector {
+                layout: layout.clone(),
+                data: Vec::new(),
+                dev: Some(DevVec::zeros::<T>(c, layout.local_size())),
+            };
+        }
         Vector {
             layout: layout.clone(),
             data: vec![T::zero(); layout.local_size()],
+            #[cfg(feature = "cuda")]
+            dev: None,
         }
     }
 
@@ -153,15 +177,38 @@ impl<T: Scalar> Vector<T> {
             layout.local_size()
         );
         let _e = (layout.space() != MemSpace::Host).then(|| log_event!("VecCopyFromHost"));
+        #[cfg(feature = "cuda")]
+        if let Some(c) = layout.comm().device().cuda() {
+            return Ok(Vector {
+                layout: layout.clone(),
+                data: Vec::new(),
+                dev: Some(DevVec::from_host(c, &data)),
+            });
+        }
         Ok(Vector {
             layout: layout.clone(),
             data,
+            #[cfg(feature = "cuda")]
+            dev: None,
         })
     }
 
     /// A vector of zeros with the same layout.
     pub fn duplicate(&self) -> Self {
         Vector::new(&self.layout)
+    }
+
+    /// The device address of the entries in CUDA memory, for kernels started with
+    /// [`crate::cuda::launch`]; `None` in other memory.
+    #[cfg(feature = "cuda")]
+    pub fn device_ptr(&self) -> Option<u64> {
+        self.dev.as_ref().map(DevVec::address)
+    }
+
+    /// As [`Vector::device_ptr`], for kernels that write the entries.
+    #[cfg(feature = "cuda")]
+    pub fn device_ptr_mut(&mut self) -> Option<u64> {
+        self.dev.as_ref().map(DevVec::address)
     }
 
     /// The layout.
@@ -206,9 +253,22 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// Returns this process's entries, copied to host memory.
+    ///
+    /// # Panics
+    ///
+    /// If copying from the device fails.
     pub fn into_vec(self) -> Vec<T> {
         let _e = (self.layout.space() != MemSpace::Host).then(|| log_event!("VecCopyToHost"));
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &self.dev {
+            return d.to_host().unwrap_or_else(|e| panic!("{e}"));
+        }
         self.data
+    }
+
+    /// The number of entries this process stores.
+    fn local_len(&self) -> usize {
+        self.layout.local_size()
     }
 
     /// This process's entries for a kernel that runs on the CPU, which reaches host and
@@ -238,20 +298,37 @@ impl<T: Scalar> Vector<T> {
     }
 
     /// The entries in host memory, for reading: borrowed for a host vector, copied otherwise.
+    ///
+    /// # Panics
+    ///
+    /// If copying from the device fails.
     pub fn host_view(&self) -> HostView<'_, T> {
         if self.layout.space() == MemSpace::Host {
             return HostView(std::borrow::Cow::Borrowed(&self.data));
         }
         let _e = log_event!("VecCopyToHost");
-        HostView(std::borrow::Cow::Owned(self.data.clone()))
+        HostView(std::borrow::Cow::Owned(self.host_copy()))
+    }
+
+    /// A copy of the entries in host memory.
+    fn host_copy(&self) -> Vec<T> {
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &self.dev {
+            return d.to_host().unwrap_or_else(|e| panic!("{e}"));
+        }
+        self.data.clone()
     }
 
     /// The entries in host memory, for writing. For a vector in another memory space the
     /// entries are copied in now and copied back when the view is dropped.
+    ///
+    /// # Panics
+    ///
+    /// If copying from the device fails.
     pub fn host_view_mut(&mut self) -> HostViewMut<'_, T> {
         let copy = (self.layout.space() != MemSpace::Host).then(|| {
             let _e = log_event!("VecCopyToHost");
-            self.data.clone()
+            self.host_copy()
         });
         HostViewMut { vector: self, copy }
     }
@@ -260,17 +337,22 @@ impl<T: Scalar> Vector<T> {
     ///
     /// # Errors
     ///
-    /// `Incompatible` if `out` does not have the local size.
+    /// - `Incompatible` if `out` does not have the local size.
+    /// - `Device` if copying from the device fails.
     #[track_caller]
     pub fn copy_to_host(&self, out: &mut [T]) -> Result<()> {
         ensure!(
-            out.len() == self.data.len(),
+            out.len() == self.local_len(),
             Incompatible,
             "{} values do not match the local size {}",
             out.len(),
-            self.data.len()
+            self.local_len()
         );
         let _e = log_event!("VecCopyToHost");
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &self.dev {
+            return d.copy_to_host(out);
+        }
         out.copy_from_slice(&self.data);
         Ok(())
     }
@@ -283,13 +365,18 @@ impl<T: Scalar> Vector<T> {
     #[track_caller]
     pub fn copy_from_host(&mut self, src: &[T]) -> Result<()> {
         ensure!(
-            src.len() == self.data.len(),
+            src.len() == self.local_len(),
             Incompatible,
             "{} values do not match the local size {}",
             src.len(),
-            self.data.len()
+            self.local_len()
         );
         let _e = log_event!("VecCopyFromHost");
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &mut self.dev {
+            d.copy_from_host(src);
+            return Ok(());
+        }
         self.data.copy_from_slice(src);
         Ok(())
     }
@@ -308,6 +395,10 @@ impl<T: Scalar> Vector<T> {
 
     /// Sets every entry to `a`.
     pub fn set(&mut self, a: T) {
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &mut self.dev {
+            return d.set(a);
+        }
         self.data.fill(a);
     }
 
@@ -319,6 +410,11 @@ impl<T: Scalar> Vector<T> {
     #[track_caller]
     pub fn copy_from(&mut self, x: &Vector<T>) -> Result<()> {
         self.check(x)?;
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &mut self.dev {
+            d.copy_from(dev(x));
+            return Ok(());
+        }
         self.data.copy_from_slice(&x.data);
         Ok(())
     }
@@ -326,8 +422,12 @@ impl<T: Scalar> Vector<T> {
     /// `self = a * self`.
     pub fn scale(&mut self, a: T) {
         let _e = log_event!("VecScale");
+        flops(self.local_len());
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &mut self.dev {
+            return d.scale(a);
+        }
         self.data.iter_mut().for_each(|v| *v *= a);
-        flops(self.data.len());
     }
 
     /// `self = self + a * x`.
@@ -339,11 +439,16 @@ impl<T: Scalar> Vector<T> {
     pub fn axpy(&mut self, a: T, x: &Vector<T>) -> Result<()> {
         self.check(x)?;
         let _e = log_event!("VecAXPY");
+        flops(2 * self.local_len());
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &mut self.dev {
+            d.axpy("axpy", a, dev(x));
+            return Ok(());
+        }
         self.data
             .iter_mut()
             .zip(&x.data)
             .for_each(|(s, &xi)| *s += a * xi);
-        flops(2 * self.data.len());
         Ok(())
     }
 
@@ -356,11 +461,16 @@ impl<T: Scalar> Vector<T> {
     pub fn aypx(&mut self, a: T, x: &Vector<T>) -> Result<()> {
         self.check(x)?;
         let _e = log_event!("VecAYPX");
+        flops(2 * self.local_len());
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &mut self.dev {
+            d.axpy("aypx", a, dev(x));
+            return Ok(());
+        }
         self.data
             .iter_mut()
             .zip(&x.data)
             .for_each(|(s, &xi)| *s = xi + a * *s);
-        flops(2 * self.data.len());
         Ok(())
     }
 
@@ -373,11 +483,16 @@ impl<T: Scalar> Vector<T> {
     pub fn axpby(&mut self, a: T, b: T, x: &Vector<T>) -> Result<()> {
         self.check(x)?;
         let _e = log_event!("VecAXPBY");
+        flops(3 * self.local_len());
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &mut self.dev {
+            d.axpby(a, b, dev(x));
+            return Ok(());
+        }
         self.data
             .iter_mut()
             .zip(&x.data)
             .for_each(|(s, &xi)| *s = a * xi + b * *s);
-        flops(3 * self.data.len());
         Ok(())
     }
 
@@ -391,10 +506,15 @@ impl<T: Scalar> Vector<T> {
         self.check(x)?;
         self.check(y)?;
         let _e = log_event!("VecWAXPY");
+        flops(2 * self.local_len());
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &mut self.dev {
+            d.waxpy(a, dev(x), dev(y));
+            return Ok(());
+        }
         for ((s, &xi), &yi) in self.data.iter_mut().zip(&x.data).zip(&y.data) {
             *s = a * xi + yi;
         }
-        flops(2 * self.data.len());
         Ok(())
     }
 
@@ -417,10 +537,17 @@ impl<T: Scalar> Vector<T> {
             self.check(x)?;
         }
         let _e = log_event!("VecMAXPY");
+        flops(2 * self.local_len() * xs.len());
         // As in PETSc, the first len % 4 vectors go in one pass, then four per pass.
         let split = xs.len() % 4;
         let groups = std::iter::once((&alphas[..split], &xs[..split]))
             .chain(alphas[split..].chunks(4).zip(xs[split..].chunks(4)));
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &mut self.dev {
+            let x: Vec<&DevVec> = xs.iter().map(|x| dev(x)).collect();
+            d.maxpy(alphas, &x, split);
+            return Ok(());
+        }
         let d = &mut self.data;
         for group in groups {
             match group {
@@ -449,7 +576,6 @@ impl<T: Scalar> Vector<T> {
                 _ => unreachable!("groups hold at most four vectors"),
             }
         }
-        flops(2 * self.data.len() * xs.len());
         Ok(())
     }
 
@@ -462,10 +588,15 @@ impl<T: Scalar> Vector<T> {
     pub fn pointwise_mult(&mut self, x: &Vector<T>, y: &Vector<T>) -> Result<()> {
         self.check(x)?;
         self.check(y)?;
+        flops(self.local_len());
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &mut self.dev {
+            d.pointwise("pmult", dev(x), dev(y));
+            return Ok(());
+        }
         for ((s, &xi), &yi) in self.data.iter_mut().zip(&x.data).zip(&y.data) {
             *s = xi * yi;
         }
-        flops(self.data.len());
         Ok(())
     }
 
@@ -478,10 +609,15 @@ impl<T: Scalar> Vector<T> {
     pub fn pointwise_divide(&mut self, x: &Vector<T>, y: &Vector<T>) -> Result<()> {
         self.check(x)?;
         self.check(y)?;
+        flops(self.local_len());
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &mut self.dev {
+            d.pointwise("pdiv", dev(x), dev(y));
+            return Ok(());
+        }
         for ((s, &xi), &yi) in self.data.iter_mut().zip(&x.data).zip(&y.data) {
             *s = xi / yi;
         }
-        flops(self.data.len());
         Ok(())
     }
 
@@ -495,9 +631,19 @@ impl<T: Scalar> Vector<T> {
     pub fn dot(&self, y: &Vector<T>) -> Result<T> {
         self.check(y)?;
         let _e = log_event!("VecDot");
-        let [local] = dots(&self.data, [&y.data]);
-        flops((2 * self.data.len()).saturating_sub(1));
+        flops((2 * self.local_len()).saturating_sub(1));
+        let local = self.local_dot(y)?;
         self.comm().all_reduce(local, ReduceOp::Sum)
+    }
+
+    /// This process's part of [`Vector::dot`].
+    pub(crate) fn local_dot(&self, y: &Vector<T>) -> Result<T> {
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &self.dev {
+            return Ok(d.dots::<T>(&[dev(y)])?[0]);
+        }
+        let [local] = dots(&self.data, [&y.data]);
+        Ok(local)
     }
 
     /// The inner products with several vectors, in one reduction. Collective.
@@ -512,7 +658,15 @@ impl<T: Scalar> Vector<T> {
             self.check(y)?;
         }
         let _e = log_event!("VecMDot");
+        flops((2 * self.local_len()).saturating_sub(1) * ys.len());
         let mut local = Vec::with_capacity(ys.len());
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &self.dev {
+            let ys: Vec<&DevVec> = ys.iter().map(|y| dev(y)).collect();
+            local = d.dots::<T>(&ys)?;
+            self.comm().all_reduce_in_place(&mut local, ReduceOp::Sum)?;
+            return Ok(local);
+        }
         for group in ys.chunks(4) {
             let x = &self.data;
             match group {
@@ -523,7 +677,6 @@ impl<T: Scalar> Vector<T> {
                 _ => unreachable!("chunks hold one to four vectors"),
             }
         }
-        flops((2 * self.data.len()).saturating_sub(1) * ys.len());
         self.comm().all_reduce_in_place(&mut local, ReduceOp::Sum)?;
         Ok(local)
     }
@@ -537,19 +690,32 @@ impl<T: Scalar> Vector<T> {
     pub fn norm(&self, kind: NormType) -> Result<T::Real> {
         let _e = log_event!("VecNorm");
         let comm = self.comm();
+        let local = self.local_norm(kind)?;
         match kind {
-            NormType::One => {
-                let local: T::Real = self.data.iter().map(|v| v.abs()).sum();
-                flops(self.data.len());
-                comm.all_reduce(local, ReduceOp::Sum)
-            }
-            NormType::Two => {
-                let local = sum_sqr(&self.data);
-                flops(2 * self.data.len());
-                Ok(comm.all_reduce(local, ReduceOp::Sum)?.sqrt())
-            }
-            NormType::Infinity => comm.all_reduce(max_abs(&self.data), ReduceOp::Max),
+            NormType::One => comm.all_reduce(local, ReduceOp::Sum),
+            NormType::Two => Ok(comm.all_reduce(local, ReduceOp::Sum)?.sqrt()),
+            NormType::Infinity => comm.all_reduce(local, ReduceOp::Max),
         }
+    }
+
+    /// This process's part of a norm: the sum of the absolute values, of their squares for the
+    /// 2-norm, or their maximum.
+    pub(crate) fn local_norm(&self, kind: NormType) -> Result<T::Real> {
+        let n = self.local_len();
+        match kind {
+            NormType::One => flops(n),
+            NormType::Two => flops(2 * n),
+            NormType::Infinity => {}
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &self.dev {
+            return d.norm_part::<T>(kind);
+        }
+        Ok(match kind {
+            NormType::One => self.data.iter().map(|v| v.abs()).sum(),
+            NormType::Two => sum_sqr(&self.data),
+            NormType::Infinity => max_abs(&self.data),
+        })
     }
 
     /// Scales the vector to unit 2-norm and returns the norm it had. Collective. A zero vector
@@ -574,15 +740,29 @@ impl<T: Scalar> Vector<T> {
     /// `Comm` if the communication library fails.
     #[track_caller]
     pub fn sum(&self) -> Result<T> {
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &self.dev {
+            return self.comm().all_reduce(d.sum::<T>()?, ReduceOp::Sum);
+        }
         let local: T = self.data.iter().copied().sum();
         self.comm().all_reduce(local, ReduceOp::Sum)
     }
 
     /// A copy converted to another scalar type, rounded to its precision.
     pub fn cast<U: Scalar>(&self) -> Vector<U> {
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &self.dev {
+            return Vector {
+                layout: self.layout.clone(),
+                data: Vec::new(),
+                dev: Some(d.cast::<U>()),
+            };
+        }
         Vector {
             layout: self.layout.clone(),
             data: self.data.iter().map(|v| v.cast()).collect(),
+            #[cfg(feature = "cuda")]
+            dev: None,
         }
     }
 
@@ -594,6 +774,11 @@ impl<T: Scalar> Vector<T> {
     #[track_caller]
     pub fn cast_from<U: Scalar>(&mut self, x: &Vector<U>) -> Result<()> {
         self.check(x)?;
+        #[cfg(feature = "cuda")]
+        if self.dev.is_some() {
+            self.dev = Some(dev(x).cast::<T>());
+            return Ok(());
+        }
         self.data
             .iter_mut()
             .zip(&x.data)
@@ -641,6 +826,10 @@ impl<T: Scalar> Drop for HostViewMut<'_, T> {
     fn drop(&mut self) {
         if let Some(c) = self.copy.take() {
             let _e = log_event!("VecCopyFromHost");
+            #[cfg(feature = "cuda")]
+            if let Some(d) = &mut self.vector.dev {
+                return d.copy_from_host(&c);
+            }
             self.vector.data = c;
         }
     }
@@ -700,7 +889,8 @@ mod tests {
 
     #[test]
     fn separate_memory_needs_explicit_copies() -> Result<()> {
-        let l = layout(3).in_space(MemSpace::Separate);
+        let comm = Comm::serial().with_device(oxpetsc_core::Device::new(MemSpace::Separate)?);
+        let l = Layout::from_global(&comm, 3)?;
         let mut x = Vector::from_vec(&l, vec![1.0, 2.0, 3.0])?;
         x.scale(2.0);
         assert_eq!(&*x.host_view(), [2.0, 4.0, 6.0]);

@@ -28,6 +28,7 @@ oxpetsc-dm = { path = "oxpetsc-dm", default-features = false }
 oxpetsc-snes = { path = "oxpetsc-snes", default-features = false }
 mpi-sys = "0.2.4"
 num-complex = "0.4"
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cusparse", "dynamic-loading", "cuda-12080"] }
 
 [workspace.lints.rust]
 missing_docs = "warn"

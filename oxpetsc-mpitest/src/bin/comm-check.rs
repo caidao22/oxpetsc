@@ -24,6 +24,17 @@ fn main() -> Result<()> {
     let without_zero = world.split((rank != 0).then_some(0), 0)?;
     assert_eq!(without_zero.is_none(), rank == 0);
 
+    // The processes of a host agree on its size, and hosts cover the world.
+    let node = world.split_node()?;
+    assert_eq!(
+        node.all_reduce(node.size() as u64, ReduceOp::Max)?,
+        node.size() as u64
+    );
+    let leaders = u64::from(node.rank() == 0);
+    let covered = world.all_reduce(leaders * node.size() as u64, ReduceOp::Sum)?;
+    assert_eq!(covered, world.size() as u64);
+    check(&node)?;
+
     if env.thread_level() <= ThreadLevel::Funneled {
         let other = world.clone();
         let result = std::thread::spawn(move || other.barrier())

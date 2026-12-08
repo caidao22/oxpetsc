@@ -6,6 +6,8 @@
 
 mod csr;
 mod csr_mat;
+#[cfg(feature = "cuda")]
+mod cuda;
 mod fd_coloring;
 mod operator;
 

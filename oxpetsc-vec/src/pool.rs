@@ -1,7 +1,7 @@
 //! Reusable buffers for temporaries, so that solver iterations do not allocate.
 
-use crate::{Layout, MemSpace};
-use oxpetsc_core::{CommData, Result, bail};
+use crate::Layout;
+use oxpetsc_core::{CommData, MemSpace, Result, bail};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;

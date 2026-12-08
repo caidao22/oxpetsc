@@ -35,6 +35,8 @@ pub struct CsrMat<T: Scalar> {
     sf: Arc<Sf>,
     id: u64,
     state: u64,
+    #[cfg(feature = "cuda")]
+    device: crate::cuda::DeviceCopy<T>,
 }
 
 impl<T: Scalar> CsrMat<T> {
@@ -134,11 +136,27 @@ impl<T: Scalar> CsrMat<T> {
     /// # Errors
     ///
     /// - `Incompatible` if `x` or `y` does not have the matrix's layouts.
+    /// - `Unsupported` if the vectors are in CUDA memory and `T` has no CUDA kernels.
+    /// - `Device` if a copy or kernel in CUDA memory fails.
     /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn mult(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         self.check_vectors(x, y)?;
         let _e = log_event!("MatMult");
+        let flops = (2 * self.local_nnz()).saturating_sub(self.diag.nrows()) as f64;
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = self.comm().device().cuda() {
+            let parts = crate::cuda::Parts {
+                diag: &self.diag,
+                offd: &self.offd,
+                sf: &self.sf,
+                state: self.state,
+                kernel: self.comm().device().mat_mult(),
+            };
+            self.device.mult(cuda, parts, x, y)?;
+            log::add_flops(flops);
+            return Ok(());
+        }
         let (x, y) = (x.cpu()?, y.cpu_mut()?);
         let pending = self.sf.bcast_begin(x)?;
         self.diag.mult_unchecked(x, y);
@@ -146,7 +164,7 @@ impl<T: Scalar> CsrMat<T> {
         pending.end(ghosts.cpu_mut()?)?;
         self.offd
             .mult_add_groups_unchecked(&self.offd_groups, ghosts.cpu()?, y);
-        log::add_flops((2 * self.local_nnz()).saturating_sub(self.diag.nrows()) as f64);
+        log::add_flops(flops);
         Ok(())
     }
 
@@ -168,11 +186,12 @@ impl<T: Scalar> CsrMat<T> {
     #[track_caller]
     pub fn diagonal(&self) -> Result<Vector<T>> {
         self.check_square()?;
-        let mut d = Vector::new(&self.rows);
-        for (di, pos) in d.cpu_mut()?.iter_mut().zip(self.diag.diagonal_positions()) {
-            *di = pos.map_or(T::zero(), |k| self.diag.values()[k]);
-        }
-        Ok(d)
+        let d = self.diag.diagonal_positions().into_iter();
+        Vector::from_vec(
+            &self.rows,
+            d.map(|pos| pos.map_or(T::zero(), |k| self.diag.values()[k]))
+                .collect(),
+        )
     }
 
     /// Sets the diagonal entries to the values of `d` (PETSc's `MatDiagonalSet()` with
@@ -199,7 +218,7 @@ impl<T: Scalar> CsrMat<T> {
             );
         }
         let values = self.diag.values_mut();
-        for (k, &v) in positions.into_iter().flatten().zip(d.cpu()?) {
+        for (k, &v) in positions.into_iter().flatten().zip(d.host_view().iter()) {
             values[k] = v;
         }
         self.state += 1;
@@ -266,6 +285,8 @@ impl<T: Scalar> CsrMat<T> {
             sf: self.sf.clone(),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             state: 0,
+            #[cfg(feature = "cuda")]
+            device: Default::default(),
         }
     }
 }
@@ -642,6 +663,8 @@ fn build<T: Scalar, E>(
         sf: Arc::new(sf),
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         state: 0,
+        #[cfg(feature = "cuda")]
+        device: Default::default(),
     })
 }
 

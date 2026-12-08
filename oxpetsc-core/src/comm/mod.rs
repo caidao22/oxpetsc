@@ -7,7 +7,7 @@
 #[cfg(feature = "mpi")]
 mod mpi;
 
-use crate::{Error, ErrorKind, Result, ensure};
+use crate::{Device, Error, ErrorKind, Result, ensure};
 use num_complex::Complex;
 use std::fmt;
 #[cfg(feature = "mpi")]
@@ -125,7 +125,10 @@ comm_data! {
 /// Every method except [`Comm::rank`] and [`Comm::size`] is collective: all processes of the
 /// communicator must call it, in the same order.
 #[derive(Clone)]
-pub struct Comm(Backend);
+pub struct Comm {
+    backend: Backend,
+    device: Device,
+}
 
 #[derive(Clone)]
 enum Backend {
@@ -137,12 +140,33 @@ enum Backend {
 impl Comm {
     /// The built-in communicator with one process. It needs no MPI and no [`Env`](crate::Env).
     pub fn serial() -> Comm {
-        Comm(Backend::Serial)
+        Comm::new(Backend::Serial)
+    }
+
+    fn new(backend: Backend) -> Comm {
+        Comm {
+            backend,
+            device: Device::host(),
+        }
+    }
+
+    /// The same communicator with its vectors and matrices on `device`. Objects created on it
+    /// live in the device's memory space.
+    pub fn with_device(&self, device: Device) -> Comm {
+        Comm {
+            backend: self.backend.clone(),
+            device,
+        }
+    }
+
+    /// The device of the communicator's vectors and matrices.
+    pub fn device(&self) -> &Device {
+        &self.device
     }
 
     /// The rank of this process, from 0 to `size() - 1`.
     pub fn rank(&self) -> usize {
-        match &self.0 {
+        match &self.backend {
             Backend::Serial => 0,
             #[cfg(feature = "mpi")]
             Backend::Mpi(c) => c.rank(),
@@ -151,7 +175,7 @@ impl Comm {
 
     /// The number of processes.
     pub fn size(&self) -> usize {
-        match &self.0 {
+        match &self.backend {
             Backend::Serial => 1,
             #[cfg(feature = "mpi")]
             Backend::Mpi(c) => c.size(),
@@ -165,7 +189,7 @@ impl Comm {
     /// `Comm` if the communication library fails.
     #[track_caller]
     pub fn barrier(&self) -> Result<()> {
-        match &self.0 {
+        match &self.backend {
             Backend::Serial => Ok(()),
             #[cfg(feature = "mpi")]
             Backend::Mpi(c) => c.barrier(),
@@ -194,7 +218,7 @@ impl Comm {
             send.len(),
             recv.len()
         );
-        match &self.0 {
+        match &self.backend {
             Backend::Serial => {
                 recv.copy_from_slice(send);
                 Ok(())
@@ -214,7 +238,7 @@ impl Comm {
     #[cfg_attr(not(feature = "mpi"), allow(unused_variables))]
     pub fn all_reduce_in_place<T: CommData>(&self, buf: &mut [T], op: ReduceOp) -> Result<()> {
         op.check::<T>()?;
-        match &self.0 {
+        match &self.backend {
             Backend::Serial => Ok(()),
             #[cfg(feature = "mpi")]
             Backend::Mpi(_) => {
@@ -247,7 +271,7 @@ impl Comm {
     #[cfg_attr(not(feature = "mpi"), allow(unused_variables))]
     pub fn broadcast<T: CommData>(&self, buf: &mut [T], root: usize) -> Result<()> {
         self.check_rank(root)?;
-        match &self.0 {
+        match &self.backend {
             Backend::Serial => Ok(()),
             #[cfg(feature = "mpi")]
             Backend::Mpi(c) => c.broadcast(buf, root),
@@ -261,7 +285,7 @@ impl Comm {
     /// `Comm` if the communication library fails.
     #[track_caller]
     pub fn all_gather<T: CommData>(&self, value: T) -> Result<Vec<T>> {
-        match &self.0 {
+        match &self.backend {
             Backend::Serial => Ok(vec![value]),
             #[cfg(feature = "mpi")]
             Backend::Mpi(c) => c.all_gather(value),
@@ -280,7 +304,7 @@ impl Comm {
     #[cfg_attr(not(feature = "mpi"), allow(unused_variables))]
     pub fn exclusive_sum<T: CommData>(&self, value: T) -> Result<T> {
         ReduceOp::Sum.check::<T>()?;
-        match &self.0 {
+        match &self.backend {
             Backend::Serial => Ok(T::default()),
             #[cfg(feature = "mpi")]
             Backend::Mpi(c) => c.exclusive_sum(value),
@@ -294,10 +318,12 @@ impl Comm {
     /// `Comm` if the communication library fails.
     #[track_caller]
     pub fn dup(&self) -> Result<Comm> {
-        match &self.0 {
-            Backend::Serial => Ok(Comm::serial()),
+        match &self.backend {
+            Backend::Serial => Ok(self.clone()),
             #[cfg(feature = "mpi")]
-            Backend::Mpi(c) => Ok(Comm(Backend::Mpi(Arc::new(c.dup()?)))),
+            Backend::Mpi(c) => {
+                Ok(Comm::new(Backend::Mpi(Arc::new(c.dup()?))).with_device(self.device.clone()))
+            }
         }
     }
 
@@ -319,13 +345,47 @@ impl Comm {
                 i32::MAX
             );
         }
-        match &self.0 {
-            Backend::Serial => Ok(color.map(|_| Comm::serial())),
+        match &self.backend {
+            Backend::Serial => Ok(color.map(|_| self.clone())),
             #[cfg(feature = "mpi")]
             Backend::Mpi(c) => Ok(c
                 .split(color, key)?
-                .map(|s| Comm(Backend::Mpi(Arc::new(s))))),
+                .map(|s| Comm::new(Backend::Mpi(Arc::new(s))).with_device(self.device.clone()))),
         }
+    }
+
+    /// The processes of this communicator on the same host as this one, ordered by rank. The
+    /// device is kept. Hosts are told apart by processor name, not by `MPI_Comm_split_type`,
+    /// which some MPI builds answer with one process per group.
+    ///
+    /// # Errors
+    ///
+    /// `Comm` if the communication library fails.
+    #[track_caller]
+    pub fn split_node(&self) -> Result<Comm> {
+        match &self.backend {
+            Backend::Serial => Ok(self.clone()),
+            #[cfg(feature = "mpi")]
+            Backend::Mpi(c) => self.split_by_name(&c.processor_name()?),
+        }
+    }
+
+    /// Splits by host name. Two independent hashes of it would have to collide for two hosts to
+    /// share a group.
+    #[cfg(feature = "mpi")]
+    #[track_caller]
+    fn split_by_name(&self, name: &[u8]) -> Result<Comm> {
+        let mut comm = self.clone();
+        for seed in [0xcbf2_9ce4_8422_2325_u64, 0x8422_2325_cbf2_9ce4] {
+            let hash = name.iter().fold(seed, |h, &b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            });
+            let color = (hash >> 33) as u32;
+            comm = comm
+                .split(Some(color), comm.rank() as i32)?
+                .expect("every process has a color");
+        }
+        Ok(comm)
     }
 
     /// Sends `send[r]` to process `r` and returns the value received from each process.
@@ -343,7 +403,7 @@ impl Comm {
             self.size(),
             send.len()
         );
-        match &self.0 {
+        match &self.backend {
             Backend::Serial => Ok(send.to_vec()),
             #[cfg(feature = "mpi")]
             Backend::Mpi(c) => c.all_to_all(send),
@@ -408,7 +468,7 @@ impl Comm {
             "rank {rank} sends {} more messages to itself than it receives",
             own.len()
         );
-        match &self.0 {
+        match &self.backend {
             Backend::Serial => Ok(Exchange {
                 received,
                 #[cfg(feature = "mpi")]
@@ -425,9 +485,12 @@ impl Comm {
         }
     }
 
-    /// Returns whether both handles refer to the same communicator.
+    /// Returns whether both handles refer to the same communicator with the same device.
     pub fn is_same(&self, other: &Comm) -> bool {
-        match (&self.0, &other.0) {
+        if self.device != other.device {
+            return false;
+        }
+        match (&self.backend, &other.backend) {
             (Backend::Serial, Backend::Serial) => true,
             #[cfg(feature = "mpi")]
             (Backend::Mpi(a), Backend::Mpi(b)) => Arc::ptr_eq(a, b),
@@ -481,7 +544,7 @@ impl Comm {
 
 impl fmt::Debug for Comm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let backend = match &self.0 {
+        let backend = match &self.backend {
             Backend::Serial => "serial",
             #[cfg(feature = "mpi")]
             Backend::Mpi(_) => "mpi",
@@ -490,6 +553,7 @@ impl fmt::Debug for Comm {
             .field("backend", &backend)
             .field("rank", &self.rank())
             .field("size", &self.size())
+            .field("device", &self.device.space())
             .finish()
     }
 }
@@ -533,8 +597,8 @@ pub(crate) fn mpi_init(level: crate::ThreadLevel) -> Result<(Comm, Comm, crate::
     let world = mpi::MpiComm::dup_world(&env)?;
     let self_comm = mpi::MpiComm::dup_self(&env)?;
     Ok((
-        Comm(Backend::Mpi(Arc::new(world))),
-        Comm(Backend::Mpi(Arc::new(self_comm))),
+        Comm::new(Backend::Mpi(Arc::new(world))),
+        Comm::new(Backend::Mpi(Arc::new(self_comm))),
         env.provided(),
     ))
 }
@@ -542,6 +606,21 @@ pub(crate) fn mpi_init(level: crate::ThreadLevel) -> Result<(Comm, Comm, crate::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MemSpace;
+
+    #[test]
+    fn devices_are_kept_and_compared() -> Result<()> {
+        let host = Comm::serial();
+        let separate = host.with_device(Device::new(MemSpace::Separate)?);
+        assert_eq!(host.device().space(), MemSpace::Host);
+        assert!(!host.is_same(&separate) && separate.is_same(&separate.clone()));
+        assert_eq!(separate.dup()?.device(), separate.device());
+        let split = separate
+            .split(Some(0), 0)?
+            .expect("color 0 gives a communicator");
+        assert_eq!(split.device().space(), MemSpace::Separate);
+        Ok(())
+    }
 
     #[test]
     fn serial_collectives() -> Result<()> {

@@ -7,8 +7,8 @@
 //!   mpiexec -n 2 ex2 -m 32 -n 32 -ksp_type cg -pc_precision single -ksp_monitor
 
 use oxpetsc::{
-    Comm, Env, GlobalIndex, Ksp, Layout, MatBuilder, MemSpace, NormType, Options, RealScalar,
-    Result, Scalar, Vector, cfmt, ensure,
+    Comm, Env, GlobalIndex, Ksp, Layout, MatBuilder, NormType, Options, RealScalar, Result, Scalar,
+    Vector, cfmt, ensure,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -37,9 +37,7 @@ fn main() -> Result<()> {
 }
 
 fn run<T: Scalar>(comm: &Comm, options: &Options, m: GlobalIndex, n: GlobalIndex) -> Result<()> {
-    options.section("Vectors (Vec)");
-    let space = MemSpace::read(options, MemSpace::Host)?;
-    let layout = Layout::from_global(comm, m * n)?.in_space(space);
+    let layout = Layout::from_global(comm, m * n)?;
     let mut builder = MatBuilder::<T>::square(&layout);
     let (minus_one, four) = (-T::one(), T::from_f64(4.0));
     for row in layout.start()..layout.end() {

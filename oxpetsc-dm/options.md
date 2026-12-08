@@ -16,4 +16,3 @@ Structured grid (DMDA):
 | `-da_refine_x` | `int` | `2` | refinement factor in x |
 | `-da_refine_y` | `int` | `2` | refinement factor in y |
 | `-da_refine_z` | `int` | `2` | refinement factor in z |
-| `-vec_type` | `(host\|separate)` | `host` | memory space of vectors and matrices |

@@ -33,6 +33,8 @@ pub enum ErrorKind {
     NotConverged,
     /// A factorization met a zero pivot.
     ZeroPivot,
+    /// The GPU runtime reported an error.
+    Device,
 }
 
 impl ErrorKind {
@@ -48,6 +50,7 @@ impl ErrorKind {
             ErrorKind::Remote => "failed on another process",
             ErrorKind::NotConverged => "not converged",
             ErrorKind::ZeroPivot => "zero pivot",
+            ErrorKind::Device => "device error",
         }
     }
 }

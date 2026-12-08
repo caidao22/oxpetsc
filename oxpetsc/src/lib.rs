@@ -7,4 +7,7 @@ pub use oxpetsc_dm::*;
 pub use oxpetsc_ksp::*;
 pub use oxpetsc_mat::*;
 pub use oxpetsc_snes::*;
+/// CUDA devices, device arrays, and kernel launches.
+#[cfg(feature = "cuda")]
+pub use oxpetsc_vec::cuda;
 pub use oxpetsc_vec::*;

@@ -368,6 +368,10 @@ hidden copies in PETSc are the same mistake in two forms.
 - Device reductions across ranks use NCCL, whose collectives are queued on the stream like
   kernels. MPI is not stream-aware and forces a synchronization before each call. MPI stays for
   setup, host data, and the star forest, which passes device buffers to GPU-aware MPI.
+- Several ranks may share a GPU, which helps when assembly, setup, or host preconditioners need
+  more CPU cores than there are GPUs. NCCL refuses two ranks on one GPU, so then reductions use
+  MPI on the host scalars, which the convergence test reads anyway; only stream queuing is lost.
+  The ranks' kernels run concurrently only under NVIDIA's MPS, which the operator starts.
 - With fixed buffers and no host decisions, one iteration is captured as a CUDA Graph and
   replayed, which removes launch overhead for small and medium problems. Solver workloads meet
   the graph's requirement of fixed shapes and addresses, which most of PyTorch's do not.
@@ -396,11 +400,13 @@ vectors to the host at every evaluation, as `FormFunction` does in PETSc's CUDA 
   libCEED. It needs preconditioners that suit GPUs: Jacobi from an AD diagonal, Chebyshev,
   geometric multigrid on `Da`, and AMG through hypre or AmgX. ILU is slow on GPUs.
 
-**Kernels.** Library kernels use cuBLAS, cuSPARSE, and a few CUDA C kernels compiled at run time
-with NVRTC, through the `cudarc` crate. `cudarc` loads CUDA at run time, so builds and `make
-check` need no CUDA, and the `cuda` feature costs nothing when off. User pointwise kernels are
-the same generic Rust as on the CPU, compiled to PTX by stable Rust (decision 7), so double
-precision and `Dual` work on the device without a second copy of the residual.
+**Kernels.** Library kernels are CUDA C compiled at run time with NVRTC, through the `cudarc` crate.
+Vector and matrix kernels sum in fixed orders, so they repeat exactly and elementwise results and
+products match the CPU; cuBLAS and cuSPARSE can be added where they are faster. `cudarc` loads CUDA
+at run time, so builds and `make check` need no CUDA, and the `cuda` feature costs nothing when off.
+User pointwise kernels are the same generic Rust as on the CPU, compiled to PTX by stable Rust
+(decision 7), so double precision and `Dual` work on the device without a second copy of the
+residual.
 
 **Debugging and testing.**
 
@@ -420,7 +426,7 @@ precision and `Dual` work on the device without a second copy of the residual.
    CG and GMRES, the separate-memory backend, and the pointwise residual API with ex19, ex14, and
    ex78 moved to it. The Rust kernel spike runs alongside.
 2. CUDA backend: the device on `Comm` (decision 8), replacing `-vec_type` and
-   `DaBuilder::mem_space`, then vectors, cuSPARSE products, star forest packing, NCCL
+   `DaBuilder::mem_space`, then vectors, matrix products, star forest packing, NCCL
    reductions, Jacobi. ex2 with `-device cuda` matches C PETSc's CUDA build (`-vec_type cuda
    -mat_type aijcusparse`) and is timed against it.
 3. Residuals, AD Jacobians, and the AD Jacobian-vector product on the device, assembly on the
@@ -433,9 +439,9 @@ precision and `Dual` work on the device without a second copy of the residual.
   of 3, with the same results to the last printed digit. GMRES keeps 2, since merging its norm
   into the orthogonalization would change the rounding. Fused updates wait for the CUDA kernels,
   where they save launches.
-- The memory space is part of `Layout`, chosen with `-vec_type (host|separate)` or
-  `DaBuilder::mem_space`. G2 moves the choice to the `Comm` (decision 8). Host code uses `as_slice()` only on host vectors, and `host_view()`,
-  `host_view_mut()`, `copy_to_host()`, and `copy_from_host()` elsewhere, each logged as
+- The memory space is part of `Layout`, chosen in G1 with `-vec_type (host|separate)` or
+  `DaBuilder::mem_space` and since G2 by the `Comm`. Host code uses `as_slice()` only on host
+  vectors, and `host_view()`, `host_view_mut()`, `copy_to_host()`, and `copy_from_host()` elsewhere, each logged as
   `VecCopyToHost` or `VecCopyFromHost`. Kernels use `Vector::cpu()`. In separate memory, ex2,
   ex19, ex14, and ex78 print the same output as in host memory. ex2 and ex78 make no copies, and
   ex19 and ex14 copy only their initial guess. `dm-check` runs every Jacobian in both spaces.
@@ -485,3 +491,75 @@ precision and `Dual` work on the device without a second copy of the residual.
     neither was tried.
   - Adopted as decision 7. It needs `Scalar` and `Dual` in a `no_std` crate and a build step
     for the PTX.
+
+**Progress in G2.** G2 is done; NCCL reductions and GPU-aware MPI wait for a machine with
+several GPUs, since this one has one.
+
+- The device belongs to the `Comm` (decision 8). `Device` in `oxpetsc-core` holds the memory
+  space and, for CUDA, the context. `Env` reads `-device (host|separate|cuda)` for the world and
+  self communicators, `Comm::with_device` gives another, and `dup` and `split` keep it. `Layout`
+  takes its space from its `Comm`, and `Comm::is_same` compares devices, so layout checks catch
+  mixed spaces as before. `-vec_type`, `DaBuilder::mem_space`, and `Layout::in_space` are gone.
+  With `-device separate`, the examples print the same output and make the same copies as before.
+- With the `cuda` feature, `-device cuda` gives the ranks of each host its GPUs round-robin by
+  rank on the host, and `Device::gpu_ranks` counts the ranks that share a GPU, by its UUID. Hosts
+  are grouped by processor name (`Comm::split_node`): MPICH 5.0.0 with `ch4:ucx` here answers
+  `MPI_Comm_split_type(MPI_COMM_TYPE_SHARED)` with one rank per group, even though its launcher
+  knows the local ranks. Rank 0 warns when ranks share a GPU and no MPS daemon is found.
+- `Cuda` holds the context and one stream, so stream order alone orders kernels, copies, and
+  frees, and cudarc's per-buffer event tracking is off. Kernels are CUDA C compiled with NVRTC on
+  first use and cached per device. A missing driver or NVRTC library is a `Device` error, not a panic.
+- Vectors in CUDA memory run every `Vector` operation and `Reductions` on the device. Entries
+  are raw bytes, since cudarc has no device representation of `Complex`. Elementwise kernels are
+  compiled without contracting multiplies and adds, so they give the CPU's bits in single,
+  double, and complex precision. Reductions sum over a grid that depends only on the length, so
+  they repeat exactly on any GPU, unlike cuBLAS, whose order depends on the number of SMs.
+  Device allocation failure panics, as host allocation aborts; launch errors are recorded and
+  returned by the next operation that returns a `Result`. `make check-cuda` runs the GPU tests.
+- Matrix products use cuSPARSE with `CUSPARSE_SPMV_CSR_ALG2`, which NVIDIA documents as
+  bit-wise repeatable; PETSc's default, `ALG1`, is up to 1.2 times faster but not documented so.
+  `-device_mat_mult cpu_order` (`MatMultKernel` on the `Device`) uses instead a kernel with one
+  thread per row, summing in column order as the CPU loop does, so `y = A x` gives the CPU's
+  bits in every precision, for checking device runs against host runs. cudarc has only raw
+  cuSPARSE bindings, so small wrappers own the handle and descriptors. `Cuda` holds one
+  cuSPARSE handle on its stream, made on first use and shared by the matrices of the process
+  under a lock: the first handle takes 6 ms and each later one 0.8 ms, which clones and casts
+  paid before. Processes that share a GPU through MPS each have their own. cuSPARSE loads
+  complex scalars with aligned instructions, so `alpha` and `beta` are 16-byte aligned. Device row
+  pointers are `LocalIndex`. The host CSR arrays stay the reference copy. The
+  device copy is made at the first product, and its values are copied again when the matrix
+  state changes (`MatCopyToDevice` in `-log_view`), so assembly, `blocks_mut`, `scale`, `shift`,
+  and `set_diagonal` need no device code.
+- The star forest packs roots on the device, sends them through host memory, and unpacks on the
+  device (`Sf::bcast_device_begin`). Leaves in owner order, as matrix ghosts are, are copied in
+  without a kernel, and a process without sends skips the copy to the host.
+- Jacobi and the identity apply in CUDA memory through `LocalPc::setup_vectors` and
+  `apply_vectors`. ILU and `-pc_precision single` return `Unsupported` there.
+- `oxpetsc_vec::cuda` (`oxpetsc::cuda`) gives other crates `DeviceArray`, `launch`, and the CUDA C
+  header with the complex type, which the matrix kernels use.
+- ex2 with CG, GMRES, or FGMRES and Jacobi or no preconditioner runs with `-device cuda` on 1 to
+  4 processes with the iteration counts and error norms of host runs. Residual norms agree to
+  2e-12, since only reductions sum in another order. `gpu-check` (`make check-cuda`) checks
+  broadcasts, products, and CG on 1 to 4 processes. On the RTX 3090 here, 200 CG iterations with
+  Jacobi on a 1000x1000 grid take 0.074 s, against 1.21 s on one CPU core.
+- `-log_view` counts copies between host and device per event and, with `-log_view_gpu_time`,
+  times each kernel with CUDA events, as PETSc does. Without it, GPU columns show `n/a`, since
+  kernels run asynchronously and event times hold work queued earlier.
+- NVRTC took 0.7 s per run for the vector and matrix kernels, so compiled PTX is kept on disk
+  (`OXPETSC_CACHE_DIR`, default `~/.cache/oxpetsc`), keyed by a hash of the source, options,
+  architecture, and NVRTC version. The driver caches the PTX it compiles to machine code.
+- `make compare-cuda` runs ex2 on the GPU beside C PETSc's CUDA build (`-vec_type cuda -mat_type
+  aijcusparse`): 108 configurations of CG, GMRES, and FGMRES with Jacobi, block Jacobi with
+  Jacobi, or none on 1, 2, and 4 processes match in iterations and error norms.
+- VecMAXPY adds up to 32 vectors in one pass over `y`, in the CPU's groups of four, so it still
+  gives the CPU's bits. VecMDot takes eight vectors per pass over `x` and copies all results to
+  the host once. Dot kernels are compiled for 1, 2, 4, and 8 vectors, since accumulators and
+  shared memory for eight lowered the occupancy of single products by a factor of three.
+- Timing on one RTX 3090 (`GPU=1 scripts/bench.py ex2`), 300 iterations on 1000x1000 and
+  2000x2000 grids: totals 1.00 to 1.09 of C, KSPSolve 0.82 to 0.89 with CG and 0.90 to 0.94
+  with GMRES. With `-log_view_gpu_time` on both, VecMAXPY takes 0.87 to 0.89 of C's time and
+  Jacobi and VecNorm less; VecMDot takes 1.09 to 1.32. MatMult takes 1.14 to 1.40, of which
+  the first product, which starts cuSPARSE and copies the matrix, is most: without it, MatMult
+  takes 1.05 of C's time on the 1000x1000 grid. C starts cuSPARSE with the device, outside
+  MatMult. The CPU-order kernel took 1.26 to
+  1.37, since each thread reads its row's values with a stride of the row length.

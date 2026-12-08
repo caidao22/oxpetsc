@@ -13,6 +13,9 @@
 
 pub mod cfmt;
 pub mod comm;
+#[cfg(feature = "cuda")]
+pub mod cuda;
+mod device;
 mod dual;
 pub mod env;
 pub mod error;
@@ -21,6 +24,7 @@ pub mod options;
 pub mod scalar;
 
 pub use comm::{Comm, CommData, DataKind, Exchange, ReduceOp};
+pub use device::{Device, MatMultKernel, MemSpace};
 pub use dual::Dual;
 pub use env::{Env, EnvBuilder, ThreadLevel};
 pub use error::{Error, ErrorKind, Result, ResultExt};

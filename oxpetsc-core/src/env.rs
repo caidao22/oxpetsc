@@ -2,7 +2,7 @@
 
 use crate::comm::Comm;
 use crate::options::Options;
-use crate::{Result, bail, log};
+use crate::{Device, MatMultKernel, MemSpace, Result, bail, log};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -56,7 +56,9 @@ impl EnvBuilder {
     /// # Errors
     ///
     /// - `Unsupported` if an environment was created before.
-    /// - `Options` if `-log_view` has an invalid value.
+    /// - `Options` if `-log_view` or `-device` has an invalid value.
+    /// - `Unsupported` for `-device cuda` without the `cuda` feature.
+    /// - `Device` if CUDA cannot be loaded or a node has no GPU.
     /// - `Comm` if the communication library fails, for example in MPI initialization.
     pub fn init(self) -> Result<Env> {
         if INITIALIZED.swap(true, Ordering::SeqCst) {
@@ -77,13 +79,35 @@ impl EnvBuilder {
         options.section("Program");
         let help = options.read("help", false, "print the options as objects read them")?;
         options.set_print_help(help && world.rank() == 0);
+        // Logging starts first, so the device setup counts in the total time.
         if options.read(
             "log_view",
             false,
             "print a summary of the time spent in each event",
         )? {
             log::enable();
+            log::set_gpu_timing(options.read(
+                "log_view_gpu_time",
+                false,
+                "time each GPU kernel in the -log_view summary; waits for every kernel",
+            )?);
         }
+        let space = options.read(
+            "device",
+            MemSpace::Host,
+            "memory space of vectors and matrices",
+        )?;
+        let mat_mult = options.read(
+            "device_mat_mult",
+            MatMultKernel::Library,
+            "kernel of matrix products on the device: library or cpu_order",
+        )?;
+        let device = Device::on(&world, space)?.with_mat_mult(mat_mult);
+        warn_without_mps(&world, &device)?;
+        let (world, self_comm) = (
+            world.with_device(device.clone()),
+            self_comm.with_device(device),
+        );
         Ok(Env {
             world,
             self_comm,
@@ -92,6 +116,22 @@ impl EnvBuilder {
             finalized: false,
         })
     }
+}
+
+/// Warns on rank 0 when processes share a GPU on a node without MPS, so their kernels take turns.
+#[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+fn warn_without_mps(world: &Comm, device: &Device) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    if device.space() == MemSpace::Cuda {
+        let alone = device.gpu_ranks() > 1 && !crate::cuda::Cuda::mps_running();
+        if world.all_reduce(alone, crate::ReduceOp::Or)? && world.rank() == 0 {
+            eprintln!(
+                "oxpetsc warning: processes share a GPU without MPS, so their kernels take turns; \
+             start it with nvidia-cuda-mps-control -d"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "mpi")]
@@ -150,13 +190,14 @@ impl Env {
         }
     }
 
-    /// All processes of the program. With MPI this is a duplicate of `MPI_COMM_WORLD`, so its
-    /// messages cannot mix with the application's own MPI messages.
+    /// All processes of the program, with the device chosen by `-device`. With MPI this is a
+    /// duplicate of `MPI_COMM_WORLD`, so its messages cannot mix with the application's own MPI
+    /// messages.
     pub fn world(&self) -> &Comm {
         &self.world
     }
 
-    /// This process alone.
+    /// This process alone, with the device of [`Env::world`].
     pub fn self_comm(&self) -> &Comm {
         &self.self_comm
     }

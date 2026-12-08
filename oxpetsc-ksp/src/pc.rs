@@ -1,7 +1,7 @@
 //! Preconditioners.
 
 use oxpetsc_core::{
-    Comm, LocalIndex, Prefixed, RealScalar, Result, Scalar, bail, ensure, log, log_event,
+    Comm, LocalIndex, MemSpace, Prefixed, RealScalar, Result, Scalar, bail, ensure, log, log_event,
 };
 use oxpetsc_mat::{Csr, CsrMat};
 use oxpetsc_vec::{Layout, Vector};
@@ -57,6 +57,39 @@ pub trait LocalPc<T: Scalar>: Send + Sync {
     fn needs_matrix(&self) -> bool {
         true
     }
+    /// Prepares [`LocalPc::apply_vectors`] for vectors of `layout`, after `setup`. Used for
+    /// vectors in CUDA memory, which [`LocalPc::apply`] cannot read.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if the preconditioner runs only on host memory, which the default
+    /// implementation assumes.
+    #[track_caller]
+    fn setup_vectors(&mut self, layout: &Arc<Layout>) -> Result<()> {
+        bail!(
+            Unsupported,
+            "the preconditioner needs vectors in host memory, not {:?}",
+            layout.space()
+        )
+    }
+    /// Computes `y = B x` on the process's part of the vectors, in their memory.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if [`LocalPc::setup_vectors`] is not supported.
+    #[track_caller]
+    fn apply_vectors(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        let _ = (x, y);
+        bail!(
+            Unsupported,
+            "the preconditioner needs vectors in host memory"
+        )
+    }
+}
+
+/// Whether a preconditioner on `layout` applies to whole vectors instead of host slices.
+fn on_device(layout: &Layout) -> bool {
+    layout.space() == MemSpace::Cuda
 }
 
 /// The preconditioner types that options can select.
@@ -202,7 +235,10 @@ impl<T: Scalar> Pc<T> for BlockPc<T> {
         );
         let _e = log_event!("PCSetUp");
         self.layout = None;
-        let result = self.local.setup(pmat.diag_block());
+        let mut result = self.local.setup(pmat.diag_block());
+        if result.is_ok() && on_device(pmat.rows()) {
+            result = self.local.setup_vectors(pmat.rows());
+        }
         pmat.comm().all_ok(result)?;
         self.layout = Some(pmat.rows().clone());
         Ok(())
@@ -219,6 +255,9 @@ impl<T: Scalar> Pc<T> for BlockPc<T> {
             "the vectors need the layout of the preconditioner matrix"
         );
         let _e = log_event!("PCApply");
+        if on_device(layout) {
+            return self.local.apply_vectors(x, y);
+        }
         self.local.apply(x.cpu()?, y.cpu_mut()?);
         Ok(())
     }
@@ -230,6 +269,9 @@ impl<T: Scalar> Pc<T> for BlockPc<T> {
             ArgWrong,
             "the preconditioner needs a matrix; use -pc_type none or give a preconditioner matrix"
         );
+        if on_device(layout) {
+            self.local.setup_vectors(layout)?;
+        }
         self.layout = Some(layout.clone());
         Ok(())
     }
@@ -251,12 +293,22 @@ impl<T: Scalar> LocalPc<T> for PcNone {
     fn needs_matrix(&self) -> bool {
         false
     }
+
+    fn setup_vectors(&mut self, _layout: &Arc<Layout>) -> Result<()> {
+        Ok(())
+    }
+
+    fn apply_vectors(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        y.copy_from(x)
+    }
 }
 
 /// The inverse of the diagonal. A zero or missing diagonal entry is replaced by one.
 #[derive(Clone, Debug, Default)]
-pub struct Jacobi<T> {
+pub struct Jacobi<T: Scalar> {
     inverse: Vec<T>,
+    // The inverse as a vector, for apply_vectors.
+    vector: Option<Vector<T>>,
 }
 
 impl<T: Scalar> Jacobi<T> {
@@ -264,6 +316,7 @@ impl<T: Scalar> Jacobi<T> {
     pub fn new() -> Self {
         Jacobi {
             inverse: Vec::new(),
+            vector: None,
         }
     }
 }
@@ -278,6 +331,7 @@ impl<T: Scalar> LocalPc<T> for Jacobi<T> {
                 _ => T::one(),
             })
             .collect();
+        self.vector = None;
         Ok(())
     }
 
@@ -286,6 +340,19 @@ impl<T: Scalar> LocalPc<T> for Jacobi<T> {
             *yi = d * xi;
         }
         log::add_flops(x.len() as f64);
+    }
+
+    fn setup_vectors(&mut self, layout: &Arc<Layout>) -> Result<()> {
+        self.vector = Some(Vector::from_vec(layout, self.inverse.clone())?);
+        Ok(())
+    }
+
+    #[track_caller]
+    fn apply_vectors(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        let Some(d) = &self.vector else {
+            bail!(ArgWrong, "the preconditioner is not set up for vectors");
+        };
+        y.pointwise_mult(d, x)
     }
 }
 

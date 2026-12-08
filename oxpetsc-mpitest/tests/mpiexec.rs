@@ -108,3 +108,16 @@ fn dm_check() {
         "{iterations:?}"
     );
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn gpu_check() {
+    for &n in process_counts() {
+        let out = run(env!("CARGO_BIN_EXE_gpu-check"), n);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.starts_with(&format!("gpu-check: ok on {n} processes")),
+            "{stdout}"
+        );
+    }
+}

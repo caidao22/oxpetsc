@@ -17,8 +17,8 @@ by automatic differentiation, and Newton's method with line searches or matrix-f
 type. Residuals are given point by point, so they can later run on GPUs. A residual written once
 over `Scalar` also runs on dual numbers, which gives its exact Jacobian and exact matrix-free
 products on stable Rust. Preconditioners can run in single precision inside a double-precision
-solve (`-pc_precision single`). The CPU preparation for GPUs (G1) is done, and the CUDA backend
-(G2) is next.
+solve (`-pc_precision single`). The CUDA backend (G2) runs vectors, matrix products, and Jacobi
+on a GPU (`-device cuda`), and ex2 matches C PETSc's CUDA build in 108 configurations.
 
 `make compare` runs four PETSc tutorials beside their ports on 1, 2, and 4 processes:
 
@@ -54,7 +54,9 @@ Jacobian of ex19 takes about half the time of C's finite-difference Jacobian.
 cargo build                         # with MPI, found through mpicc or MPI_PKG_CONFIG
 cargo build --no-default-features   # serial, needs no system libraries
 make check                          # formatting, lints, and tests, with and without MPI
+make check-cuda                     # tests that need a CUDA GPU
 make compare PETSC_DIR=... PETSC_ARCH=...   # compare ex2, ex19, ex14, and ex78 with C PETSc
+make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # compare ex2 on the GPU with C PETSc's CUDA build
 ```
 
 The MPI build uses the `mpi-sys` crate, which needs an MPI library and `libclang`. The tests run
@@ -63,6 +65,15 @@ the check programs under `mpiexec` with 1 to 4 processes. Set `MPIEXEC` to choos
 `.cargo/config.toml` aligns loops to 64 bytes on x86-64 and AArch64, so timings do not shift
 with unrelated code changes. A program that uses oxpetsc as a dependency can set the same flag:
 `RUSTFLAGS="-C llvm-args=-align-loops=64"`.
+
+The `cuda` feature adds CUDA memory (`-device cuda`). It loads the CUDA driver and NVRTC at run
+time, so it builds without CUDA installed. Running needs the CUDA `lib64` directory on
+`LD_LIBRARY_PATH`. The ranks of a host take its GPUs round-robin. With more ranks than GPUs,
+start NVIDIA's MPS (`nvidia-cuda-mps-control -d`) so that ranks sharing a GPU run their kernels
+concurrently; oxpetsc warns when it finds no MPS daemon. Compiled kernels are cached in
+`~/.cache/oxpetsc` (`OXPETSC_CACHE_DIR`; empty turns the cache off). `-log_view_gpu_time` times
+each GPU kernel in the `-log_view` summary. Matrix products use cuSPARSE; `-device_mat_mult
+cpu_order` sums each row in the CPU's order instead, so products match host runs bit for bit.
 
 ## A first program
 
@@ -84,7 +95,8 @@ fn main() -> Result<()> {
 Run it with `mpiexec -n 4 ./program -rtol 1e-6 -log_view`. Options also come from the
 `OXPETSC_OPTIONS` environment variable. `-help` lists each option as the program reads it, with
 its value and description. At the end, oxpetsc warns about options that were never read and
-suggests the closest known one; `-options_left false` turns the warning off. The crate
+suggests the closest known one; `-options_left false` turns the warning off. `-device
+(host|separate|cuda)` chooses where vectors and matrices live. The crate
 documentation of `oxpetsc-ksp`, `oxpetsc-snes`, and `oxpetsc-dm` lists their options.
 
 ## Solving a linear system

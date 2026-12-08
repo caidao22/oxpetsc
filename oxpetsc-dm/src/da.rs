@@ -1,8 +1,8 @@
 //! Distributed structured grids (PETSc's `DMDA`) in one, two, and three dimensions.
 
-use oxpetsc_core::{Comm, GlobalIndex, Options, Result, Scalar, ensure, log_event};
+use oxpetsc_core::{Comm, GlobalIndex, MemSpace, Options, Result, Scalar, ensure, log_event};
 use oxpetsc_mat::{CsrMat, MatBuilder};
-use oxpetsc_vec::{Layout, MemSpace, Sf, Vector};
+use oxpetsc_vec::{Layout, Sf, Vector};
 use std::fmt::Debug;
 use std::ops::{Index, IndexMut};
 use std::sync::Arc;
@@ -159,7 +159,6 @@ pub struct DaBuilder {
     procs: Vec<Option<usize>>,
     // The number of refinements and the factor in each direction, applied by `build`.
     refine: (usize, [GlobalIndex; 3]),
-    space: MemSpace,
 }
 
 impl DaBuilder {
@@ -174,7 +173,6 @@ impl DaBuilder {
             stencil: Stencil::Star,
             procs: vec![None; dim],
             refine: (0, [2; 3]),
-            space: MemSpace::Host,
         }
     }
 
@@ -224,12 +222,6 @@ impl DaBuilder {
         self
     }
 
-    /// Sets the memory space of the grid's vectors and matrices.
-    pub fn mem_space(mut self, space: MemSpace) -> Self {
-        self.space = space;
-        self
-    }
-
     /// Refines the grid `times` times when it is built. Each refinement turns `m` points into `r
     /// (m - 1) + 1`, or `r m` in a periodic direction, with the factor `r` of each direction.
     pub fn refine(mut self, times: usize, factors: [GlobalIndex; 3]) -> Self {
@@ -271,7 +263,6 @@ impl DaBuilder {
             ensure!(factors[d] >= 1, Options, "-{key} must be at least 1");
         }
         self.refine = (times, factors);
-        self.space = MemSpace::read(options, self.space)?;
         Ok(self)
     }
 
@@ -366,7 +357,7 @@ impl DaBuilder {
             zs,
             ze,
         };
-        let layout = Layout::from_local(&self.comm, owned.len() * self.dof)?.in_space(self.space);
+        let layout = Layout::from_local(&self.comm, owned.len() * self.dof)?;
         let (periods, five_point) = color_periods(dim, sizes, boundary, self.width, self.stencil);
         let mut da = Da {
             comm: self.comm,

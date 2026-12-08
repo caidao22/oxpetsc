@@ -1,7 +1,7 @@
 //! Reductions combined into one all-reduce (PETSc's `VecDotBegin()`, `VecNormBegin()`, and
 //! `VecDotEnd()`).
 
-use crate::vector::{dots, flops, sum_sqr};
+use crate::vector::flops;
 use crate::{Layout, NormType, Vector};
 use oxpetsc_core::{ReduceOp, Result, Scalar, ensure, log_event};
 use std::sync::Arc;
@@ -85,9 +85,8 @@ impl<T: Scalar> Reductions<T> {
         self.check(x)?;
         self.check(y)?;
         let _e = log_event!("VecReduceArith");
-        let [local] = dots(x.cpu()?, [y.cpu()?]);
-        flops((2 * x.cpu()?.len()).saturating_sub(1));
-        self.sums.push(local);
+        flops((2 * x.layout().local_size()).saturating_sub(1));
+        self.sums.push(x.local_dot(y)?);
         Ok(PendingDot(self.sums.len() - 1))
     }
 
@@ -100,21 +99,14 @@ impl<T: Scalar> Reductions<T> {
     pub fn norm(&mut self, x: &Vector<T>, kind: NormType) -> Result<PendingNorm> {
         self.check(x)?;
         let _e = log_event!("VecReduceArith");
-        let data = x.cpu()?;
+        let local = x.local_norm(kind)?;
         let index = match kind {
-            NormType::One => {
-                let local: T::Real = data.iter().map(|v| v.abs()).sum();
-                flops(data.len());
+            NormType::One | NormType::Two => {
                 self.sums.push(T::from_real(local));
                 self.sums.len() - 1
             }
-            NormType::Two => {
-                flops(2 * data.len());
-                self.sums.push(T::from_real(sum_sqr(data)));
-                self.sums.len() - 1
-            }
             NormType::Infinity => {
-                self.maxes.push(crate::vector::max_abs(data));
+                self.maxes.push(local);
                 self.maxes.len() - 1
             }
         };

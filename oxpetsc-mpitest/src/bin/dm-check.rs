@@ -2,8 +2,8 @@
 //! differentiation, and Newton's method. Run it with any number of processes.
 
 use oxpetsc::{
-    AdJacobian, AdProduct, Boundary, CsrMat, Da, DaBuilder, Env, FdColoring, FdStep, GhostedView,
-    GlobalIndex, Jacobian, MemSpace, Patch, PointFunction, Result, Scalar, Snes,
+    AdJacobian, AdProduct, Boundary, CsrMat, Da, DaBuilder, Device, Env, FdColoring, FdStep,
+    GhostedView, GlobalIndex, Jacobian, MemSpace, Patch, PointFunction, Result, Scalar, Snes,
     SnesConvergedReason, Stencil, Vector,
 };
 
@@ -187,9 +187,8 @@ fn main() -> Result<()> {
     // Each Jacobian, with data in host memory and in separate memory, where host access would
     // panic: the solvers need no host copies.
     let mut its = Vec::new();
-    let separate = DaBuilder::new_2d(world, 17, 13)
-        .mem_space(MemSpace::Separate)
-        .build()?;
+    let separate =
+        DaBuilder::new_2d(&world.with_device(Device::new(MemSpace::Separate)?), 17, 13).build()?;
     let kinds = ["wp", "ds", "exact", "ad", "mf", "product"];
     for (kind, da) in kinds.iter().flat_map(|k| [(*k, &da), (*k, &separate)]) {
         let mut x = da.global_vector::<f64>();

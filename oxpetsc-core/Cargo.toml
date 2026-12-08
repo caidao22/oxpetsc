@@ -10,11 +10,13 @@ publish.workspace = true
 [features]
 default = ["mpi"]
 mpi = ["dep:mpi-sys"]
+cuda = ["dep:cudarc"]
 local-index-64 = []
 
 [dependencies]
 mpi-sys = { workspace = true, optional = true }
 num-complex.workspace = true
+cudarc = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -39,8 +39,11 @@ published.
 
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
+make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
 make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (144), ex19 (153), ex14 (90), ex78 (30) against C PETSc
+make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 on the GPU (108) against C PETSc's CUDA build
 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19); C_OPTS adds options to the C runs only
+GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing; GPU_TIME=1 adds -log_view_gpu_time
 cargo test -p oxpetsc-ksp                                      # one crate
 ```
 
@@ -59,10 +62,16 @@ selects the launcher.
   temporaries per layout, and pointwise residuals with per-point AD Jacobians and AD products.
   User GPU kernels are stable Rust compiled to PTX (design decision 7). The device belongs to
   the `Comm`, not to individual objects (decision 8).
+- G2 is done: the device on `Comm`, and vectors, matrix products, the star forest, and
+  Jacobi in CUDA memory (`-device cuda`, `cuda` feature). ex2 runs its Krylov solvers on the GPU
+  with the host's iteration counts and matches C PETSc's CUDA build in 108 configurations.
+  KSPSolve takes 0.82 to 0.94 of C's time. Products use cuSPARSE, or the CPU's order with
+  `-device_mat_mult cpu_order`. VecMDot (1.09 to 1.32) is slower than C's. NCCL reductions
+  and GPU-aware MPI are left for a machine with several GPUs.
 - Known gaps: VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
   vector width). The ex2 matrix product is up to 7 percent slower on 2 and 4 processes. In ex19,
   the ILU(0) factorization is 2.5 times slower and the function evaluation 1.4 to 1.8 times
   slower, under 4 percent of the time together.
 - Not done: null spaces, the manual, and `CHANGELOG.md` (design section 12).
-- Next: G2, the CUDA backend (design section 15), then M3 (time integrators with adjoints,
-  GAMG or hypre, MUMPS).
+- Next: M3 (time integrators with adjoints, GAMG or hypre, MUMPS), or step 3 of design
+  section 15 (residuals, AD, and assembly on the device).

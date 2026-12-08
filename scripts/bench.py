@@ -8,6 +8,11 @@ target/petsc-bench. Reports the best of REPEAT runs of each configuration. Times
 over processes. C_OPTS adds options to the C runs only, for example "-vec_mdot_use_gemv 0".
 Options after "|" in a configuration go to oxpetsc only, for example ex19's AD Jacobian.
 BLAS runs single-threaded, so it does not oversubscribe the MPI processes.
+
+With GPU=1, both run on the GPU: C with -vec_type cuda -mat_type aijcusparse, oxpetsc with
+-device cuda, on PROCS processes (default 1). GPU kernels run asynchronously, so only the totals
+are meaningful; GPU_TIME=1 adds -log_view_gpu_time to both, which times each kernel and makes the
+event times meaningful at some cost.
 """
 
 import os
@@ -17,7 +22,9 @@ import sys
 
 REPEAT = int(os.environ.get("REPEAT", "3"))
 C_OPTS = os.environ.get("C_OPTS", "").split()
-PROCS = [1, 2, 4]
+GPU = os.environ.get("GPU") == "1"
+PROCS = [int(p) for p in os.environ.get("PROCS", "1" if GPU else "1 2 4").split()]
+GPU_TIME = ["-log_view_gpu_time"] if os.environ.get("GPU_TIME") == "1" else []
 # For each example: the C source, the events to report, the configurations, the grids as a name
 # and options, and the pattern of the iteration count in the output.
 EXAMPLES = {
@@ -31,6 +38,14 @@ EXAMPLES = {
         ],
         "grids": [("300x300", "-m 300 -n 300"), ("1000x1000", "-m 1000 -n 1000 -ksp_max_it 300")],
         "iterations": r"iterations (\d+)",
+        # The configurations and grids on the GPU, where ILU does not run.
+        "gpu_configs": [
+            ("cg+jacobi", "-ksp_type cg -pc_type jacobi"),
+            ("gmres+jac", "-pc_type jacobi"),
+            ("gmres+none", "-pc_type none"),
+        ],
+        "gpu_grids": [("1000x1000", "-m 1000 -n 1000 -ksp_max_it 300"),
+                      ("2000x2000", "-m 2000 -n 2000 -ksp_max_it 300")],
     },
     "ex19": {
         "source": "src/snes/tutorials/ex19.c",
@@ -58,7 +73,8 @@ def parse_c(out, events):
     times = {}
     for line in out.splitlines():
         f = line.split()
-        if len(f) > 4 and f[0] in events and re.fullmatch(r"\d+", f[1]):
+        # GPU events show n/a for their time without -log_view_gpu_time.
+        if len(f) > 4 and f[0] in events and re.fullmatch(r"\d+", f[1]) and f[3] != "n/a":
             times[f[0]] = float(f[3])
         if line.startswith("Time (sec):"):
             times["total"] = float(f[2])
@@ -69,7 +85,7 @@ def parse_ox(out, events):
     times = {}
     for line in out.splitlines():
         f = line.split()
-        if len(f) == 6 and f[0] in events:
+        if len(f) in (6, 12) and f[0] in events:
             times[f[0]] = float(f[2])
         m = re.match(r"oxpetsc performance summary: \d+ processes, (\S+) s", line)
         if m:
@@ -107,7 +123,14 @@ def main():
     run([cc, *cflags, f"-I{petsc_dir}/include", f"-I{prefix}/include",
          os.path.join(petsc_dir, ex["source"]), "-o", c_ex, f"-L{prefix}/lib",
          f"-Wl,-rpath,{prefix}/lib", "-lpetsc", "-lm"])
-    subprocess.run(["cargo", "build", "-q", "--release", "--example", name], cwd=root, check=True)
+    features = ["--features", "oxpetsc/cuda"] if GPU else []
+    subprocess.run(["cargo", "build", "-q", "--release", "--example", name, *features], cwd=root,
+                   check=True)
+    if GPU and "gpu_configs" not in ex:
+        sys.exit(f"{name} has no GPU configurations")
+    configs, grids = (ex["gpu_configs"], ex["gpu_grids"]) if GPU else (ex["configs"], ex["grids"])
+    c_gpu = ["-vec_type", "cuda", "-mat_type", "aijcusparse", *GPU_TIME] if GPU else []
+    ox_gpu = ["-device", "cuda", *GPU_TIME] if GPU else []
     ox_ex = os.path.join(root, "target/release/examples", name)
 
     def parse_c_ex(out):
@@ -121,14 +144,14 @@ def main():
           "  ".join(f"{c:>17}" for c in cols))
     print(f"{'':>30}" + "  ".join(f"{'C / ox / ox:C':>17}" for _ in cols))
     for np in PROCS:
-        for grid, grid_opts in ex["grids"]:
-            for config, opts in ex["configs"]:
+        for grid, grid_opts in grids:
+            for config, opts in configs:
                 common, _, ox_only = opts.partition("|")
                 args = [*grid_opts.split(), *common.split(), "-log_view"]
-                ic, c = best([mpiexec, "-n", str(np), c_ex, *args, *C_OPTS], parse_c_ex,
+                ic, c = best([mpiexec, "-n", str(np), c_ex, *args, *c_gpu, *C_OPTS], parse_c_ex,
                              ex["iterations"])
-                io, o = best([mpiexec, "-n", str(np), ox_ex, *args, *ox_only.split()], parse_ox_ex,
-                             ex["iterations"])
+                io, o = best([mpiexec, "-n", str(np), ox_ex, *args, *ox_gpu, *ox_only.split()],
+                             parse_ox_ex, ex["iterations"])
                 its = str(ic) if ic == io else f"{ic}/{io}"
                 cells = []
                 for k in cols:

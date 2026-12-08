@@ -1,21 +1,33 @@
 # Usage: make check
 #   Checks formatting, lints, documentation, and tests, with MPI and without (--no-default-features).
+# Usage: make check-cuda
+#   Runs the tests that need a CUDA GPU. NVRTC must be on LD_LIBRARY_PATH.
 # Usage: make compare PETSC_DIR=... PETSC_ARCH=...
 #   Compares the examples ex2, ex19, ex14, and ex78 with their PETSc originals over solver configurations
 #   and process counts.
+# Usage: make compare-cuda PETSC_DIR=... PETSC_ARCH=...
+#   Compares ex2 on the GPU with PETSc's CUDA build (-vec_type cuda -mat_type aijcusparse).
 
-.PHONY: check compare
+.PHONY: check check-cuda compare compare-cuda
 
 check:
 	cargo fmt --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy --workspace --all-targets --no-default-features -- -D warnings
-	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+	cargo clippy --workspace --all-targets --features oxpetsc-mpitest/cuda -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --features oxpetsc-mpitest/cuda
 	cargo test --workspace
 	cargo test --workspace --no-default-features
+
+check-cuda:
+	cargo test -p oxpetsc-vec --features cuda
+	cargo test -p oxpetsc-mpitest --features cuda gpu_check
 
 compare:
 	scripts/compare-ex2.sh
 	scripts/compare-snes.py ex19
 	scripts/compare-snes.py ex14
 	scripts/compare-snes.py ex78
+
+compare-cuda:
+	GPU=1 scripts/compare-ex2.sh

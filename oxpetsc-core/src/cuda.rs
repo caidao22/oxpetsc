@@ -1,0 +1,358 @@
+//! CUDA devices: a context, its one stream, and kernels compiled at run time.
+
+use crate::{Error, ErrorKind, Result};
+use cudarc::driver::{
+    CudaContext, CudaEvent, CudaFunction, CudaModule, CudaStream, DriverError, sys,
+};
+use cudarc::nvrtc::{CompileOptions, Ptx, compile_ptx_with_opts};
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// A CUDA device as oxpetsc uses it: one context and one stream, so stream order alone orders
+/// every kernel, copy, and free. Kernels come from CUDA C compiled with NVRTC on first use.
+pub struct Cuda {
+    // The cuSPARSE handle, made on first use. Declared first, so it is destroyed before the
+    // stream and context it uses.
+    cusparse: Mutex<Option<Cusparse>>,
+    ctx: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
+    arch: String,
+    modules: Mutex<HashMap<&'static str, Arc<CudaModule>>>,
+    functions: Mutex<HashMap<&'static str, HashMap<String, CudaFunction>>>,
+    // Start and end events for timing kernels, made on first use.
+    timer: Mutex<Option<[CudaEvent; 2]>>,
+}
+
+impl fmt::Debug for Cuda {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cuda")
+            .field("ordinal", &self.ctx.ordinal())
+            .field("arch", &self.arch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Cuda {
+    /// The number of CUDA devices.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if the CUDA driver cannot be loaded or fails.
+    pub fn device_count() -> Result<usize> {
+        // SAFETY: loading the library runs only its own initializers.
+        let present = unsafe { cudarc::driver::sys::is_culib_present() };
+        crate::ensure!(
+            present,
+            Device,
+            "the CUDA driver library (libcuda) cannot be loaded"
+        );
+        let n = CudaContext::device_count().map_err(device_error)?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    /// Opens device `ordinal` and checks that NVRTC can compile for it.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if the CUDA driver or NVRTC cannot be loaded, or the device does not exist.
+    #[track_caller]
+    pub fn new(ordinal: usize) -> Result<Arc<Cuda>> {
+        let count = Cuda::device_count()?;
+        crate::ensure!(
+            ordinal < count,
+            Device,
+            "CUDA device {ordinal} does not exist; there are {count}"
+        );
+        // SAFETY: as in `device_count`.
+        let nvrtc = unsafe { cudarc::nvrtc::sys::is_culib_present() };
+        crate::ensure!(
+            nvrtc,
+            Device,
+            "NVRTC (libnvrtc) cannot be loaded; add the CUDA lib64 directory to LD_LIBRARY_PATH"
+        );
+        let ctx = CudaContext::new(ordinal).map_err(device_error)?;
+        // SAFETY: all work on this context goes through the one stream below, so stream order
+        // already orders every use and free of a buffer, which is what event tracking ensures.
+        unsafe { ctx.disable_event_tracking() };
+        let stream = ctx.new_stream().map_err(device_error)?;
+        let (major, minor) = ctx.compute_capability().map_err(device_error)?;
+        let cuda = Cuda {
+            cusparse: Mutex::default(),
+            ctx,
+            stream,
+            arch: format!("sm_{major}{minor}"),
+            modules: Mutex::default(),
+            functions: Mutex::default(),
+            timer: Mutex::default(),
+        };
+        cuda.function(
+            "oxpetsc_probe",
+            "extern \"C\" __global__ void probe() {}",
+            "probe",
+        )?;
+        Ok(Arc::new(cuda))
+    }
+
+    /// The device ordinal.
+    pub fn ordinal(&self) -> usize {
+        self.ctx.ordinal()
+    }
+
+    /// The device's UUID, which names the physical GPU across processes.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if the driver fails.
+    #[track_caller]
+    pub fn uuid(&self) -> Result<[u8; 16]> {
+        let uuid = self.ctx.uuid().map_err(device_error)?;
+        Ok(uuid.bytes.map(|b| b as u8))
+    }
+
+    /// Whether an MPS control daemon appears to run on this node, judged by its pipe in
+    /// `CUDA_MPS_PIPE_DIRECTORY` or `/tmp/nvidia-mps`. With MPS, processes that share a GPU run
+    /// their kernels concurrently instead of taking turns.
+    pub fn mps_running() -> bool {
+        let dir = std::env::var_os("CUDA_MPS_PIPE_DIRECTORY")
+            .map_or_else(|| "/tmp/nvidia-mps".into(), std::path::PathBuf::from);
+        dir.join("control").exists()
+    }
+
+    /// The stream that all work on the device goes through.
+    pub fn stream(&self) -> &Arc<CudaStream> {
+        &self.stream
+    }
+
+    /// The kernel `name` from the CUDA C `source` of module `module`, compiled for this device on
+    /// first use without contracting multiplies and adds, so results round as on the CPU.
+    ///
+    /// Compiled modules are kept on disk (see [`cache_dir`]), since NVRTC takes most of a second
+    /// for the vector kernels.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if NVRTC or the driver rejects the module or it has no such kernel.
+    #[track_caller]
+    pub fn function(&self, module: &'static str, source: &str, name: &str) -> Result<CudaFunction> {
+        let mut functions = self.functions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = functions.get(module).and_then(|m| m.get(name)) {
+            return Ok(f.clone());
+        }
+        let m = {
+            let mut modules = self.modules.lock().unwrap_or_else(|e| e.into_inner());
+            match modules.get(module) {
+                Some(m) => m.clone(),
+                None => {
+                    let m = self.load(module, source)?;
+                    modules.insert(module, m.clone());
+                    m
+                }
+            }
+        };
+        let f = m.load_function(name).map_err(device_error)?;
+        functions
+            .entry(module)
+            .or_default()
+            .insert(name.to_owned(), f.clone());
+        Ok(f)
+    }
+
+    /// Runs `f` with the device's cuSPARSE handle, which is made on first use, works on the
+    /// device's stream, and is shared by all users in the process. `f` holds a lock on it, since
+    /// a handle may not be used by two threads at once.
+    ///
+    /// # Errors
+    ///
+    /// - `Device` if cuSPARSE cannot be loaded or fails to start.
+    /// - The error of `f`.
+    #[track_caller]
+    pub fn with_cusparse<R>(
+        &self,
+        f: impl FnOnce(cudarc::cusparse::sys::cusparseHandle_t) -> Result<R>,
+    ) -> Result<R> {
+        let mut slot = self.cusparse.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(Cusparse::new(&self.stream)?);
+        }
+        f(slot.as_ref().expect("made above").0)
+    }
+
+    /// Runs `launch`, which queues work on the stream. With [`log::gpu_timing`](crate::log::gpu_timing)
+    /// on, also waits for the work and adds its GPU time to the log.
+    ///
+    /// # Errors
+    ///
+    /// The error of `launch`, or of the timing events.
+    pub fn timed<R>(
+        &self,
+        launch: impl FnOnce() -> std::result::Result<R, DriverError>,
+    ) -> std::result::Result<R, DriverError> {
+        if !crate::log::gpu_timing() {
+            return launch();
+        }
+        let mut timer = self.timer.lock().unwrap_or_else(|e| e.into_inner());
+        if timer.is_none() {
+            let event = || {
+                self.ctx
+                    .new_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))
+            };
+            *timer = Some([event()?, event()?]);
+        }
+        let [start, end] = timer.as_ref().expect("made above");
+        start.record(&self.stream)?;
+        let r = launch()?;
+        end.record(&self.stream)?;
+        let ms = start.elapsed_ms(end)?;
+        crate::log::add_gpu_time(f64::from(ms) / 1e3);
+        Ok(r)
+    }
+
+    /// Loads module `module` from the disk cache, or compiles `source` and caches it.
+    #[track_caller]
+    fn load(&self, module: &str, source: &str) -> Result<Arc<CudaModule>> {
+        let arch = format!("--gpu-architecture={}", self.arch);
+        let key = [source, "--fmad=false", &arch, &nvrtc_version()];
+        let path = cache_dir().map(|d| d.join(format!("{module}-{}.ptx", hash_hex(&key))));
+        if let Some(src) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+            if let Ok(m) = self.ctx.load_module(Ptx::from_src(src)) {
+                return Ok(m);
+            }
+        }
+        let options = CompileOptions {
+            fmad: Some(false),
+            options: vec![arch],
+            ..Default::default()
+        };
+        let ptx = compile_ptx_with_opts(source, options).map_err(|e| {
+            Error::new(
+                ErrorKind::Device,
+                format!("NVRTC failed on {module}: {e:?}"),
+            )
+        })?;
+        if let Some(p) = path {
+            store(&p, &ptx.to_src());
+        }
+        self.ctx.load_module(ptx).map_err(device_error)
+    }
+
+    /// Records the error of an operation that cannot return one. [`Cuda::check`] reports it.
+    pub fn record<T>(&self, result: std::result::Result<T, DriverError>) {
+        self.ctx.record_err(result);
+    }
+
+    /// Reports an error recorded by [`Cuda::record`] or by the driver since the last check.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if an error was recorded.
+    #[track_caller]
+    pub fn check(&self) -> Result<()> {
+        self.ctx.check_err().map_err(device_error)
+    }
+
+    /// Converts a driver result, after reporting any recorded error first.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if an error was recorded or `result` is an error.
+    #[track_caller]
+    pub fn result<T>(&self, result: std::result::Result<T, DriverError>) -> Result<T> {
+        self.check()?;
+        result.map_err(device_error)
+    }
+}
+
+/// A cuSPARSE handle bound to a stream.
+struct Cusparse(cudarc::cusparse::sys::cusparseHandle_t);
+
+// SAFETY: the handle is used by one thread at a time, under the mutex of its `Cuda`.
+unsafe impl Send for Cusparse {}
+
+impl Cusparse {
+    #[track_caller]
+    fn new(stream: &CudaStream) -> Result<Cusparse> {
+        use cudarc::cusparse::{result, sys as cs};
+        // SAFETY: loading the library runs only its own initializers.
+        let present = unsafe { cs::is_culib_present() };
+        crate::ensure!(
+            present,
+            Device,
+            "cuSPARSE (libcusparse) cannot be loaded; add the CUDA lib64 directory to \
+             LD_LIBRARY_PATH, or use -device_mat_mult cpu_order"
+        );
+        let handle = result::create()
+            .map_err(|e| Error::new(ErrorKind::Device, format!("cuSPARSE: {:?}", e.0)))?;
+        let handle = Cusparse(handle);
+        // SAFETY: the handle is live, and the stream outlives it, since `Cuda` drops the handle
+        // first.
+        unsafe { cs::cusparseSetStream(handle.0, stream.cu_stream() as cs::cudaStream_t) }
+            .result()
+            .map_err(|e| Error::new(ErrorKind::Device, format!("cuSPARSE: {:?}", e.0)))?;
+        Ok(handle)
+    }
+}
+
+impl Drop for Cusparse {
+    fn drop(&mut self) {
+        // SAFETY: the handle is live and dropped once.
+        let _ = unsafe { cudarc::cusparse::result::destroy(self.0) };
+    }
+}
+
+/// The directory of compiled kernels: `OXPETSC_CACHE_DIR`, else `oxpetsc` in `XDG_CACHE_HOME` or
+/// `~/.cache`. An empty `OXPETSC_CACHE_DIR` turns the cache off.
+pub fn cache_dir() -> Option<PathBuf> {
+    let base = match std::env::var_os("OXPETSC_CACHE_DIR") {
+        Some(d) if d.is_empty() => return None,
+        Some(d) => PathBuf::from(d),
+        None => std::env::var_os("XDG_CACHE_HOME")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?
+            .join("oxpetsc"),
+    };
+    Some(base.join("cuda"))
+}
+
+/// Writes `text` to `path` through a temporary file, so processes that compile the same module
+/// at once never read a partial file. Failures leave the cache without the entry.
+fn store(path: &std::path::Path, text: &str) {
+    let Some(dir) = path.parent() else { return };
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let ok = std::fs::create_dir_all(dir).is_ok() && std::fs::write(&tmp, text).is_ok();
+    if !ok || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// The NVRTC version, which changes the code it generates.
+fn nvrtc_version() -> String {
+    let (mut major, mut minor) = (0, 0);
+    // SAFETY: the library was checked to load in `Cuda::new`; the call writes two integers.
+    unsafe { cudarc::nvrtc::sys::nvrtcVersion(&mut major, &mut minor) };
+    format!("nvrtc {major}.{minor}")
+}
+
+/// A 128-bit FNV-1a hash of the parts, in hexadecimal.
+fn hash_hex(parts: &[&str]) -> String {
+    let hash = |seed: u64| {
+        parts
+            .iter()
+            .flat_map(|p| p.bytes().chain([0]))
+            .fold(seed, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            })
+    };
+    format!(
+        "{:016x}{:016x}",
+        hash(0xcbf2_9ce4_8422_2325),
+        hash(0x8422_2325_cbf2_9ce4)
+    )
+}
+
+#[track_caller]
+fn device_error(e: DriverError) -> Error {
+    Error::new(ErrorKind::Device, format!("CUDA driver: {e}"))
+}

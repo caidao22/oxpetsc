@@ -10,10 +10,15 @@ publish = false
 [features]
 default = ["mpi"]
 mpi = ["oxpetsc/mpi"]
+cuda = ["oxpetsc/cuda"]
 
 [dependencies]
 oxpetsc.workspace = true
 num-complex.workspace = true
+
+[[bin]]
+name = "gpu-check"
+required-features = ["cuda"]
 
 [lints]
 workspace = true

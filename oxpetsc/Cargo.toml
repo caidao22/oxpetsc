@@ -17,6 +17,7 @@ mpi = [
     "oxpetsc-dm/mpi",
     "oxpetsc-snes/mpi",
 ]
+cuda = ["oxpetsc-core/cuda", "oxpetsc-vec/cuda", "oxpetsc-mat/cuda"]
 
 [dependencies]
 oxpetsc-core.workspace = true

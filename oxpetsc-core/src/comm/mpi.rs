@@ -282,6 +282,19 @@ impl MpiComm {
         }
         Self::own(&self.env, raw).map(Some)
     }
+
+    /// The name of this process's host, from `MPI_Get_processor_name`.
+    #[track_caller]
+    pub(crate) fn processor_name(&self) -> Result<Vec<u8>> {
+        let mut name = vec![0 as std::os::raw::c_char; ffi::MPI_MAX_PROCESSOR_NAME as usize + 1];
+        let mut len: c_int = 0;
+        // SAFETY: name holds MPI_MAX_PROCESSOR_NAME characters and len receives the length.
+        self.env.call("MPI_Get_processor_name", || unsafe {
+            ffi::MPI_Get_processor_name(name.as_mut_ptr(), &mut len)
+        })?;
+        name.truncate(usize::try_from(len).unwrap_or(0));
+        Ok(name.into_iter().map(|c| c as u8).collect())
+    }
 }
 
 impl Drop for MpiComm {

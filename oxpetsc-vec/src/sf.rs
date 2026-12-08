@@ -3,6 +3,13 @@
 use crate::Layout;
 use oxpetsc_core::{Comm, CommData, Exchange, GlobalIndex, LocalIndex, Result, ensure, log_event};
 use std::collections::BTreeMap;
+#[cfg(feature = "cuda")]
+use {
+    crate::Vector,
+    crate::cuda::{DeviceArray, KernelArg, launch_vector_kernel, vector_kernel_name},
+    oxpetsc_core::{Scalar, cuda::Cuda},
+    std::sync::{Arc, OnceLock},
+};
 
 /// A communication pattern from roots, the values a process owns, to leaves, copies of roots
 /// that may live on other processes.
@@ -22,6 +29,17 @@ pub struct Sf {
     recv_ranks: Vec<usize>,
     recv_offsets: Vec<usize>,
     recv_leaves: Vec<usize>,
+    #[cfg(feature = "cuda")]
+    device: OnceLock<DeviceIndices>,
+}
+
+/// The index arrays of a star forest in CUDA memory.
+#[cfg(feature = "cuda")]
+#[derive(Debug)]
+struct DeviceIndices {
+    send_roots: DeviceArray<usize>,
+    // None if the received values fill the leaves in order.
+    recv_leaves: Option<DeviceArray<usize>>,
 }
 
 impl Sf {
@@ -96,6 +114,8 @@ impl Sf {
             recv_ranks,
             recv_offsets,
             recv_leaves,
+            #[cfg(feature = "cuda")]
+            device: OnceLock::new(),
         })
     }
 
@@ -135,15 +155,9 @@ impl Sf {
                 (r, ids.iter().map(|&i| roots[i]).collect())
             })
             .collect();
-        let recvs: Vec<(usize, usize)> = self
-            .recv_ranks
-            .iter()
-            .enumerate()
-            .map(|(k, &r)| (r, self.recv_offsets[k + 1] - self.recv_offsets[k]))
-            .collect();
         Ok(SfBcast {
             sf: self,
-            exchange: self.comm.exchange(sends, &recvs)?,
+            exchange: self.comm.exchange(sends, &self.recv_specs())?,
         })
     }
 
@@ -156,6 +170,208 @@ impl Sf {
     #[track_caller]
     pub fn bcast<T: CommData>(&self, roots: &[T], leaves: &mut [T]) -> Result<()> {
         self.bcast_begin(roots)?.end(leaves)
+    }
+
+    /// The receive counts by process, for `Comm::exchange`.
+    fn recv_specs(&self) -> Vec<(usize, usize)> {
+        self.recv_ranks
+            .iter()
+            .enumerate()
+            .map(|(k, &r)| (r, self.recv_offsets[k + 1] - self.recv_offsets[k]))
+            .collect()
+    }
+
+    /// The index arrays in CUDA memory, uploaded on first use.
+    #[cfg(feature = "cuda")]
+    fn device_indices(&self, cuda: &Arc<Cuda>) -> Result<&DeviceIndices> {
+        if let Some(d) = self.device.get() {
+            return Ok(d);
+        }
+        let in_order = self.recv_leaves.iter().enumerate().all(|(k, &l)| k == l)
+            && self.recv_leaves.len() == self.nleaves;
+        let d = DeviceIndices {
+            send_roots: DeviceArray::from_host(cuda, &self.send_roots)?,
+            recv_leaves: if in_order {
+                None
+            } else {
+                Some(DeviceArray::from_host(cuda, &self.recv_leaves)?)
+            },
+        };
+        Ok(self.device.get_or_init(|| d))
+    }
+
+    /// Starts copying root values in CUDA memory to leaves in CUDA memory. Collective. The roots
+    /// are packed on the device and sent through host memory, so they can change before
+    /// [`SfDeviceBcast::end`].
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `roots` does not hold one value per root.
+    /// - `Unsupported` if `roots` is not in CUDA memory or `T` has no CUDA kernels.
+    /// - `Device` if a copy or kernel fails.
+    /// - `Comm` if the communication library fails.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    pub fn bcast_device_begin<'a, T: Scalar>(
+        &'a self,
+        roots: &Vector<T>,
+        buffers: &'a mut SfDeviceBuffers<T>,
+    ) -> Result<SfDeviceBcast<'a, T>> {
+        ensure!(
+            roots.layout().local_size() == self.nroots,
+            Incompatible,
+            "{} root values for {} roots",
+            roots.layout().local_size(),
+            self.nroots
+        );
+        let (Some(cuda), Some(src), Some(gather)) = (
+            roots.comm().device().cuda(),
+            roots.device_ptr(),
+            vector_kernel_name::<T>("gather"),
+        ) else {
+            oxpetsc_core::bail!(Unsupported, "a device broadcast needs roots in CUDA memory");
+        };
+        let _e = log_event!("SFBcastBegin");
+        let idx = self.device_indices(cuda)?;
+        let n = self.send_roots.len();
+        let packed = SfDeviceBuffers::sized(&mut buffers.packed, cuda, n)?;
+        // SAFETY: gather_S(x, idx, n, out) reads x at the n roots of send_roots, which are below
+        // nroots, the length of the roots, and writes the n entries of packed.
+        unsafe {
+            launch_vector_kernel(
+                cuda,
+                &gather,
+                n,
+                &[
+                    KernelArg::U64(src),
+                    KernelArg::U64(idx.send_roots.ptr()),
+                    KernelArg::U64(n as u64),
+                    KernelArg::U64(packed.ptr()),
+                ],
+            )?;
+        }
+        buffers.host.resize(n, T::zero());
+        // Without sends, skip the copy, which waits for the stream.
+        if n > 0 {
+            packed.copy_to_host(&mut buffers.host)?;
+        }
+        let sends = self
+            .send_ranks
+            .iter()
+            .enumerate()
+            .map(|(k, &r)| {
+                (
+                    r,
+                    buffers.host[self.send_offsets[k]..self.send_offsets[k + 1]].to_vec(),
+                )
+            })
+            .collect();
+        Ok(SfDeviceBcast {
+            sf: self,
+            cuda: cuda.clone(),
+            exchange: self.comm.exchange(sends, &self.recv_specs())?,
+            buffers,
+        })
+    }
+}
+
+/// Buffers that [`Sf::bcast_device_begin`] reuses from call to call.
+#[cfg(feature = "cuda")]
+#[derive(Debug)]
+pub struct SfDeviceBuffers<T> {
+    packed: Option<DeviceArray<T>>,
+    unpacked: Option<DeviceArray<T>>,
+    host: Vec<T>,
+}
+
+#[cfg(feature = "cuda")]
+impl<T> Default for SfDeviceBuffers<T> {
+    fn default() -> Self {
+        SfDeviceBuffers {
+            packed: None,
+            unpacked: None,
+            host: Vec::new(),
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl<T: Scalar> SfDeviceBuffers<T> {
+    /// A device array of `n` entries, reusing `slot` when it has that length.
+    fn sized<'a>(
+        slot: &'a mut Option<DeviceArray<T>>,
+        cuda: &Arc<Cuda>,
+        n: usize,
+    ) -> Result<&'a mut DeviceArray<T>> {
+        if slot.as_ref().is_none_or(|a| a.len() != n) {
+            *slot = Some(DeviceArray::zeros(cuda, n)?);
+        }
+        Ok(slot.as_mut().expect("set above"))
+    }
+}
+
+/// A [`Sf::bcast_device_begin`] in progress.
+#[cfg(feature = "cuda")]
+#[must_use = "the leaves are filled in SfDeviceBcast::end()"]
+pub struct SfDeviceBcast<'a, T: Scalar> {
+    sf: &'a Sf,
+    cuda: Arc<Cuda>,
+    exchange: Exchange<T>,
+    buffers: &'a mut SfDeviceBuffers<T>,
+}
+
+#[cfg(feature = "cuda")]
+impl<T: Scalar> SfDeviceBcast<'_, T> {
+    /// Waits for the messages and fills the leaves in CUDA memory.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `leaves` does not hold one value per leaf.
+    /// - `Device` if a copy or kernel fails.
+    /// - `Comm` if the communication library fails.
+    #[track_caller]
+    pub fn end(self, leaves: &mut DeviceArray<T>) -> Result<()> {
+        let sf = self.sf;
+        ensure!(
+            leaves.len() == sf.nleaves,
+            Incompatible,
+            "{} leaf values for {} leaves",
+            leaves.len(),
+            sf.nleaves
+        );
+        let _e = log_event!("SFBcastEnd");
+        let host = &mut self.buffers.host;
+        host.clear();
+        for data in self.exchange.wait()? {
+            host.extend(data);
+        }
+        let idx = sf.device_indices(&self.cuda)?;
+        let Some(recv_leaves) = &idx.recv_leaves else {
+            return if host.is_empty() {
+                Ok(())
+            } else {
+                leaves.copy_from_host(host)
+            };
+        };
+        let n = host.len();
+        let unpacked = SfDeviceBuffers::sized(&mut self.buffers.unpacked, &self.cuda, n)?;
+        unpacked.copy_from_host(host)?;
+        let scatter = vector_kernel_name::<T>("scatter").expect("the begin checked T");
+        // SAFETY: scatter_S(in, idx, n, out) reads the n entries of unpacked and writes leaves at
+        // the n indices of recv_leaves, which are below nleaves, the length of leaves.
+        unsafe {
+            launch_vector_kernel(
+                &self.cuda,
+                &scatter,
+                n,
+                &[
+                    KernelArg::U64(unpacked.ptr()),
+                    KernelArg::U64(recv_leaves.ptr()),
+                    KernelArg::U64(n as u64),
+                    KernelArg::U64(leaves.ptr()),
+                ],
+            )
+        }
     }
 }
 

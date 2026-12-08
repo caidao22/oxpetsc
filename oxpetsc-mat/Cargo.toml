@@ -10,10 +10,12 @@ publish.workspace = true
 [features]
 default = ["mpi"]
 mpi = ["oxpetsc-core/mpi", "oxpetsc-vec/mpi"]
+cuda = ["oxpetsc-core/cuda", "oxpetsc-vec/cuda", "dep:cudarc"]
 
 [dependencies]
 oxpetsc-core.workspace = true
 oxpetsc-vec.workspace = true
+cudarc = { workspace = true, optional = true }
 
 [lints]
 workspace = true
