@@ -1,81 +1,120 @@
-# oxpetsc
+<p align="center">
+  <img src="docs/img/hero.svg" width="100%" alt="oxpetsc: PETSc's solvers, redesigned in Rust">
+</p>
 
-Scalable solvers for partial differential equations, written in Rust. oxpetsc covers what PETSc
-does and is designed to improve on it: every precision in one build, mixed precision, memory and
-thread safety from the compiler, and run-time composition of solvers from options, as in PETSc.
-It is a redesign, not a port. C PETSc is the reference that oxpetsc is tested against.
+<p align="center">
+  <a href="https://github.com/caidao22/oxpetsc/actions/workflows/check.yml"><img src="https://github.com/caidao22/oxpetsc/actions/workflows/check.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/rust-1.85%2B-ff7a3d?logo=rust" alt="Rust 1.85+">
+  <img src="https://img.shields.io/badge/MPI-1%E2%80%934%20processes%20tested-a78bfa" alt="MPI">
+  <img src="https://img.shields.io/badge/CUDA-optional-2dd4bf?logo=nvidia" alt="CUDA optional">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-BSD--2--Clause-60a5fa" alt="BSD-2-Clause"></a>
+</p>
 
-The design and its decisions are in [`docs/design.md`](docs/design.md). Conventions for code, documentation,
-and commits are in [`docs/conventions.md`](docs/conventions.md).
+**oxpetsc** redesigns [PETSc](https://petsc.org), the toolkit behind many large simulation
+codes, in Rust. It has PETSc's model: distributed vectors and sparse matrices, Krylov solvers and
+preconditioners, Newton's method, structured grids, and solvers composed at run time from
+command-line options. It is not a port or a binding. Where Rust allows a better design, oxpetsc
+takes it, and C PETSc is the reference it is tested and timed against, configuration by
+configuration.
 
-## Status
+> [!NOTE]
+> oxpetsc is young research software. It covers linear and nonlinear solvers on structured
+> grids; time integrators, multigrid, and unstructured meshes are not done yet, and the API will
+> change.
 
-Milestone M2: distributed vectors, the star forest for communication, assembled sparse matrices,
-CG, GMRES, and FGMRES, the Jacobi, ILU(0), and block Jacobi preconditioners, structured grids in
-1, 2, and 3 dimensions with periodic boundaries, Jacobians by finite differences with coloring or
-by automatic differentiation, and Newton's method with line searches or matrix-free, in any scalar
-type. Residuals are given point by point, so they can later run on GPUs. A residual written once
-over `Scalar` also runs on dual numbers, which gives its exact Jacobian and exact matrix-free
-products on stable Rust. Preconditioners can run in single precision inside a double-precision
-solve (`-pc_precision single`). The CUDA backend (G2) runs vectors, matrix products, and Jacobi
-on a GPU (`-device cuda`), and ex2 matches C PETSc's CUDA build in 108 configurations.
+## What you get over C PETSc
 
-`make compare` runs four PETSc tutorials beside their ports on 1, 2, and 4 processes:
+| | C PETSc | oxpetsc |
+| --- | --- | --- |
+| **Scalar types** | one per build, fixed at configure time | `f32`, `f64`, and complex in one build |
+| **Mixed precision** | no general option | a single-precision preconditioner in a double-precision solve: `-pc_precision single` |
+| **Jacobians** | finite differences with coloring, or written by hand | exact, by automatic differentiation of the residual you already wrote: `-jacobian ad` |
+| **Matrix-free products** | finite differences | exact, by automatic differentiation: `-jacobian ad_product` |
+| **CUDA** | chosen at configure time | loaded at run time; the same binary runs on the CPU or the GPU: `-device cuda` |
+| **GPU and CPU results** | differ in rounding | elementwise kernels give the CPU's bits, `-device_mat_mult cpu_order` makes products match too, and reductions repeat exactly from run to run |
+| **Memory and thread safety** | run-time tools: `-malloc_debug`, valgrind | checked by the compiler |
+| **Errors** | an error on one process can leave the others waiting in a collective | raised on one process, reported on all, returned as `Result` |
+| **Misspelled options** | listed as unused at the end | a warning that suggests the closest known name |
 
-- `ex2` (`src/ksp/ksp/tutorials/ex2.c`), a linear solve, matches PETSc in iteration counts and
-  error norms over 144 configurations. The residual histories agree to about 1e-11.
-- `ex19` (`src/snes/tutorials/ex19.c`), the nonlinear driven cavity, matches PETSc in Newton,
-  linear, and line search steps over 108 configurations, matrix-free ones included. The function
-  norms agree to about 1e-7. With its exact Jacobian by AD (`-jacobian ad`), the steps still match
-  C's finite-difference runs in 27 more configurations, and with exact matrix-free products by AD
-  (`-jacobian ad_product`) C's `-snes_mf` runs in 18 more.
-- `ex14` (`src/snes/tutorials/ex14.c`), the Bratu problem in 3-D, matches in 90 configurations.
-- `ex78` (`src/snes/tutorials/ex78.c`), a periodic problem in 1-D, matches in 30 configurations.
+## Write the residual once
 
-Both run in 0.78 to 1.04 of the time of an optimized C PETSc (`scripts/bench.py`). The AD
-Jacobian of ex19 takes about half the time of C's finite-difference Jacobian.
+<p align="center"><img src="docs/img/ad.svg" width="100%" alt="One residual function runs on f64 to give F(x), and on dual numbers to give the exact Jacobian and exact Jacobian-vector products"></p>
 
-## Crates
-
-| Crate | Contents |
-| --- | --- |
-| `oxpetsc` | re-exports the crates below |
-| `oxpetsc-core` | communicators, options, errors, logging, scalars and dual numbers |
-| `oxpetsc-vec` | layouts, distributed vectors, star forests |
-| `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
-| `oxpetsc-ksp` | Krylov solvers and preconditioners |
-| `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation |
-| `oxpetsc-snes` | Newton's method and line searches |
-| `oxpetsc-mpitest` | programs that check oxpetsc under `mpiexec`, and the tests that run them |
-
-## Building
+A residual is a function of one grid point and its neighbors, generic over the scalar type.
+Run on `f64`, it gives the residual. Run on dual numbers, it gives exact derivatives, with no
+source transformation, no truncation error, and no extra code, on stable Rust. Newton's method
+picks the Jacobian with an option:
 
 ```sh
-cargo build                         # with MPI, found through mpicc or MPI_PKG_CONFIG
-cargo build --no-default-features   # serial, needs no system libraries
-make check                          # formatting, lints, and tests, with and without MPI
-make check-cuda                     # tests that need a CUDA GPU
-make compare PETSC_DIR=... PETSC_ARCH=...   # compare ex2, ex19, ex14, and ex78 with C PETSc
-make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # compare ex2 on the GPU with C PETSc's CUDA build
+cargo run --release --example ex19 -- -da_refine 5 -snes_monitor -jacobian ad
 ```
 
-The MPI build uses the `mpi-sys` crate, which needs an MPI library and `libclang`. The tests run
-the check programs under `mpiexec` with 1 to 4 processes. Set `MPIEXEC` to choose the launcher.
+Exact Jacobians are not just more accurate; they are faster than finite differences:
 
-`.cargo/config.toml` aligns loops to 64 bytes on x86-64 and AArch64, so timings do not shift
-with unrelated code changes. A program that uses oxpetsc as a dependency can set the same flag:
-`RUSTFLAGS="-C llvm-args=-align-loops=64"`.
+<p align="center"><img src="docs/img/jacobian.svg" width="100%" alt="Jacobian time in ex19: C PETSc's finite differences, oxpetsc's finite differences, and oxpetsc's automatic differentiation"></p>
 
-The `cuda` feature adds CUDA memory (`-device cuda`). It loads the CUDA driver and NVRTC at run
-time, so it builds without CUDA installed. Running needs the CUDA `lib64` directory on
-`LD_LIBRARY_PATH`. The ranks of a host take its GPUs round-robin. With more ranks than GPUs,
-start NVIDIA's MPS (`nvidia-cuda-mps-control -d`) so that ranks sharing a GPU run their kernels
-concurrently; oxpetsc warns when it finds no MPS daemon. Compiled kernels are cached in
-`~/.cache/oxpetsc` (`OXPETSC_CACHE_DIR`; empty turns the cache off). `-log_view_gpu_time` times
-each GPU kernel in the `-log_view` summary. Matrix products use cuSPARSE; `-device_mat_mult
-cpu_order` sums each row in the CPU's order instead, so products match host runs bit for bit.
+## Compose the solver at run time
 
-## A first program
+<p align="center"><img src="docs/img/stack.svg" width="100%" alt="A command line chooses the Krylov method, the preconditioner, the device, and the number of processes"></p>
+
+As in PETSc, a program builds its objects and calls `set_from_options`; the command line picks
+the method, preconditioner, tolerances, monitors, and where the data lives. `-help` lists every
+option the program reads, with its value and description, and `-log_view` reports time, flops,
+and host-device copies per event.
+
+## As fast as C PETSc
+
+<p align="center"><img src="docs/img/speed.svg" width="100%" alt="oxpetsc time divided by C PETSc time for each benchmark configuration"></p>
+
+Each dot is one configuration: solver, grid, and process count; the white tick is the median.
+`scripts/bench.py` runs them against an optimized C PETSc, and `scripts/readme_figures.py` draws
+this figure from its logs.
+
+- ex2's linear solves take 0.93 to 1.04 of C's time, and ex19's Newton solves 0.78 to 0.99,
+  where oxpetsc's ILU(0) solves are faster.
+- On the GPU, the Krylov solve takes 0.82 to 0.94 of C's time. The total is 1.02 to 1.10, partly
+  because oxpetsc starts cuSPARSE and copies the matrix in the first product.
+- Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. On the CPU, VecNorm and
+  VecMDot are up to 1.3 times slower than OpenBLAS, and ex19's ILU(0) factorization is 2.5
+  times slower, under 4 percent of the run.
+
+## Tested against PETSc
+
+`make compare` runs PETSc's own tutorials beside their oxpetsc ports, on 1, 2, and 4 processes,
+and requires the same iteration counts and matching error or function norms.
+
+| Tutorial | Problem | Configurations | What matches |
+| --- | --- | ---: | --- |
+| [`ex2`](oxpetsc/examples/ex2.rs) | Poisson, linear solve | 144 on the CPU, 108 on the GPU | iterations; error norms; residual histories to about 1e-11 |
+| [`ex19`](oxpetsc/examples/ex19.rs) | driven cavity, Newton | 153 | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians |
+| [`ex14`](oxpetsc/examples/ex14.rs) | Bratu problem in 3-D | 90 | all steps, with exact, finite-difference, AD, and matrix-free Jacobians |
+| [`ex78`](oxpetsc/examples/ex78.rs) | `u'' = f` on a periodic 1-D grid | 30 | all steps; periodic coupling and colorings |
+
+## Quick start
+
+```sh
+git clone https://github.com/caidao22/oxpetsc && cd oxpetsc
+cargo run --release --no-default-features --example ex2 -- -ksp_type cg -pc_type jacobi -ksp_monitor
+```
+
+`--no-default-features` builds without MPI and needs no system libraries. The default build
+uses MPI, found through `mpicc` or `MPI_PKG_CONFIG`, and needs `libclang`:
+
+```sh
+cargo build --release --example ex19
+mpiexec -n 4 target/release/examples/ex19 -da_refine 6 -jacobian ad -log_view
+```
+
+To use oxpetsc in your own crate (it is not on crates.io yet):
+
+```toml
+[dependencies]
+oxpetsc = { git = "https://github.com/caidao22/oxpetsc" }               # with MPI
+# oxpetsc = { git = "...", default-features = false }                 # serial
+# oxpetsc = { git = "...", features = ["cuda"] }                      # with CUDA
+```
+
+### A first program
 
 ```rust
 use oxpetsc::{Env, ReduceOp, Result};
@@ -93,15 +132,12 @@ fn main() -> Result<()> {
 ```
 
 Run it with `mpiexec -n 4 ./program -rtol 1e-6 -log_view`. Options also come from the
-`OXPETSC_OPTIONS` environment variable. `-help` lists each option as the program reads it, with
-its value and description. At the end, oxpetsc warns about options that were never read and
-suggests the closest known one; `-options_left false` turns the warning off. `-device
-(host|separate|cuda)` chooses where vectors and matrices live. The crate
-documentation of `oxpetsc-ksp`, `oxpetsc-snes`, and `oxpetsc-dm` lists their options.
+`OXPETSC_OPTIONS` environment variable. At the end, oxpetsc warns about options that were never
+read; `-options_left false` turns the warning off.
 
-## Solving a linear system
+### Solving a linear system
 
-`oxpetsc/examples/ex2.rs` is the complete program. Its core:
+[`oxpetsc/examples/ex2.rs`](oxpetsc/examples/ex2.rs) is the complete program. Its core:
 
 ```rust
 let layout = Layout::from_global(comm, m * n)?;
@@ -116,7 +152,72 @@ ksp.set_from_options(env.options())?;
 let info = ksp.solve(&a, &b, &mut x)?;
 ```
 
-Run it with `cargo run --example ex2 -- -ksp_type cg -pc_type jacobi -ksp_monitor`.
+The crate documentation of `oxpetsc-ksp`, `oxpetsc-snes`, and `oxpetsc-dm` lists their options.
+
+### On the GPU
+
+The `cuda` feature adds CUDA memory (`-device cuda`). Vectors, reductions, matrix products, ghost
+exchanges, and Jacobi run on the device, so Krylov solvers run with their vectors there. CUDA is
+loaded at run time, so the feature builds without CUDA installed; running needs the CUDA `lib64`
+directory on `LD_LIBRARY_PATH`.
+
+- Matrix products use cuSPARSE. `-device_mat_mult cpu_order` sums each row in the CPU's order, so
+  products match CPU runs bit for bit.
+- The ranks of a host take its GPUs round-robin. With more ranks than GPUs, start NVIDIA's MPS
+  (`nvidia-cuda-mps-control -d`); oxpetsc warns when it finds no MPS daemon.
+- Compiled kernels are cached in `~/.cache/oxpetsc` (`OXPETSC_CACHE_DIR`; empty turns the cache
+  off).
+- `-log_view_gpu_time` times each kernel in the `-log_view` summary.
+
+## Roadmap
+
+```mermaid
+flowchart LR
+  M0["M0 · core<br/>MPI, options, errors, logging"] --> M1["M1 · linear solvers<br/>vectors, matrices, KSP, PC"]
+  M1 --> M2["M2 · nonlinear solvers<br/>grids, Newton, AD Jacobians"]
+  M2 --> G1["G1 · GPU-ready CPU<br/>fused ops, pointwise residuals"]
+  G1 --> G2["G2 · CUDA backend<br/>vectors, cuSPARSE, Jacobi"]
+  G2 --> M3["M3 · time integrators with adjoints<br/>GAMG or hypre, MUMPS"]
+  G2 --> G3["G3 · residuals, AD, and<br/>assembly on the GPU"]
+  M3 --> M4["M4 · unstructured meshes, TAO"]
+  classDef done fill:#2dd4bf,stroke:#0f766e,color:#0b1020
+  classDef next fill:#fbbf24,stroke:#b45309,color:#0b1020
+  classDef later fill:#a78bfa,stroke:#6d28d9,color:#0b1020
+  class M0,M1,M2,G1,G2 done
+  class M3,G3 next
+  class M4 later
+```
+
+The design, its decisions, and the GPU plan are in [`docs/design.md`](docs/design.md).
+Conventions for code, documentation, and commits are in [`docs/conventions.md`](docs/conventions.md).
+User-visible changes are in [`CHANGELOG.md`](CHANGELOG.md).
+
+## Building and testing
+
+```sh
+make check                                      # formatting, lints, docs, and tests, with and without MPI
+make check-cuda                                 # tests that need a CUDA GPU
+make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, and ex78 against C PETSc
+make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2 on the GPU against C PETSc's CUDA build
+python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19; GPU=1)
+python3 scripts/readme_figures.py               # the figures in this README, from the bench logs
+```
+
+The tests run the check programs under `mpiexec` with 1 to 4 processes; `MPIEXEC` chooses the
+launcher. `.cargo/config.toml` aligns loops to 64 bytes on x86-64 and AArch64, so timings do not
+shift with unrelated code changes. A program that uses oxpetsc can set the same flag:
+`RUSTFLAGS="-C llvm-args=-align-loops=64"`.
+
+| Crate | Contents |
+| --- | --- |
+| `oxpetsc` | re-exports the crates below |
+| `oxpetsc-core` | communicators, options, errors, logging, scalars and dual numbers, devices |
+| `oxpetsc-vec` | layouts, distributed vectors, star forests, CUDA vectors |
+| `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
+| `oxpetsc-ksp` | Krylov solvers and preconditioners |
+| `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation |
+| `oxpetsc-snes` | Newton's method and line searches |
+| `oxpetsc-mpitest` | programs that check oxpetsc under `mpiexec`, and the tests that run them |
 
 ## History
 
@@ -125,4 +226,4 @@ at the tag `dropin-final`.
 
 ## License
 
-BSD 2-Clause, the same as PETSc. See `LICENSE`.
+BSD 2-Clause, the same as PETSc. See [`LICENSE`](LICENSE).

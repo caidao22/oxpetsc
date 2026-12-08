@@ -561,5 +561,10 @@ several GPUs, since this one has one.
   Jacobi and VecNorm less; VecMDot takes 1.09 to 1.32. MatMult takes 1.14 to 1.40, of which
   the first product, which starts cuSPARSE and copies the matrix, is most: without it, MatMult
   takes 1.05 of C's time on the 1000x1000 grid. C starts cuSPARSE with the device, outside
-  MatMult. The CPU-order kernel took 1.26 to
-  1.37, since each thread reads its row's values with a stride of the row length.
+  MatMult. The CPU-order kernel took 1.26 to 1.37, since each thread reads its row's values with
+  a stride of the row length.
+- Timing after G2, at commit 53b88f1, for the README figures (`scripts/readme_figures.py`). ex2:
+  the solve takes 0.93 to 1.04 of the C time and the total 0.93 to 1.03. ex19: the total takes
+  0.78 to 0.99, the AD Jacobian 0.34 to 0.50 of C's finite-difference Jacobian, and the function
+  evaluation 1.36 to 1.69 times C's. On the GPU, KSPSolve takes 0.82 to 0.94 and the total 1.02
+  to 1.10.

@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""Writes the README figures to docs/img as animated SVG.
+
+Usage: readme_figures.py
+
+The timing figures read the logs of scripts/bench.py: target/bench-ex2.log, target/bench-ex19.log,
+and target/bench-gpu-ex2.log. The other figures are drawings. Animations stop under
+prefers-reduced-motion and leave the final picture.
+"""
+
+import math
+import os
+import re
+from xml.sax.saxutils import escape
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(ROOT, "docs/img")
+
+TEXT, MUTED, LINE, CARD, INK = "#e6edf3", "#9aa6c4", "#2a3566", "#111832", "#0b1020"
+ORANGE, PINK, VIOLET, TEAL = "#ff7a3d", "#f472b6", "#a78bfa", "#2dd4bf"
+AMBER, BLUE, GREEN = "#fbbf24", "#60a5fa", "#4ade80"
+SANS = 'ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif'
+MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace'
+
+
+def svg(width, height, body, css=""):
+    """Wraps body in an SVG with the shared background, fonts, and reduced-motion rule."""
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" \
+viewBox="0 0 {width} {height}" role="img">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#0b1020"/><stop offset="1" stop-color="#1b1440"/></linearGradient>
+<linearGradient id="brand" x1="0" y1="0" x2="1" y2="0">
+<stop offset="0" stop-color="{ORANGE}"/><stop offset=".5" stop-color="{PINK}"/>
+<stop offset="1" stop-color="{VIOLET}"/></linearGradient>
+</defs>
+<style>
+text {{ font-family: {SANS}; fill: {TEXT}; }}
+.mono {{ font-family: {MONO}; white-space: pre; }}
+.muted {{ fill: {MUTED}; }}
+.title {{ font-size: 22px; font-weight: 700; }}
+.sub {{ font-size: 14px; fill: {MUTED}; }}
+{css}
+@media (prefers-reduced-motion: reduce) {{ * {{ animation: none !important; }} }}
+</style>
+<rect width="{width}" height="{height}" rx="18" fill="url(#bg)"/>
+{body}
+</svg>
+"""
+
+
+def write(name, content):
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, name), "w") as f:
+        f.write(content)
+    print(f"wrote docs/img/{name}")
+
+
+def chip(x, y, label, color, size=13, mono=False, filled=False):
+    """A rounded label; returns its SVG and width."""
+    w = len(label) * size * (0.6 if mono else 0.56) + 2 * size
+    h = size * 2
+    fill = color if filled else "none"
+    tc = INK if filled else color
+    cls = ' class="mono"' if mono else ""
+    return (f'<rect x="{x:.1f}" y="{y}" width="{w:.1f}" height="{h}" rx="{h / 2}" fill="{fill}" '
+            f'stroke="{color}" stroke-width="1.5"/>'
+            f'<text{cls} x="{x + w / 2:.1f}" y="{y + h * 0.68:.1f}" font-size="{size}" '
+            f'text-anchor="middle" style="fill:{tc}" font-weight="600">{escape(label)}</text>', w)
+
+
+def lerp_color(stops, t):
+    t = min(max(t, 0.0), 1.0) * (len(stops) - 1)
+    i = min(int(t), len(stops) - 2)
+    a, b = stops[i], stops[i + 1]
+    f = t - i
+    ca = [int(a[k:k + 2], 16) for k in (1, 3, 5)]
+    cb = [int(b[k:k + 2], 16) for k in (1, 3, 5)]
+    return "#" + "".join(f"{round(p + (q - p) * f):02x}" for p, q in zip(ca, cb))
+
+
+def hero():
+    """The banner: the name, the pitch, and a field swept by a wave like a solver at work."""
+    stops = ["#1e1b4b", "#4c1d95", "#a21caf", "#f472b6", "#ff7a3d", "#fbbf24"]
+    cols, rows, pitch, x0, y0 = 25, 14, 16, 528, 38
+    cells = []
+    for j in range(rows):
+        for i in range(cols):
+            x, y = i / (cols - 1), j / (rows - 1)
+            # A vortex under a moving lid, roughly the driven cavity of ex19.
+            v = 0.5 * x + 0.6 * math.sin(math.pi * x) * math.sin(math.pi * (1 - y) ** 1.4) \
+                + 0.15 * math.cos(3 * x + 2 * y)
+            color = lerp_color(stops, v * 0.85)
+            cells.append(f'<rect class="c" x="{x0 + i * pitch}" y="{y0 + j * pitch}" width="13" '
+                         f'height="13" rx="3" fill="{color}" '
+                         f'style="animation-delay:{(i + 1.6 * j) * 0.045 - 4.5:.3f}s"/>')
+    css = """
+.c { opacity: .92; animation: wave 4.5s ease-in-out infinite; }
+@keyframes wave { 0%, 100% { opacity: .3; } 18% { opacity: 1; } 45% { opacity: .62; } }
+"""
+    parts = []
+    x = 40
+    for label, color in [("f32 · f64 · complex", TEAL), ("exact AD Jacobians", VIOLET),
+                         ("CUDA backend", GREEN)]:
+        s, w = chip(x, 222, label, color)
+        parts.append(s)
+        x += w + 10
+    body = f"""
+<text x="38" y="112" font-size="76" font-weight="800" letter-spacing="-2" \
+style="fill:url(#brand)">oxpetsc</text>
+<text x="40" y="154" font-size="21" font-weight="600">PETSc's solvers, redesigned in Rust</text>
+<text x="40" y="184" font-size="15" class="muted">Tested against C PETSc configuration by \
+configuration,</text>
+<text x="40" y="204" font-size="15" class="muted">and about as fast, on CPUs and GPUs.</text>
+{''.join(parts)}
+{''.join(cells)}
+"""
+    write("hero.svg", svg(960, 300, body, css))
+
+
+def appear(name, start, end=93.0):
+    """Keyframes that show an element from start percent until end percent of the loop."""
+    return (f"@keyframes {name} {{ 0%, {start:.1f}% {{ opacity: 0; }} "
+            f"{start + 2:.1f}%, {end:.1f}% {{ opacity: 1; }} 97%, 100% {{ opacity: 0; }} }}\n")
+
+
+def stack():
+    """The command line picks the solver, preconditioner, device, and process count."""
+    loop = 12.0
+    times = [1.0, 2.6, 4.2, 5.8, 7.4]  # the processes, KSP, PC, device, and the output
+    pct = [100 * t / loop for t in times]
+    css = "".join(appear(f"a{k}", p) for k, p in enumerate(pct))
+    css += "".join(f".a{k} {{ animation: a{k} {loop}s linear infinite; }}\n" for k in range(5))
+    char = 9.6
+    tokens = [("mpiexec -n 4 ./ex2", ORANGE), ("-ksp_type cg", BLUE), ("-pc_type jacobi", VIOLET),
+              ("-device cuda", TEAL)]
+    xs, x = [], 84
+    for t, _ in tokens:
+        xs.append(x)
+        x += (len(t) + 1) * char
+    cursor = [84] + [xs[k] + (len(tokens[k][0]) + 1) * char for k in range(4)]
+    keys = []
+    for k, cx in enumerate(cursor):
+        lo = 0 if k == 0 else pct[k - 1]
+        hi = pct[k] if k < 4 else 93
+        keys.append(f"{lo:.1f}%, {hi:.1f}% {{ transform: translateX({cx - cursor[4]:.1f}px); }}")
+    css += ("@keyframes move { " + " ".join(keys) +
+            f" 100% {{ transform: translateX({84 - cursor[4]:.1f}px); }} }}\n"
+            f".move {{ animation: move {loop}s steps(1, end) infinite; }}\n"
+            "@keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }\n"
+            ".blink { animation: blink 1s steps(1, end) infinite; }\n")
+    term = [f'<text class="mono" x="60" y="122" font-size="16" style="fill:{GREEN}">$</text>']
+    for k, ((t, color), tx) in enumerate(zip(tokens, xs)):
+        term.append(f'<text class="mono a{k}" x="{tx:.1f}" y="122" font-size="16" '
+                    f'style="fill:{color}">{escape(t)}</text>')
+    term.append(f'<g class="move"><rect class="blink" x="{cursor[4]:.1f}" y="107" width="9" '
+                f'height="19" '
+                f'fill="{TEXT}"/></g>')
+    # The output of the command above on 4 processes sharing one GPU.
+    out = "Norm of error 1.6744e-05 iterations 13"
+    term.append(f'<text class="mono a4" x="60" y="152" font-size="14" style="fill:{MUTED}">'
+                f'{escape(out)}</text>')
+
+    rows = [
+        ("Krylov method", "KSP", BLUE, ["gmres", "fgmres", "cg"], 2, 1),
+        ("Preconditioner", "PC", VIOLET, ["none", "jacobi", "ilu", "bjacobi"], 1, 2),
+        ("Memory", "Device", TEAL, ["host", "cuda"], 1, 3),
+        ("Processes", "Comm", ORANGE, ["rank 0", "rank 1", "rank 2", "rank 3"], None, 0),
+    ]
+    layers = []
+    for r, (name, short, color, choices, pick, step) in enumerate(rows):
+        y = 192 + r * 54
+        layers.append(f'<rect x="40" y="{y}" width="880" height="44" rx="10" fill="{CARD}" '
+                      f'stroke="{LINE}"/>')
+        layers.append(f'<text x="58" y="{y + 28}" font-size="16" font-weight="700" '
+                      f'style="fill:{color}">{name}</text>')
+        layers.append(f'<text class="mono muted" x="200" y="{y + 28}" font-size="13">{short}'
+                      f'</text>')
+        x = 280
+        for c, label in enumerate(choices):
+            off, w = chip(x, y + 9, label, LINE, size=13, mono=True)
+            off = off.replace(f'style="fill:{LINE}"', f'style="fill:{MUTED}"')
+            layers.append(off)
+            if pick is None or c == pick:
+                on, _ = chip(x, y + 9, label, color, size=13, mono=True, filled=True)
+                layers.append(f'<g class="a{step}">{on}</g>')
+            x += w + 12
+    body = f"""
+<text class="title" x="40" y="44">Compose the solver at run time</text>
+<text class="sub" x="40" y="68">Options choose every layer, as in PETSc. The same binary runs on \
+the CPU or the GPU.</text>
+<rect x="40" y="88" width="880" height="84" rx="10" fill="#070b17" stroke="{LINE}"/>
+{''.join(term)}
+{''.join(layers)}
+"""
+    write("stack.svg", svg(960, 420, body, css))
+
+
+CODE = [
+    [("impl ", PINK), ("PointFunction", TEAL), ("<4> ", TEXT), ("for ", PINK), ("Cavity", TEAL),
+     (" {", TEXT)],
+    [("    fn ", PINK), ("eval", BLUE), ("<", TEXT), ("T", AMBER), (": ", TEXT), ("Scalar", TEAL),
+     (">(&self, x: &", TEXT), ("Patch", TEAL), ("<", TEXT), ("T", AMBER), (", 4>)", TEXT)],
+    [("        -> [", TEXT), ("T", AMBER), ("; 4] {", TEXT)],
+    [("        let ", PINK), ("q = x[(0, 0)];", TEXT)],
+    [("        let ", PINK), ("(w, e) = (x[(-1, 0)], x[(1, 0)]);", TEXT)],
+    [("        let ", PINK), ("(s, n) = (x[(0, -1)], x[(0, 1)]);", TEXT)],
+    [("        // upwinding, Laplacians, buoyancy", MUTED)],
+    [("        let ", PINK), ("fu = lap(U) - half * (n[OMEGA] - s[OMEGA]) * hx;", TEXT)],
+    [("        // ...", MUTED)],
+    [("        [fu, fv, fomega, ftemp]", TEXT)],
+    [("    }", TEXT)],
+    [("}", TEXT)],
+]
+
+
+def ad():
+    """One residual runs on f64 and on dual numbers, giving F(x), J, and J v."""
+    loop = 9.0
+    lines = []
+    for k, spans in enumerate(CODE):
+        t = "".join(f'<tspan style="fill:{c}">{escape(s)}</tspan>' for s, c in spans)
+        lines.append(f'<text class="mono" xml:space="preserve" x="62" y="{150 + k * 20}" '
+                     f'font-size="12.5">{t}</text>')
+    outputs = [
+        ("Residual F(x)", "T = f64, f32, or complex", "every Newton step", TEAL, "f64"),
+        ("Exact Jacobian J", "T = Dual, one evaluation per grid point", "-jacobian ad", VIOLET,
+         "Dual<f64, N>"),
+        ("Exact product J·v", "T = Dual seeded with v, matrix-free", "-jacobian ad_product", AMBER,
+         "Dual<f64, 1>"),
+    ]
+    css = ""
+    parts = []
+    for k, (title, line, opt, color, ty) in enumerate(outputs):
+        y = 96 + k * 104
+        lo, hi = 100 * k / 3, 100 * (k + 1) / 3
+        css += (f"@keyframes on{k} {{ 0%, {max(lo - 0.1, 0):.1f}% {{ opacity: 0; }} "
+                f"{lo + 1:.1f}%, {hi - 1:.1f}% {{ opacity: 1; }} "
+                f"{hi:.1f}%, 100% {{ opacity: 0; }} }}\n"
+                f".on{k} {{ animation: on{k} {loop}s linear infinite; }}\n")
+        parts.append(f'<rect x="600" y="{y}" width="320" height="88" rx="12" fill="{CARD}" '
+                     f'stroke="{LINE}"/>')
+        parts.append(f'<rect class="on{k}" x="600" y="{y}" width="320" height="88" rx="12" '
+                     f'fill="none" stroke="{color}" stroke-width="2.5"/>')
+        parts.append(f'<text x="620" y="{y + 30}" font-size="17" font-weight="700" '
+                     f'style="fill:{color}">{escape(title)}</text>')
+        parts.append(f'<text x="620" y="{y + 54}" font-size="13" class="muted">{escape(line)}'
+                     f'</text>')
+        parts.append(f'<text class="mono" x="620" y="{y + 75}" font-size="12.5" '
+                     f'style="fill:{TEXT}">{escape(opt)}</text>')
+        # The badge over the code shows the type of the current phase.
+        cls = f"on{k}"
+        bw = (len(ty) + 4) * 7.8 + 24
+        parts.append(f'<g class="{cls}" style="opacity:{1 if k == 0 else 0}">'
+                     f'<rect x="{516 - bw:.1f}" y="104" width="{bw:.1f}" height="26" rx="13" '
+                     f'fill="{color}"/>'
+                     f'<text class="mono" x="{516 - bw / 2:.1f}" y="122" font-size="13" '
+                     f'text-anchor="middle" '
+                     f'font-weight="700" style="fill:{INK}">T = {escape(ty)}</text></g>')
+        path = f"M 532 250 C 566 250, 566 {y + 44}, 598 {y + 44}"
+        parts.append(f'<path d="{path}" fill="none" stroke="{LINE}" stroke-width="2"/>')
+        for d in range(5):
+            start = lo + d * 5.5
+            name = f"f{k}{d}"
+            css += (f"@keyframes {name} {{ 0%, {start:.1f}% {{ offset-distance: 0%; opacity: 0; }} "
+                    f"{start + 0.5:.1f}% {{ opacity: 1; }} "
+                    f"{start + 10:.1f}% {{ offset-distance: 100%; opacity: 1; }} "
+                    f"{start + 10.5:.1f}%, 100% {{ offset-distance: 100%; opacity: 0; }} }}\n"
+                    f".{name} {{ offset-path: path('{path}'); opacity: 0; "
+                    f"animation: {name} {loop}s linear infinite; }}\n")
+            parts.append(f'<circle class="{name}" r="5" fill="{color}"/>')
+    body = f"""
+<text class="title" x="40" y="44">Write the residual once</text>
+<text class="sub" x="40" y="68">Generic Rust runs the same code on plain and dual numbers: \
+exact derivatives, no source transformation.</text>
+<rect x="40" y="96" width="492" height="296" rx="12" fill="#070b17" stroke="{LINE}"/>
+<circle cx="62" cy="116" r="5" fill="#ff5f57"/><circle cx="80" cy="116" r="5" fill="#febc2e"/>
+<circle cx="98" cy="116" r="5" fill="#28c840"/>
+<text class="mono muted" x="116" y="120" font-size="12">examples/ex19.rs</text>
+{''.join(lines)}
+{''.join(parts)}
+"""
+    write("ad.svg", svg(960, 420, body, css))
+
+
+def read_log(name):
+    """Returns the rows of a bench.py log as dicts of (C, ox) times per column."""
+    path = os.path.join(ROOT, "target", name)
+    with open(path) as f:
+        lines = f.read().splitlines()
+    cols = lines[0].split()[4:]
+    rows = []
+    for line in lines[2:]:
+        tok = line.split()
+        if len(tok) < 5 or not tok[0].isdigit():
+            continue
+        row = {"np": int(tok[0]), "grid": tok[1], "config": tok[2], "its": tok[3]}
+        rest = tok[4:]
+        for c in cols:
+            if rest[0] == "-":
+                rest = rest[1:]
+                continue
+            row[c] = (float(rest[0]), float(rest[1]))
+            rest = rest[3:]
+        rows.append(row)
+    return rows
+
+
+def speed(ex2, ex19, gpu):
+    """Each configuration as a dot at its oxpetsc to C time ratio, on a log axis."""
+    groups = [
+        ("ex2 linear solve, CPU", "KSPSolve", BLUE, ex2, None),
+        ("ex2 total, CPU", "total", BLUE, ex2, None),
+        ("ex19 nonlinear solve, CPU", "SNESSolve", VIOLET, ex19, None),
+        ("ex19 total, CPU", "total", VIOLET, ex19, None),
+        ("ex19 AD Jacobian vs C's FD", "SNESJacobianEval", AMBER, ex19, "newton+ad"),
+        ("ex2 linear solve, GPU", "KSPSolve", TEAL, gpu, None),
+        ("ex2 total, GPU", "total", TEAL, gpu, None),
+    ]
+    lo, hi = math.log2(0.25), math.log2(1.5)
+    x0, x1 = 300, 900
+
+    def px(r):
+        return x0 + (math.log2(r) - lo) / (hi - lo) * (x1 - x0)
+
+    top, rowh = 108, 50
+    height = top + rowh * len(groups) + 70
+    parts = [f'<rect x="{x0}" y="{top - 14}" width="{px(1) - x0:.1f}" '
+             f'height="{rowh * len(groups) + 8}" fill="{GREEN}" opacity=".07"/>',
+             f'<text x="{x0 + 8}" y="{top - 22}" font-size="13" style="fill:{GREEN}">'
+             f'← oxpetsc faster</text>',
+             f'<text x="{x1 - 8}" y="{top - 22}" font-size="13" text-anchor="end" '
+             f'style="fill:{ORANGE}">C PETSc faster →</text>']
+    base = top + rowh * len(groups) - 6
+    for t in [0.25, 0.5, 0.75, 1, 1.25, 1.5]:
+        x = px(t)
+        dash = "" if t == 1 else ' stroke-dasharray="3 5"'
+        width = 2 if t == 1 else 1
+        color = TEXT if t == 1 else LINE
+        parts.append(f'<line x1="{x:.1f}" y1="{top - 14}" x2="{x:.1f}" y2="{base}" '
+                     f'stroke="{color}" stroke-width="{width}"{dash}/>')
+        parts.append(f'<text x="{x:.1f}" y="{base + 20}" font-size="13" text-anchor="middle" '
+                     f'class="muted">{t:g}×</text>')
+    css = ("@keyframes drop { from { opacity: 0; transform: translateY(-14px); } "
+           "to { opacity: 1; transform: none; } }\n"
+           ".d { animation: drop .7s cubic-bezier(.2,.9,.3,1.3) both; }\n")
+    for g, (label, event, color, rows, config) in enumerate(groups):
+        y = top + g * rowh + 14
+        ratios = sorted(r[event][1] / r[event][0] for r in rows
+                        if event in r and (config is None or r["config"] == config))
+        parts.append(f'<text x="40" y="{y + 5}" font-size="14" font-weight="600">'
+                     f'{escape(label)}</text>')
+        if not ratios:
+            continue
+        med = ratios[len(ratios) // 2] if len(ratios) % 2 else \
+            0.5 * (ratios[len(ratios) // 2 - 1] + ratios[len(ratios) // 2])
+        parts.append(f'<text x="40" y="{y + 23}" font-size="12" class="muted">median '
+                     f'{med:.2f}×, {len(ratios)} configurations</text>')
+        # A band from the fastest to the slowest run, and the runs as dots spread a little apart.
+        lo_x, hi_x = px(max(ratios[0], 0.25)), px(min(ratios[-1], 1.5))
+        parts.append(f'<rect class="d" x="{lo_x - 9:.1f}" y="{y - 9}" '
+                     f'width="{hi_x - lo_x + 18:.1f}" '
+                     f'height="18" rx="9" fill="{color}" fill-opacity=".18" '
+                     f'style="animation-delay:{0.2 + g * 0.18:.2f}s"/>')
+        for i, r in enumerate(ratios):
+            x = px(min(max(r, 0.25), 1.5))
+            delay = 0.25 + g * 0.18 + i * 0.03
+            parts.append(f'<circle class="d" cx="{x:.1f}" cy="{y + (i % 3 - 1) * 4}" r="4" '
+                         f'fill="{color}" fill-opacity=".8" '
+                         f'style="animation-delay:{delay:.2f}s"/>')
+        parts.append(f'<line x1="{px(med):.1f}" y1="{y - 12}" x2="{px(med):.1f}" y2="{y + 12}" '
+                     f'stroke="{TEXT}" stroke-width="2" stroke-linecap="round"/>')
+    body = f"""
+<text class="title" x="40" y="44">Time against C PETSc</text>
+<text class="sub" x="40" y="68">oxpetsc time ÷ C PETSc time per configuration (solver, \
+grid, processes); best of 3 runs.</text>
+{''.join(parts)}
+<text x="40" y="{height - 22}" font-size="12" class="muted">CPU: Intel i7-11700KF, 1, 2, \
+and 4 processes, C PETSc built with -O3 and OpenBLAS. GPU: NVIDIA RTX 3090, 1 process, \
+C PETSc's CUDA build.</text>
+"""
+    write("speed.svg", svg(960, height, body, css))
+
+
+def jacobian(ex19):
+    """Jacobian time on the finer ex19 grid: C's finite differences, oxpetsc's, and AD."""
+    grid = max(r["grid"] for r in ex19)
+    data = []
+    for np_ in sorted({r["np"] for r in ex19}):
+        pick = {r["config"]: r for r in ex19 if r["np"] == np_ and r["grid"] == grid}
+        fd, adr = pick["newton+ilu"]["SNESJacobianEval"], pick["newton+ad"]["SNESJacobianEval"]
+        data.append((np_, [("C PETSc, finite differences", fd[0], ORANGE),
+                           ("oxpetsc, finite differences", fd[1], BLUE),
+                           ("oxpetsc, automatic differentiation", adr[1], VIOLET)]))
+    vmax = max(v for _, bars in data for _, v, _ in bars)
+    x0, x1, top = 210, 800, 104
+    css = ("@keyframes grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }\n"
+           ".g { transform-box: fill-box; transform-origin: left; "
+           "animation: grow 1s cubic-bezier(.2,.8,.2,1) both; }\n")
+    parts = []
+    y = top
+    for gi, (np_, bars) in enumerate(data):
+        parts.append(f'<text x="40" y="{y + 40}" font-size="15" font-weight="700">'
+                     f'{np_} process{"es" if np_ > 1 else ""}</text>')
+        for bi, (label, v, color) in enumerate(bars):
+            w = (x1 - x0) * v / vmax
+            parts.append(f'<rect class="g" x="{x0}" y="{y}" width="{w:.1f}" height="22" rx="5" '
+                         f'fill="{color}" '
+                         f'style="animation-delay:{0.2 + gi * 0.25 + bi * 0.1:.2f}s"/>')
+            ratio = v / bars[0][1]
+            note = f' <tspan class="muted">({ratio:.2f}×)</tspan>' if bi else ""
+            parts.append(f'<text x="{x0 + w + 8:.1f}" y="{y + 16}" font-size="13">'
+                         f'{v * 1000:.0f} ms{note}</text>')
+            y += 28
+        y += 18
+    legend = []
+    lx = 40
+    for label, _, color in data[0][1]:
+        legend.append(f'<rect x="{lx}" y="{y + 4}" width="14" height="14" rx="3" fill="{color}"/>'
+                      f'<text x="{lx + 20}" y="{y + 16}" font-size="13">{escape(label)}</text>')
+        lx += 30 + len(label) * 7.2
+    height = y + 48
+    body = f"""
+<text class="title" x="40" y="44">Exact Jacobians, faster than finite differences</text>
+<text class="sub" x="40" y="68">Jacobian time in ex19, the driven cavity on a {grid} grid \
+(4 unknowns per point), Intel i7-11700KF.</text>
+{''.join(parts)}
+{''.join(legend)}
+"""
+    write("jacobian.svg", svg(960, height, body, css))
+
+
+def main():
+    hero()
+    stack()
+    ad()
+    logs = [os.path.join(ROOT, "target", n) for n in
+            ("bench-ex2.log", "bench-ex19.log", "bench-gpu-ex2.log")]
+    if all(os.path.exists(p) for p in logs):
+        ex2, ex19, gpu = (read_log(os.path.basename(p)) for p in logs)
+        speed(ex2, ex19, gpu)
+        jacobian(ex19)
+    else:
+        print("skipped the timing figures: run scripts/bench.py first")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

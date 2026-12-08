@@ -45,6 +45,7 @@ make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (144), ex19
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 on the GPU (108) against C PETSc's CUDA build
 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19); C_OPTS adds options to the C runs only
 GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing; GPU_TIME=1 adds -log_view_gpu_time
+python3 scripts/readme_figures.py                              # README figures from the bench logs
 cargo test -p oxpetsc-ksp                                      # one crate
 ```
 
@@ -56,7 +57,7 @@ selects the launcher.
 - M0, M1, and M2 are done. ex2 matches C PETSc in 144 configurations, ex19 in 153 (27 with the
   AD Jacobian, 27 matrix-free, 18 with AD products), ex14 (3-D) in 90, and ex78 (1-D periodic)
   in 30. Solve and total times are 0.78 to 1.04 of an optimized C PETSc on 1, 2, and 4
-  processes. The AD Jacobian of ex19 takes 0.33 to 0.48 of the time of C's finite-difference
+  processes. The AD Jacobian of ex19 takes 0.34 to 0.50 of the time of C's finite-difference
   Jacobian. Loops are aligned to 64 bytes (`.cargo/config.toml`), so timings do not shift with
   code placement.
 - G1 is done: combined reductions, memory spaces with explicit host copies, a pool of
@@ -71,7 +72,7 @@ selects the launcher.
   and GPU-aware MPI are left for a machine with several GPUs.
 - Known gaps: VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
   vector width). The ex2 matrix product is up to 7 percent slower on 2 and 4 processes. In ex19,
-  the ILU(0) factorization is 2.5 times slower and the function evaluation 1.4 to 1.8 times
+  the ILU(0) factorization is 2.5 times slower and the function evaluation 1.4 to 1.7 times
   slower, under 4 percent of the time together.
 - Not done: null spaces and the manual (design section 12). `CHANGELOG.md` records changes
   users see.

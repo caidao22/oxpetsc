@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="458" viewBox="0 0 960 458" role="img">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#0b1020"/><stop offset="1" stop-color="#1b1440"/></linearGradient>
+<linearGradient id="brand" x1="0" y1="0" x2="1" y2="0">
+<stop offset="0" stop-color="#ff7a3d"/><stop offset=".5" stop-color="#f472b6"/>
+<stop offset="1" stop-color="#a78bfa"/></linearGradient>
+</defs>
+<style>
+text { font-family: ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; white-space: pre; }
+.muted { fill: #9aa6c4; }
+.title { font-size: 22px; font-weight: 700; }
+.sub { font-size: 14px; fill: #9aa6c4; }
+@keyframes grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+.g { transform-box: fill-box; transform-origin: left; animation: grow 1s cubic-bezier(.2,.8,.2,1) both; }
+
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+</style>
+<rect width="960" height="458" rx="18" fill="url(#bg)"/>
+
+<text class="title" x="40" y="44">Exact Jacobians, faster than finite differences</text>
+<text class="sub" x="40" y="68">Jacobian time in ex19, the driven cavity on a 257x257 grid (4 unknowns per point), Intel i7-11700KF.</text>
+<text x="40" y="144" font-size="15" font-weight="700">1 process</text><rect class="g" x="210" y="104" width="590.0" height="22" rx="5" fill="#ff7a3d" style="animation-delay:0.20s"/><text x="808.0" y="120" font-size="13">67 ms</text><rect class="g" x="210" y="132" width="475.5" height="22" rx="5" fill="#60a5fa" style="animation-delay:0.30s"/><text x="693.5" y="148" font-size="13">54 ms <tspan class="muted">(0.81×)</tspan></text><rect class="g" x="210" y="160" width="264.2" height="22" rx="5" fill="#a78bfa" style="animation-delay:0.40s"/><text x="482.2" y="176" font-size="13">30 ms <tspan class="muted">(0.45×)</tspan></text><text x="40" y="246" font-size="15" font-weight="700">2 processes</text><rect class="g" x="210" y="206" width="343.4" height="22" rx="5" fill="#ff7a3d" style="animation-delay:0.45s"/><text x="561.4" y="222" font-size="13">39 ms</text><rect class="g" x="210" y="234" width="325.8" height="22" rx="5" fill="#60a5fa" style="animation-delay:0.55s"/><text x="543.8" y="250" font-size="13">37 ms <tspan class="muted">(0.95×)</tspan></text><rect class="g" x="210" y="262" width="140.9" height="22" rx="5" fill="#a78bfa" style="animation-delay:0.65s"/><text x="358.9" y="278" font-size="13">16 ms <tspan class="muted">(0.41×)</tspan></text><text x="40" y="348" font-size="15" font-weight="700">4 processes</text><rect class="g" x="210" y="308" width="229.0" height="22" rx="5" fill="#ff7a3d" style="animation-delay:0.70s"/><text x="447.0" y="324" font-size="13">26 ms</text><rect class="g" x="210" y="336" width="211.3" height="22" rx="5" fill="#60a5fa" style="animation-delay:0.80s"/><text x="429.3" y="352" font-size="13">24 ms <tspan class="muted">(0.92×)</tspan></text><rect class="g" x="210" y="364" width="79.3" height="22" rx="5" fill="#a78bfa" style="animation-delay:0.90s"/><text x="297.3" y="380" font-size="13">9 ms <tspan class="muted">(0.35×)</tspan></text>
+<rect x="40" y="414" width="14" height="14" rx="3" fill="#ff7a3d"/><text x="60" y="426" font-size="13">C PETSc, finite differences</text><rect x="264.4" y="414" width="14" height="14" rx="3" fill="#60a5fa"/><text x="284.4" y="426" font-size="13">oxpetsc, finite differences</text><rect x="488.79999999999995" y="414" width="14" height="14" rx="3" fill="#a78bfa"/><text x="508.79999999999995" y="426" font-size="13">oxpetsc, automatic differentiation</text>
+
+</svg>
