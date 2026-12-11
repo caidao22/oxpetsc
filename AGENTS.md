@@ -76,5 +76,6 @@ selects the launcher.
   slower, under 4 percent of the time together.
 - Not done: null spaces and the manual (design section 12). `CHANGELOG.md` records changes
   users see.
-- Next: M3 (time integrators with adjoints, GAMG or hypre, MUMPS), or step 3 of design
-  section 15 (residuals, AD, and assembly on the device).
+- Next: M3, time integrators with discrete adjoints from a tape of vector operations (design
+  decision 10). Then M4 (GAMG or hypre, MUMPS), or step 3 of design section 15 (residuals, AD,
+  and assembly on the device).

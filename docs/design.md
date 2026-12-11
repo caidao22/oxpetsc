@@ -119,8 +119,11 @@ The crates follow PETSc's package layers. A crate depends only on the crates bel
 - `Pc<T>`: Jacobi, block Jacobi and ILU, ASM, multigrid, field split, GAMG.
 - External packages (hypre, MUMPS, SuperLU_DIST, ParMETIS) sit behind Cargo features as FFI
   wrappers. A package built for one scalar type is available only for that type.
-- `Snes<T>` and `Ts<T>` take residual and Jacobian closures or traits, with no `void *` context.
-- `Ts` supports adjoints from the start, with checkpointing strategies as a trait.
+- `Snes<T>` and `Ts<T>` take a model: one function written once over `Scalar`, with no `void *`
+  context and no derivative callbacks. Options choose how derivatives are formed (decision 11).
+- `Ts` supports adjoints from the start, with checkpointing strategies as a trait. Discrete
+  adjoints come from a tape of each step's vector operations, not from code per method
+  (decision 10).
 - Jacobians come from user code, finite differences with coloring, or automatic differentiation.
   Forward mode works on stable Rust: `Dual<T, N>` is a `Scalar`, so a residual written once over
   `Scalar` runs on dual numbers at each grid point and gives the exact Jacobian, or with
@@ -186,8 +189,9 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M0 | rename the repository; `oxpetsc-core`: communicator, options, errors, logging | unit tests pass under MPI |
 | M1 | layout, vector, star forest, CSR matrix (sequential and MPI), CG, GMRES, Jacobi, block Jacobi with ILU(0) | ex2 matches C PETSc within tolerances; timing is comparable; a mixed-precision run works |
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
-| M3 | time integrators with adjoints, GAMG or hypre, MUMPS | a TS adjoint tutorial matches C PETSc |
-| M4 | unstructured meshes (like DMPlex), TAO | to be planned after M3 |
+| M3 | time integrators with discrete adjoints (decision 10); models for SNES and TS (decision 11) | `ex20adj`, then `ex5adj`, match C PETSc's gradients |
+| M4 | GAMG or hypre, MUMPS | to be planned after M3 |
+| M5 | unstructured meshes (like DMPlex), TAO | to be planned after M4 |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
 
@@ -324,6 +328,57 @@ G1 and G2 come before M3.
    precision. libCEED's `Ceed` and Ginkgo's executors are the precedent. A compile-time backend
    parameter, as in Kokkos, was rejected: it adds a type parameter to every solver type, and
    dispatch costs nanoseconds against microsecond kernel launches. See section 15.
+9. **Decided: the scalar type of user objects is a compile-time parameter.** Users write
+   `Vector<f64>` or `Ksp<f32>`, or a type alias, and a program that picks its precision at run
+   time does so with one `match` in `main` (ex19's `-scalar`). One build of oxpetsc serves every
+   type, and precision inside solvers stays a run-time option per component
+   (`-pc_precision single`). The compiler checks that the types of objects match.
+10. **Decided: discrete adjoints from a tape of vector operations.** Integrators are written once,
+    forward only, from residual evaluations, vector updates, and linear and nonlinear solves.
+    Each step's operations are recorded and replayed in reverse with their transposes:
+    transposed Jacobian products come from per-point AD of the residual, a linear solve becomes
+    a transposed solve, and a Newton solve is one block handled by the implicit function
+    theorem. Every integrator, including ones users add, gets its discrete adjoint without code
+    of its own, unlike PETSc's adjoint per method. Second-order adjoints add a tangent rule to
+    each operation (forward over reverse), with second derivatives from nested dual numbers, so
+    users write no Hessian products. Methods that use the Jacobian inside a step (Rosenbrock) come last,
+    since their adjoints need higher derivatives. dolfin-adjoint is the precedent. M3 ships
+    the families PETSc has adjoints for, so gradients can be compared: θ-methods (beuler, cn,
+    theta in both forms), explicit RK from tableaux (default `3bs`), and ARKIMEX from tableau
+    pairs. BDF comes after M3. A transposed solve forms `Jᵀ` explicitly and runs the usual KSP
+    and preconditioner on `σI − Jᵀ`, so every solver, including later external ones and the
+    GPU path, works in adjoints without transpose code of its own. The reverse sweep recomputes
+    `J` and the preconditioner at each step anyway, so the transpose is the only added cost.
+    C offers the same as `-ksp_use_explicittranspose`; here it is the only way.
+    A checkpoint holds either the state, from which the reverse sweep reruns a segment to
+    rebuild its tape, or the step's stage values, which spare it the rerun. Schedules implement a trait; M3 has store-all, revolve, and CAMS
+    in memory for a known number of steps. A checkpoint records `t`, `dt`, and controller state
+    so reruns repeat the forward run exactly. Adaptive steps use the tableaux's embedded error
+    estimates and a controller that repeats PETSc's `basic` step sequence. The adjoint treats
+    accepted step sizes as constants and leaves rejected steps off the tape, as C does.
+    Adaptive runs use store-all; online schedules and disk come after M3. A recorded forward
+    run returns a recording that owns the checkpoints: `ts.solve_recorded(&model, &mut u)`,
+    then `rec.adjoint(&model, &p, &costs)` as often as needed, so the compiler rules out an
+    adjoint without a forward run. Costs are terminal or integral generic functions; the
+    integrator accumulates integrals, which replaces PETSc's quadrature TS. Models receive
+    parameters as `&Params<S>`; in M3 it holds a replicated slice (`p.global()`), and a
+    distributed field (`p.field()`) can join later, with matrix-free `Jᵀv`, without breaking
+    models. Users register RK and ARKIMEX tableaux; the `Method` trait for new families sits
+    behind the `unstable-method` feature until a multistep family (BDF) has shaped it.
+11. **Decided: models are written once; the library derives every derivative.** A model is one
+    function generic over `Scalar`, per grid point or over a small system, with parameters as
+    arguments of the same type. A time-dependent model fills labeled terms of
+    `m(u) u' = stiff + nonstiff`: explicit methods use both terms, implicit methods treat both
+    implicitly, and IMEX splits them, so moving a term between the two is the only change. The
+    time-derivative side is the identity by default; `m = 0` marks an algebraic equation, and
+    a diagonal `m(u)` is allowed. Mass matrices that couple neighbors wait for unstructured
+    meshes (M5). Jacobians, shifted Jacobians, parameter Jacobians, transposed products,
+    Hessian terms, and cost-function derivatives come from dual numbers, with sparsity from the
+    stencil; `-jacobian ad|fd|mf|ad_product` chooses the source. This replaces PETSc's
+    `IFunction`, `IJacobian`, `RHSFunction`, `RHSJacobian`, their parameter and Hessian
+    variants, the shift, and the quadrature TS. SNES moves to the same pattern in M3. A model
+    that cannot be generic runs with finite differences, or wraps its non-generic call in a
+    type that supplies the call's derivative, so dual numbers pass through it.
 
 ## 15. GPUs
 
