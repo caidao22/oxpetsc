@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Compares oxpetsc's time integration examples and their adjoints with PETSc's src/ts/tutorials.
+
+Usage: compare-ts.py (ex20adj|ex5adj|ex9adj)
+
+Needs PETSC_DIR and PETSC_ARCH. Builds the C example in target/petsc-ref, outside PETSC_DIR.
+Both runs print the forward steps (-ts_monitor) and the gradients. A configuration passes when
+the steps agree, every other line agrees with its numbers masked, and each number agrees to RTOL
+relative to itself or ATOL relative to the largest number of its block. A configuration
+"common | ox | c" gives options to both runs, to oxpetsc only, and to C only, for example a
+checkpoint schedule that the C build lacks: every schedule must give the gradients of storing
+every step.
+"""
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+RTOL = float(os.environ.get("RTOL", "1e-5"))
+ATOL = 1e-8
+CN15 = "-ts_type cn -mu 100000 -ts_max_steps 15"
+EX20ADJ = [
+    "",
+    "-ts_type cn -mu 100000",
+    "-ts_type cn -ts_max_steps 100",
+    "-ts_type beuler -mu 100000 -ts_max_steps 15",
+    f"{CN15} -ts_trajectory_solution_only",
+    f"{CN15} -ts_trajectory_solution_only 0",
+    f"{CN15} | -ts_trajectory_max_cps_ram 5 -ts_trajectory_solution_only",
+    f"{CN15} | -ts_trajectory_max_cps_ram 5 -ts_trajectory_solution_only 0",
+    f"{CN15} | -ts_trajectory_max_cps_ram 3",
+    f"{CN15} | -ts_trajectory_memory_type cams -ts_trajectory_max_units_ram 5 "
+    "-ts_trajectory_solution_only",
+    f"{CN15} | -ts_trajectory_memory_type cams -ts_trajectory_max_units_ram 5 "
+    "-ts_trajectory_solution_only 0",
+    "-ts_type cn | -snes_jacobian fd",
+    "-implicitform 0",
+    "-implicitform 0 -ts_rk_type 5dp",
+    "-implicitform 0 -ts_rk_type 5f -ts_trajectory_solution_only",
+    "-implicitform 0 -ts_rk_type 4 -mu 10 -ts_max_steps 100",
+    "-implicitform 0 -ts_rk_type 2a -ts_adapt_type none -mu 10 -ts_max_steps 100",
+    "-imexform -ts_max_steps 15",
+    "-imexform",
+    "-imexform -ts_arkimex_type 2e",
+    "-imexform -ts_arkimex_type l2",
+    "-imexform -ts_arkimex_type ars122",
+    "-imexform -ts_arkimex_type a2",
+    "-imexform -ts_arkimex_type 2c",
+    "-imexform -ts_arkimex_type 2d",
+    "-imexform -ts_arkimex_type prssp2",
+    "-imexform -ts_arkimex_type 1bee",
+    "-imexform -ts_adapt_type none -ts_max_steps 30",
+    "-imexform -ts_trajectory_solution_only",
+]
+G20 = "-da_grid_x 20 -da_grid_y 20"
+EX5ADJ = [
+    f"-ts_max_steps 10 {G20}",
+    f"-ts_max_steps 10 -ts_time_step 10 {G20}",
+    f"-ts_max_steps 10 -implicitform 0 -ts_rk_type 4 {G20}",
+    f"-ts_max_steps 10 -implicitform 0 {G20}",
+    f"-ts_max_steps 10 -ts_type beuler {G20}",
+    # C's DIRK adjoint fails (ADJOINT_DIVERGED_LINEAR_SOLVE), so only the adaptive steps.
+    f"-forwardonly -ts_max_steps 15 -ts_type dirk {G20}",
+    f"-forwardonly -ts_max_steps 15 -ts_type dirk -ts_dirk_type s212 {G20}",
+    f"-forwardonly -ts_max_steps 15 -ts_type dirk -ts_dirk_type es324sal {G20}",
+    # C's BDF has no adjoint: the adaptive steps.
+    f"-forwardonly -ts_max_steps 15 -ts_type bdf {G20}",
+    f"-forwardonly -ts_max_steps 15 -ts_type bdf -ts_bdf_order 3 {G20}",
+    f"-forwardonly -ts_max_steps 15 -ts_type bdf -ts_bdf_order 4 {G20}",
+    f"-forwardonly -ts_max_steps 15 -ts_type bdf -ts_bdf_order 6 {G20}",
+    f"-forwardonly -ts_max_steps 15 -ts_type bdf -ts_bdf_order 3 "
+    f"-ts_bdf_initial_guess_extrapolate 0 {G20}",
+    f"-forwardonly -ts_max_steps 15 -ts_type bdf -ts_bdf_order 3 -ts_rtol 1e-6 -ts_atol 1e-6 "
+    f"{G20}",
+    f"-ts_max_steps 10 -pc_type jacobi -ts_trajectory_solution_only {G20}",
+    f"-ts_max_steps 10 {G20} | -snes_jacobian fd | -snes_fd_color",
+    f"-ts_max_steps 20 {G20} | -ts_trajectory_max_cps_ram 4",
+    "-ts_max_steps 4",
+]
+# Integral costs. oxpetsc has no LU yet; on this 2x2 system ILU(0) is exact.
+EX9ADJ = [
+    "-ts_adapt_type none",
+    "",
+    "-ts_adapt_dt_max 0.01",
+    "-ts_adapt_type none -ts_rk_type 4",
+    "-ts_adapt_type none -ts_rk_type 2a",
+    "-ts_rk_type 5dp -ts_adapt_dt_max 0.01",
+    "-ts_adapt_type none -ts_trajectory_solution_only",
+    "-ts_adapt_type none -Pm 1.0 -tcl 0.25",
+    "-ts_adapt_type none -du 0.01,0",
+    "-ts_adapt_type none -ts_type cn | | -pc_type lu",
+    "-ts_adapt_type none -ts_type beuler | | -pc_type lu",
+    "-ts_adapt_type none -ts_type cn -ts_trajectory_solution_only | | -pc_type lu",
+    "-ts_adapt_type none -ts_max_steps 300 | -ts_trajectory_max_cps_ram 4",
+    "-ts_adapt_type none -ts_max_steps 300 | -ts_trajectory_memory_type cams "
+    "-ts_trajectory_max_units_ram 6",
+]
+EXAMPLES = {
+    # Uniprocessor; C's default trajectory type writes files.
+    "ex20adj": (EX20ADJ, [1], "-ts_trajectory_type memory"),
+    "ex5adj": (EX5ADJ, [1, 2, 4], "-ts_trajectory_type memory -ts_adjoint_view_solution"),
+    "ex9adj": (EX9ADJ, [1], "-ts_trajectory_type memory"),
+}
+
+UNUSED = re.compile(r"WARNING! |There (is|are) \d+ unused|Option left: ")
+NUMBER = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?")
+
+
+def parse(out):
+    """The forward step lines, and the other lines with their numbers. C also prints the steps it
+    computes again for the adjoint, and its warnings about unused options, which are skipped."""
+    steps, lines, numbers = [], [], []
+    for line in out.splitlines():
+        line = line.strip()
+        if UNUSED.match(line):
+            continue
+        m = re.match(r"(\d+) TS dt ", line)
+        if m:
+            if int(m.group(1)) == len(steps):
+                steps.append(line)
+        elif line:
+            lines.append(NUMBER.sub("#", line))
+            numbers.append([float(m.group(0)) for m in NUMBER.finditer(line)])
+    return steps, lines, numbers
+
+
+def close(a, b):
+    """Whether two step lines agree to RTOL."""
+    na = [float(m.group(0)) for m in NUMBER.finditer(a)]
+    nb = [float(m.group(0)) for m in NUMBER.finditer(b)]
+    return len(na) == len(nb) and all(abs(x - y) <= RTOL * abs(x) for x, y in zip(na, nb))
+
+
+def main():
+    example = sys.argv[1] if len(sys.argv) > 1 else "ex20adj"
+    configs, procs, common_default = EXAMPLES[example]
+    petsc_dir, arch = os.environ["PETSC_DIR"], os.environ["PETSC_ARCH"]
+    root = Path(__file__).resolve().parent.parent
+    out = root / "target" / "petsc-ref"
+    out.mkdir(parents=True, exist_ok=True)
+    prefix = Path(petsc_dir) / arch
+    variables = (prefix / "lib/petsc/conf/petscvariables").read_text()
+    cc = re.search(r"^CC = (.*)$", variables, re.M).group(1)
+    mpiexec = os.environ.get("MPIEXEC") or re.search(r"^MPIEXEC = (.*)$", variables, re.M).group(1)
+    source = next(Path(petsc_dir, "src/ts/tutorials").rglob(f"{example}.c"))
+    extra = [str(source.parent / "reaction_diffusion.c"), f"-I{source.parent}"] \
+        if example == "ex5adj" else []
+    subprocess.run(
+        [cc, "-O1", f"-I{petsc_dir}/include", f"-I{prefix}/include", str(source), *extra,
+         "-o", str(out / example), f"-L{prefix}/lib", f"-Wl,-rpath,{prefix}/lib", "-lpetsc",
+         "-lm"],
+        check=True)
+    subprocess.run(["cargo", "build", "-q", "--example", example], cwd=root, check=True)
+    ox = root / "target" / "debug" / "examples" / example
+
+    def run(program, np, options):
+        cmd = [mpiexec, "-n", str(np), str(program)] + options.split()
+        return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+
+    failures = 0
+    print(example)
+    print(f"{'np':<3} {'options':<100} {'steps':>5} {'max rel diff':>12} result")
+    for np in procs:
+        for cfg in configs:
+            common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
+            options = f"{common_default} {common} -ts_monitor"
+            c_steps, c_lines, c_nums = parse(run(out / example, np, f"{options} {c_only}"))
+            o_steps, o_lines, o_nums = parse(run(ox, np, f"{options} {ox_only}"))
+            ok = c_lines == o_lines and len(c_steps) == len(o_steps)
+            ok = ok and all(a == b or close(a, b) for a, b in zip(c_steps, o_steps))
+            worst = 0.0
+            if ok:
+                scale = max((abs(x) for row in c_nums for x in row), default=1.0)
+                for ra, rb in zip(c_nums, o_nums):
+                    for a, b in zip(ra, rb):
+                        d = abs(a - b)
+                        worst = max(worst, d / max(abs(a), 1e-300))
+                        ok = ok and d <= RTOL * abs(a) + ATOL * scale
+            failures += not ok
+            label = " ".join(cfg.split())
+            print(f"{np:<3} {label:<100} {len(c_steps) - 1:>5} {worst:>12.2e} "
+                  f"{'ok' if ok else 'MISMATCH'}")
+    print(f"{failures} mismatches")
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

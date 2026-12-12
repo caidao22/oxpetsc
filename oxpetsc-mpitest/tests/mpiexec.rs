@@ -121,3 +121,19 @@ fn gpu_check() {
         );
     }
 }
+
+#[test]
+fn ts_check() {
+    let mut products = Vec::new();
+    for &n in process_counts() {
+        let out = run(env!("CARGO_BIN_EXE_ts-check"), n);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let prefix = format!("ts-check: ok on {n} processes, hp ");
+        let hp = stdout
+            .trim()
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("{stdout}"));
+        products.push(hp.to_owned());
+    }
+    assert!(products.windows(2).all(|w| w[0] == w[1]), "{products:?}");
+}

@@ -362,73 +362,43 @@ impl<T: Scalar> LocalPc<T> for Jacobi<T> {
 /// smaller than `100 * EPSILON` times its row's absolute sum is an error of kind
 /// [`ZeroPivot`](oxpetsc_core::ErrorKind::ZeroPivot).
 ///
-/// The triangular solves treat consecutive rows with the same columns together, as PETSc's
-/// inode routines do, so a matrix with several degrees of freedom per grid point reads each
-/// value of the solution once per point instead of once per row.
+/// The factorization and the triangular solves treat consecutive rows with the same columns
+/// together, as PETSc's inode routines do, so a matrix with several degrees of freedom per grid
+/// point reads each column index and each value of the solution once per point instead of once
+/// per row. The analysis of the pattern is kept while the matrix keeps its
+/// [`Csr::pattern_id`].
 #[derive(Clone, Debug)]
 pub struct Ilu0<T> {
     factors: Factors<T>,
+    // The factors of the pattern before, kept since an adjoint alternates between a matrix and
+    // its transpose.
+    other: Factors<T>,
     flops: f64,
 }
 
+/// The factors for one pattern.
 #[derive(Clone, Debug)]
-enum Factors<T> {
-    /// No two consecutive rows have the same columns: the solves go row by row.
-    Rows {
-        // Strictly lower part of L, which has a unit diagonal.
-        lower: Rows<T>,
-        // Strictly upper part of U, rows in reverse order so the backward solve reads forward.
-        upper: Rows<T>,
-        // Inverse diagonal of U, in reverse order.
-        inverse_diag: Vec<T>,
-    },
-    /// The solves go by groups of rows with the same columns.
-    Groups {
-        // First row and size of each group.
-        groups: Vec<(usize, usize)>,
-        // The part of L left of each group, in group order.
-        lower: Panels<T>,
-        // The part of U right of each group, in reverse group order.
-        upper: Panels<T>,
-        // The square block of each group, row by row: L below the diagonal, U above, and the
-        // inverse pivots on the diagonal.
-        blocks: Vec<T>,
-        block_ptr: Vec<usize>,
-    },
+struct Factors<T> {
+    // The pattern analyzed, if any.
+    pattern: Option<u64>,
+    // First row and size of each group of rows with the same columns, and the group of each row.
+    groups: Vec<(usize, usize)>,
+    group_of: Vec<usize>,
+    // The part of L left of each group, in group order.
+    lower: Panels<T>,
+    // The part of U right of each group, in reverse group order.
+    upper: Panels<T>,
+    // The square block of each group, row by row: L below the diagonal, U above, and the
+    // inverse pivots on the diagonal.
+    blocks: Vec<T>,
+    block_ptr: Vec<usize>,
+    // Scratch: the position of each column in the rows of the current group, and their values,
+    // column by column.
+    position: Vec<usize>,
+    work: Vec<T>,
 }
 
-/// Rows of a sparse matrix in compressed form.
-#[derive(Clone, Debug, Default)]
-struct Rows<T> {
-    ptr: Vec<usize>,
-    cols: Vec<LocalIndex>,
-    values: Vec<T>,
-}
-
-impl<T: Scalar> Rows<T> {
-    fn push(&mut self, cols: &[LocalIndex], values: &[T]) {
-        if self.ptr.is_empty() {
-            self.ptr.push(0);
-        }
-        self.cols.extend_from_slice(cols);
-        self.values.extend_from_slice(values);
-        self.ptr.push(self.cols.len());
-    }
-
-    /// `s - (row k) . y`, where `y[near] = value`, given in a register to save a reload of the
-    /// value just computed. The terms are subtracted in column order.
-    #[inline(always)]
-    fn minus_dot(&self, k: usize, mut s: T, y: &[T], near: usize, value: T) -> T {
-        let range = self.ptr[k]..self.ptr[k + 1];
-        for (&c, &v) in self.cols[range.clone()].iter().zip(&self.values[range]) {
-            let c = c as usize;
-            s -= v * if c == near { value } else { y[c] };
-        }
-        s
-    }
-}
-
-/// The largest group of rows the solves treat together.
+/// The largest group of rows, as [`Csr::groups`] finds them.
 const MAX_GROUP: usize = 5;
 
 /// For each group, columns outside the group and their values, column by column with one value
@@ -442,15 +412,32 @@ struct Panels<T> {
 }
 
 impl<T: Scalar> Panels<T> {
-    fn push(&mut self, cols: &[LocalIndex], values: impl IntoIterator<Item = T>) {
-        if self.col_ptr.is_empty() {
-            self.col_ptr.push(0);
-            self.value_ptr.push(0);
-        }
+    fn clear(&mut self) {
+        self.col_ptr.clear();
+        self.cols.clear();
+        self.value_ptr.clear();
+        self.col_ptr.push(0);
+        self.value_ptr.push(0);
+    }
+
+    /// Adds a panel of `cols` for `k` rows.
+    fn push(&mut self, cols: &[LocalIndex], k: usize) {
         self.cols.extend_from_slice(cols);
-        self.values.extend(values);
         self.col_ptr.push(self.cols.len());
-        self.value_ptr.push(self.values.len());
+        self.value_ptr
+            .push(self.value_ptr[self.value_ptr.len() - 1] + k * cols.len());
+    }
+
+    /// `s - (panel k) . y` when every panel has one row, so that `value_ptr` equals `col_ptr`,
+    /// where `y[near] = value` as in [`Panels::minus_dot`].
+    #[inline(always)]
+    fn minus_dot_row(&self, k: usize, mut s: T, y: &[T], near: usize, value: T) -> T {
+        let range = self.col_ptr[k]..self.col_ptr[k + 1];
+        for (&c, &v) in self.cols[range.clone()].iter().zip(&self.values[range]) {
+            let c = c as usize;
+            s -= v * if c == near { value } else { y[c] };
+        }
+        s
     }
 
     /// `s[a] -= sum_c panel[c][a] y[c]` for the `K` rows of panel `k`, where `y[near] = value`
@@ -474,13 +461,174 @@ impl<T: Scalar> Ilu0<T> {
     /// Creates a preconditioner to set up.
     pub fn new() -> Self {
         Ilu0 {
-            factors: Factors::Rows {
-                lower: Rows::default(),
-                upper: Rows::default(),
-                inverse_diag: Vec::new(),
-            },
+            factors: Factors::new(),
+            other: Factors::new(),
             flops: 0.0,
         }
+    }
+}
+
+impl<T: Scalar> Factors<T> {
+    fn new() -> Self {
+        Factors {
+            pattern: None,
+            groups: Vec::new(),
+            group_of: Vec::new(),
+            lower: Panels::default(),
+            upper: Panels::default(),
+            blocks: Vec::new(),
+            block_ptr: Vec::new(),
+            position: Vec::new(),
+            work: Vec::new(),
+        }
+    }
+
+    /// Finds the groups and lays out the factors for the pattern of `a`.
+    #[track_caller]
+    fn analyze(&mut self, a: &Csr<T>) -> Result<()> {
+        self.pattern = None;
+        let n = a.nrows();
+        let (rowptr, cols) = (a.rowptr(), a.col_indices());
+        let row_cols = |i: usize| &cols[rowptr[i]..rowptr[i + 1]];
+        self.groups.clear();
+        match a.groups() {
+            Some(groups) => self.groups.extend_from_slice(groups),
+            None => self.groups.extend((0..n).map(|i| (i, 1))),
+        }
+        self.group_of.clear();
+        self.lower.clear();
+        self.upper.clear();
+        self.block_ptr.clear();
+        self.block_ptr.push(0);
+        let mut max_len = 0;
+        // Rows with the same columns contain each other's diagonals, so their block is dense.
+        for (g, &(start, k)) in self.groups.iter().enumerate() {
+            let row = row_cols(start);
+            let m = row.partition_point(|&c| (c as usize) < start);
+            for b in 0..k {
+                if row.get(m + b) != Some(&((start + b) as LocalIndex)) {
+                    bail!(ZeroPivot, "row {} has no diagonal entry", start + b);
+                }
+            }
+            self.group_of.extend(std::iter::repeat_n(g, k));
+            self.lower.push(&row[..m], k);
+            self.block_ptr.push(self.block_ptr[g] + k * k);
+            max_len = max_len.max(row.len());
+        }
+        for &(start, k) in self.groups.iter().rev() {
+            let row = row_cols(start);
+            let m = row.partition_point(|&c| (c as usize) < start);
+            self.upper.push(&row[m + k..], k);
+        }
+        let zero = T::zero();
+        self.lower
+            .values
+            .resize(self.lower.value_ptr[self.groups.len()], zero);
+        self.upper
+            .values
+            .resize(self.upper.value_ptr[self.groups.len()], zero);
+        self.blocks.resize(self.block_ptr[self.groups.len()], zero);
+        self.position.clear();
+        self.position.resize(n, usize::MAX);
+        self.work.resize(MAX_GROUP * max_len, zero);
+        self.pattern = Some(a.pattern_id());
+        Ok(())
+    }
+
+    /// Factors the `K` rows of group `g`, given the factors of the groups before it.
+    #[inline(always)]
+    #[track_caller]
+    fn factor_group<const K: usize>(&mut self, a: &Csr<T>, g: usize, tol: f64) -> Result<()> {
+        let start = self.groups[g].0;
+        let base = a.rowptr()[start];
+        let len = a.rowptr()[start + 1] - base;
+        let row = &a.col_indices()[base..base + len];
+        let m = self.lower.col_ptr[g + 1] - self.lower.col_ptr[g];
+        let w = &mut self.work[..K * len];
+        let mut sums = [0.0; K];
+        for (x, values) in a.values()[base..base + K * len]
+            .chunks_exact(len)
+            .enumerate()
+        {
+            for (o, &v) in values.iter().enumerate() {
+                w[o * K + x] = v;
+            }
+            sums[x] = values.iter().map(|v| v.abs().to_f64()).sum();
+        }
+        for (o, &c) in row.iter().enumerate() {
+            self.position[c as usize] = o;
+        }
+        // Eliminate the columns left of the group with the rows of U before it.
+        let ngroups = self.groups.len();
+        for o in 0..m {
+            let j = row[o] as usize;
+            let g2 = self.group_of[j];
+            let (s2, k2) = self.groups[g2];
+            let b = j - s2;
+            let block = &self.blocks[self.block_ptr[g2]..self.block_ptr[g2 + 1]];
+            let inverse = block[b * k2 + b];
+            let mut l = [T::zero(); K];
+            for x in 0..K {
+                l[x] = w[o * K + x] * inverse;
+                w[o * K + x] = l[x];
+            }
+            for c in b + 1..k2 {
+                let q = self.position[s2 + c];
+                if q != usize::MAX {
+                    let u = block[b * k2 + c];
+                    for x in 0..K {
+                        w[q * K + x] -= l[x] * u;
+                    }
+                }
+            }
+            let r = ngroups - 1 - g2;
+            let ucols = &self.upper.cols[self.upper.col_ptr[r]..self.upper.col_ptr[r + 1]];
+            let uvalues = &self.upper.values[self.upper.value_ptr[r]..self.upper.value_ptr[r + 1]];
+            for (&c, u) in ucols.iter().zip(uvalues.chunks_exact(k2)) {
+                let q = self.position[c as usize];
+                if q != usize::MAX {
+                    let u = u[b];
+                    for x in 0..K {
+                        w[q * K + x] -= l[x] * u;
+                    }
+                }
+            }
+        }
+        for &c in row {
+            self.position[c as usize] = usize::MAX;
+        }
+        // Eliminate within the group, which is dense.
+        let mut inverse = [T::zero(); K];
+        for x in 0..K {
+            for b in 0..x {
+                let l = w[(m + b) * K + x] * inverse[b];
+                w[(m + b) * K + x] = l;
+                for o in m + b + 1..len {
+                    let u = w[o * K + b];
+                    w[o * K + x] -= l * u;
+                }
+            }
+            let pivot = w[(m + x) * K + x];
+            if pivot.abs().to_f64() <= tol * sums[x] {
+                bail!(ZeroPivot, "zero pivot {pivot} in row {}", start + x);
+            }
+            inverse[x] = T::one() / pivot;
+        }
+        let lv = self.lower.value_ptr[g];
+        self.lower.values[lv..lv + m * K].copy_from_slice(&w[..m * K]);
+        let block = &mut self.blocks[self.block_ptr[g]..self.block_ptr[g + 1]];
+        for x in 0..K {
+            for b in 0..K {
+                block[x * K + b] = if x == b {
+                    inverse[x]
+                } else {
+                    w[(m + b) * K + x]
+                };
+            }
+        }
+        let uv = self.upper.value_ptr[ngroups - 1 - g];
+        self.upper.values[uv..uv + (len - m - K) * K].copy_from_slice(&w[(m + K) * K..len * K]);
+        Ok(())
     }
 }
 
@@ -554,181 +702,72 @@ impl<T: Scalar> LocalPc<T> for Ilu0<T> {
             n,
             a.ncols()
         );
-        let rowptr = a.rowptr();
-        let cols = a.col_indices();
-        let mut diag = Vec::with_capacity(n);
-        for (i, p) in a.diagonal_positions().into_iter().enumerate() {
-            let Some(p) = p else {
-                bail!(ZeroPivot, "row {i} has no diagonal entry");
-            };
-            diag.push(p);
+        let pattern = Some(a.pattern_id());
+        if self.factors.pattern != pattern {
+            std::mem::swap(&mut self.factors, &mut self.other);
+            if self.factors.pattern != pattern {
+                self.factors.analyze(a)?;
+            }
         }
-        let mut v = a.values().to_vec();
-        let mut inverse_diag = vec![T::zero(); n];
-        let mut position = vec![usize::MAX; n];
         let tol = 100.0 * <T::Real as RealScalar>::EPSILON.to_f64();
-        for i in 0..n {
-            let row = rowptr[i]..rowptr[i + 1];
-            for k in row.clone() {
-                position[cols[k] as usize] = k;
+        let f = &mut self.factors;
+        for g in 0..f.groups.len() {
+            match f.groups[g].1 {
+                1 => f.factor_group::<1>(a, g, tol)?,
+                2 => f.factor_group::<2>(a, g, tol)?,
+                3 => f.factor_group::<3>(a, g, tol)?,
+                4 => f.factor_group::<4>(a, g, tol)?,
+                _ => f.factor_group::<MAX_GROUP>(a, g, tol)?,
             }
-            let row_sum: f64 = v[row.clone()].iter().map(|x| x.abs().to_f64()).sum();
-            for k in rowptr[i]..diag[i] {
-                let j = cols[k] as usize;
-                let l = v[k] * inverse_diag[j];
-                v[k] = l;
-                for p in diag[j] + 1..rowptr[j + 1] {
-                    let q = position[cols[p] as usize];
-                    if q != usize::MAX {
-                        let u = v[p];
-                        v[q] -= l * u;
-                    }
-                }
-            }
-            let pivot = v[diag[i]];
-            if pivot.abs().to_f64() <= tol * row_sum {
-                bail!(ZeroPivot, "zero pivot {pivot} in row {i}");
-            }
-            inverse_diag[i] = T::one() / pivot;
-            for k in row {
-                position[cols[k] as usize] = usize::MAX;
-            }
-        }
-
-        // Rows with the same columns contain each other's diagonals, so their block is dense.
-        let row_cols = |i: usize| &cols[rowptr[i]..rowptr[i + 1]];
-        let mut groups = Vec::new();
-        let mut start = 0;
-        while start < n {
-            let mut k = 1;
-            while k < MAX_GROUP && start + k < n && row_cols(start + k) == row_cols(start) {
-                k += 1;
-            }
-            groups.push((start, k));
-            start += k;
         }
         // Flops of the solves without the unit diagonal of L.
-        let flops = (2 * (a.nnz() - n) + n) as f64;
-        if groups.len() == n {
-            let (mut lower, mut upper) = (Rows::default(), Rows::default());
-            for i in 0..n {
-                let range = rowptr[i]..diag[i];
-                lower.push(&cols[range.clone()], &v[range]);
-            }
-            for i in (0..n).rev() {
-                let range = diag[i] + 1..rowptr[i + 1];
-                upper.push(&cols[range.clone()], &v[range]);
-            }
-            inverse_diag.reverse();
-            self.factors = Factors::Rows {
-                lower,
-                upper,
-                inverse_diag,
-            };
-            self.flops = flops;
-            return Ok(());
-        }
-        let mut lower = Panels::default();
-        let mut upper = Panels::default();
-        let mut blocks = Vec::new();
-        let mut block_ptr = vec![0];
-        for &(start, k) in &groups {
-            let m = diag[start] - rowptr[start];
-            let value = |a: usize, p: usize| v[rowptr[start + a] + p];
-            lower.push(
-                &row_cols(start)[..m],
-                (0..m)
-                    .flat_map(|p| (0..k).map(move |a| (a, p)))
-                    .map(|(a, p)| value(a, p)),
-            );
-            for a in 0..k {
-                for b in 0..k {
-                    blocks.push(if a == b {
-                        inverse_diag[start + a]
-                    } else {
-                        value(a, m + b)
-                    });
-                }
-            }
-            block_ptr.push(blocks.len());
-        }
-        for &(start, k) in groups.iter().rev() {
-            let (m, len) = (
-                diag[start] - rowptr[start],
-                rowptr[start + 1] - rowptr[start],
-            );
-            let value = |a: usize, p: usize| v[rowptr[start + a] + p];
-            upper.push(
-                &row_cols(start)[m + k..],
-                (m + k..len)
-                    .flat_map(|p| (0..k).map(move |a| (a, p)))
-                    .map(|(a, p)| value(a, p)),
-            );
-        }
-        self.factors = Factors::Groups {
-            groups,
-            lower,
-            upper,
-            blocks,
-            block_ptr,
-        };
-        self.flops = flops;
+        self.flops = (2 * (a.nnz() - n) + n) as f64;
         Ok(())
     }
 
     fn apply(&self, x: &[T], y: &mut [T]) {
+        let f = &self.factors;
         let mut last = T::zero();
-        match &self.factors {
-            Factors::Rows {
-                lower,
-                upper,
-                inverse_diag,
-            } => {
-                let n = inverse_diag.len();
-                for i in 0..n {
-                    last = lower.minus_dot(i, x[i], y, i.wrapping_sub(1), last);
-                    y[i] = last;
-                }
-                for (k, &d) in inverse_diag.iter().enumerate() {
-                    let i = n - 1 - k;
-                    last = upper.minus_dot(k, y[i], y, i + 1, last) * d;
-                    y[i] = last;
-                }
+        if f.groups.len() == x.len() {
+            // Rows alone: each block is one inverse pivot.
+            let n = x.len();
+            for i in 0..n {
+                last = f.lower.minus_dot_row(i, x[i], y, i.wrapping_sub(1), last);
+                y[i] = last;
             }
-            Factors::Groups {
-                groups,
-                lower,
-                upper,
-                blocks,
-                block_ptr,
-            } => {
-                let solve = GroupSolve {
-                    lower,
-                    upper,
-                    blocks,
-                    block_ptr,
-                };
-                for (g, &(start, k)) in groups.iter().enumerate() {
-                    last = match k {
-                        1 => solve.forward::<1>(g, start, x, y, last),
-                        2 => solve.forward::<2>(g, start, x, y, last),
-                        3 => solve.forward::<3>(g, start, x, y, last),
-                        4 => solve.forward::<4>(g, start, x, y, last),
-                        _ => solve.forward::<MAX_GROUP>(g, start, x, y, last),
-                    };
-                }
-                let ngroups = groups.len();
-                for (k, &(start, size)) in groups.iter().rev().enumerate() {
-                    let g = ngroups - 1 - k;
-                    last = match size {
-                        1 => solve.backward::<1>(g, k, start, y, last),
-                        2 => solve.backward::<2>(g, k, start, y, last),
-                        3 => solve.backward::<3>(g, k, start, y, last),
-                        4 => solve.backward::<4>(g, k, start, y, last),
-                        _ => solve.backward::<MAX_GROUP>(g, k, start, y, last),
-                    };
-                }
+            for k in 0..n {
+                let i = n - 1 - k;
+                last = f.upper.minus_dot_row(k, y[i], y, i + 1, last) * f.blocks[i];
+                y[i] = last;
             }
+            log::add_flops(self.flops);
+            return;
+        }
+        let solve = GroupSolve {
+            lower: &f.lower,
+            upper: &f.upper,
+            blocks: &f.blocks,
+            block_ptr: &f.block_ptr,
+        };
+        for (g, &(start, k)) in f.groups.iter().enumerate() {
+            last = match k {
+                1 => solve.forward::<1>(g, start, x, y, last),
+                2 => solve.forward::<2>(g, start, x, y, last),
+                3 => solve.forward::<3>(g, start, x, y, last),
+                4 => solve.forward::<4>(g, start, x, y, last),
+                _ => solve.forward::<MAX_GROUP>(g, start, x, y, last),
+            };
+        }
+        let ngroups = f.groups.len();
+        for (k, &(start, size)) in f.groups.iter().rev().enumerate() {
+            let g = ngroups - 1 - k;
+            last = match size {
+                1 => solve.backward::<1>(g, k, start, y, last),
+                2 => solve.backward::<2>(g, k, start, y, last),
+                3 => solve.backward::<3>(g, k, start, y, last),
+                4 => solve.backward::<4>(g, k, start, y, last),
+                _ => solve.backward::<MAX_GROUP>(g, k, start, y, last),
+            };
         }
         log::add_flops(self.flops);
     }
@@ -862,17 +901,125 @@ mod tests {
             a.mult(&x, &mut b)?;
             let mut pc = Ilu0::new();
             pc.setup(&a)?;
-            match &pc.factors {
-                Factors::Rows { .. } => assert_eq!(dof, 1),
-                Factors::Groups { groups, .. } => {
-                    assert!(dof > 1 && groups.iter().all(|&(_, k)| k <= MAX_GROUP));
-                }
-            }
+            let sizes = || pc.factors.groups.iter().map(|&(_, k)| k);
+            assert!(sizes().all(|k| k <= MAX_GROUP) && (dof == 1) == sizes().all(|k| k == 1));
             let mut y = vec![0.0; n];
             pc.apply(&b, &mut y);
             for (yi, xi) in y.iter().zip(&x) {
                 assert!((yi - xi).abs() < 1e-13, "dof {dof}: {yi} != {xi}");
             }
+        }
+        Ok(())
+    }
+
+    /// A 2-D five-point pattern with `dof` unknowns per point and dense couplings. Row 7 misses
+    /// the first unknown of each neighbor, so its point has groups of several sizes.
+    fn grid(nx: usize, dof: usize, seed: f64) -> Csr<f64> {
+        let n = nx * nx * dof;
+        let (mut rowptr, mut cols, mut values) = (vec![0], Vec::new(), Vec::new());
+        for i in 0..n {
+            let (p, (x, y)) = (i / dof, (i / dof % nx, i / dof / nx));
+            let mut points = vec![p];
+            if x > 0 {
+                points.push(p - 1);
+            }
+            if x + 1 < nx {
+                points.push(p + 1);
+            }
+            if y > 0 {
+                points.push(p - nx);
+            }
+            if y + 1 < nx {
+                points.push(p + nx);
+            }
+            points.sort();
+            for q in points {
+                for j in q * dof..(q + 1) * dof {
+                    if i == 7 && q != p && j == q * dof {
+                        continue;
+                    }
+                    let h = ((i * 31 + j * 17) as f64 * seed).sin();
+                    cols.push(j as LocalIndex);
+                    values.push(if i == j { 8.0 + h } else { h });
+                }
+            }
+            rowptr.push(cols.len());
+        }
+        Csr::new(n, n, rowptr, cols, values).unwrap()
+    }
+
+    /// ILU(0) row by row and its solves, for reference.
+    fn reference_ilu(a: &Csr<f64>, b: &[f64]) -> Vec<f64> {
+        let (n, rowptr, cols) = (a.nrows(), a.rowptr(), a.col_indices());
+        let diag: Vec<usize> = a
+            .diagonal_positions()
+            .into_iter()
+            .map(Option::unwrap)
+            .collect();
+        let mut v = a.values().to_vec();
+        let mut position = vec![usize::MAX; n];
+        for i in 0..n {
+            for k in rowptr[i]..rowptr[i + 1] {
+                position[cols[k] as usize] = k;
+            }
+            for k in rowptr[i]..diag[i] {
+                let j = cols[k] as usize;
+                v[k] /= v[diag[j]];
+                for p in diag[j] + 1..rowptr[j + 1] {
+                    let q = position[cols[p] as usize];
+                    if q != usize::MAX {
+                        v[q] -= v[k] * v[p];
+                    }
+                }
+            }
+            for k in rowptr[i]..rowptr[i + 1] {
+                position[cols[k] as usize] = usize::MAX;
+            }
+        }
+        let mut y = b.to_vec();
+        for i in 0..n {
+            for k in rowptr[i]..diag[i] {
+                y[i] -= v[k] * y[cols[k] as usize];
+            }
+        }
+        for i in (0..n).rev() {
+            for k in diag[i] + 1..rowptr[i + 1] {
+                y[i] -= v[k] * y[cols[k] as usize];
+            }
+            y[i] /= v[diag[i]];
+        }
+        y
+    }
+
+    #[test]
+    fn grouped_ilu_matches_rows() -> Result<()> {
+        for dof in 1..=6 {
+            let mut a = grid(4, dof, 0.7);
+            let n = a.nrows();
+            let b: Vec<f64> = (0..n).map(|i| (i as f64 * 0.37).cos()).collect();
+            let mut pc = Ilu0::new();
+            let mut y = vec![0.0; n];
+            for seed in [0.7, 1.3] {
+                // The second setup reuses the analysis of the pattern after one of another.
+                a.values_mut().copy_from_slice(grid(4, dof, seed).values());
+                if seed > 1.0 {
+                    pc.setup(&grid(3, dof, seed))?;
+                }
+                pc.setup(&a)?;
+                pc.apply(&b, &mut y);
+                let r = reference_ilu(&a, &b);
+                for (yi, ri) in y.iter().zip(&r) {
+                    assert!((yi - ri).abs() <= 1e-13 * ri.abs().max(1.0), "{yi} != {ri}");
+                }
+                let mut fresh = vec![0.0; n];
+                let mut other = Ilu0::new();
+                other.setup(&a)?;
+                other.apply(&b, &mut fresh);
+                assert_eq!(y, fresh);
+            }
+            let sizes: std::collections::BTreeSet<usize> =
+                pc.factors.groups.iter().map(|g| g.1).collect();
+            assert!(dof < 3 || sizes.len() > 1, "dof {dof}: sizes {sizes:?}");
         }
         Ok(())
     }

@@ -204,7 +204,20 @@ impl<T: RealScalar, const N: usize> Scalar for Dual<T, N> {
     type Real = Self;
     type Single = Self;
     const IS_COMPLEX: bool = false;
+    const IS_DUAL: bool = true;
     const NAME: &'static str = "dual";
+
+    fn from_tangent(value: f64, tangent: f64) -> Self {
+        if T::IS_DUAL {
+            Self::constant(T::from_tangent(value, tangent))
+        } else {
+            let mut d = [T::ZERO; N];
+            if let Some(d0) = d.first_mut() {
+                *d0 = T::from_f64(tangent);
+            }
+            Self::new(T::from_f64(value), d)
+        }
+    }
 
     fn zero() -> Self {
         Self::default()
@@ -247,6 +260,14 @@ impl<T: RealScalar, const N: usize> Scalar for Dual<T, N> {
     #[inline(always)]
     fn ln(self) -> Self {
         self.chain_singular(self.v.ln(), T::one() / self.v)
+    }
+    #[inline(always)]
+    fn sin(self) -> Self {
+        self.chain(self.v.sin(), self.v.cos())
+    }
+    #[inline(always)]
+    fn cos(self) -> Self {
+        self.chain(self.v.cos(), -self.v.sin())
     }
     fn is_finite(self) -> bool {
         self.v.is_finite() && self.d.iter().all(|d| d.is_finite())
@@ -315,6 +336,7 @@ mod tests {
         check(|x, y| x * y - x / y, |x, y| x * y - x / y, 1.5, -0.7);
         check(|x, y| (x * y).sqrt(), |x, y| (x * y).sqrt(), 1.5, 0.7);
         check(|x, y| x.exp() * y.ln(), |x, y| x.exp() * y.ln(), 0.3, 2.0);
+        check(|x, y| x.sin() * y.cos(), |x, y| x.sin() * y.cos(), 0.3, 2.0);
         check(
             |x, y| (x - y).abs() + -x,
             |x, y| (x - y).abs() - x,
@@ -327,6 +349,18 @@ mod tests {
         a /= D2::from_f64(5.0);
         a -= D2::zero();
         assert_eq!((a.value(), a.d), (1.0, [0.8, 0.0]));
+    }
+
+    #[test]
+    fn tangents_go_to_the_innermost_dual() {
+        type Nested = Dual<Dual<f64, 1>, 2>;
+        let x = Nested::from_tangent(3.0, 0.5);
+        assert_eq!(
+            (x.value().value(), x.value().d, x.d),
+            (3.0, [0.5], [Dual::ZERO; 2])
+        );
+        assert_eq!(D2::from_tangent(3.0, 0.5).d, [0.5, 0.0]);
+        assert_eq!(f64::from_tangent(3.0, 0.5), 3.0);
     }
 
     #[test]

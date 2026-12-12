@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Times an oxpetsc example (release build) against its PETSc tutorial with -log_view.
 
-Usage: bench.py (ex2|ex19)
+Usage: bench.py (ex2|ex19|ex5adj)
 
 Needs PETSC_DIR and PETSC_ARCH (an optimized PETSc build). Builds the C tutorial in
 target/petsc-bench. Reports the best of REPEAT runs of each configuration. Times are the maximum
@@ -52,12 +52,27 @@ EXAMPLES = {
         "events": ["SNESSolve", "SNESFunctionEval", "SNESJacobianEval", "KSPSolve", "MatMult",
                    "PCSetUp", "PCApply"],
         "configs": [
-            ("newton+ilu", ""),
-            ("fgmres", "-ksp_type fgmres"),
-            ("newton+ad", "| -jacobian ad"),
+            ("newton+ilu", "| -snes_jacobian fd"),
+            ("fgmres", "-ksp_type fgmres | -snes_jacobian fd"),
+            ("newton+ad", "| -snes_jacobian ad"),
         ],
         "grids": [("129x129", "-da_refine 5"), ("257x257", "-da_refine 6")],
         "iterations": r"Number of SNES iterations = (\d+)",
+    },
+    # The forward run and the adjoint. oxpetsc's TSStep times also include the steps the adjoint
+    # computes again, and its TSAdjointStep the explicit transposes.
+    "ex5adj": {
+        "source": "src/ts/tutorials/advection-diffusion-reaction/ex5adj.c",
+        "extra": ["src/ts/tutorials/advection-diffusion-reaction/reaction_diffusion.c"],
+        "events": ["TSStep", "TSAdjointStep", "SNESSolve", "KSPSolve", "PCSetUp"],
+        "configs": [
+            ("cn", "-ts_trajectory_type memory"),
+            ("cn+states", "-ts_trajectory_type memory -ts_trajectory_solution_only"),
+            ("rk4", "-ts_trajectory_type memory -implicitform 0 -ts_rk_type 4"),
+        ],
+        "grids": [("64x64", "-ts_max_steps 100"),
+                  ("256x256", "-da_grid_x 256 -da_grid_y 256 -ts_max_steps 20")],
+        "iterations": None,
     },
 }
 
@@ -76,6 +91,11 @@ def parse_c(out, events):
         # GPU events show n/a for their time without -log_view_gpu_time.
         if len(f) > 4 and f[0] in events and re.fullmatch(r"\d+", f[1]) and f[3] != "n/a":
             times[f[0]] = float(f[3])
+        # oxpetsc's KSPSolve also counts the transposed solves, and its PCSetUp the setup of
+        # block Jacobi's blocks.
+        for part, event in [("KSPSolveTranspos", "KSPSolve"), ("PCSetUpOnBlocks", "PCSetUp")]:
+            if len(f) > 4 and f[0] == part and event in events:
+                times[event] = times.get(event, 0.0) + float(f[3])
         if line.startswith("Time (sec):"):
             times["total"] = float(f[2])
     return times
@@ -97,7 +117,7 @@ def best(cmd, parse, pattern):
     runs = []
     for _ in range(REPEAT):
         out = run(cmd)
-        runs.append((int(re.search(pattern, out).group(1)), parse(out)))
+        runs.append((int(re.search(pattern, out).group(1)) if pattern else 0, parse(out)))
     its = {r[0] for r in runs}
     assert len(its) == 1, f"iterations vary: {its}"
     keys = runs[0][1].keys()
@@ -120,8 +140,10 @@ def main():
     out = os.path.join(root, "target/petsc-bench")
     os.makedirs(out, exist_ok=True)
     c_ex = os.path.join(out, name)
+    source = os.path.join(petsc_dir, ex["source"])
+    extra = [os.path.join(petsc_dir, e) for e in ex.get("extra", [])]
     run([cc, *cflags, f"-I{petsc_dir}/include", f"-I{prefix}/include",
-         os.path.join(petsc_dir, ex["source"]), "-o", c_ex, f"-L{prefix}/lib",
+         f"-I{os.path.dirname(source)}", source, *extra, "-o", c_ex, f"-L{prefix}/lib",
          f"-Wl,-rpath,{prefix}/lib", "-lpetsc", "-lm"])
     features = ["--features", "oxpetsc/cuda"] if GPU else []
     subprocess.run(["cargo", "build", "-q", "--release", "--example", name, *features], cwd=root,

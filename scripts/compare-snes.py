@@ -9,7 +9,8 @@ configuration passes when the converged reasons, the iteration counts, and the l
 agree, and each function norm agrees to RTOL relative to itself plus SNES_RTOL relative to the
 initial norm. The second term allows roundoff-level differences below the solver's tolerance.
 A configuration "common | ox | c" gives options to both runs, to oxpetsc only, and to C only, for
-example oxpetsc's exact Jacobian by AD against C's finite-difference Jacobian. Configurations
+example oxpetsc's exact Jacobian by AD against C's finite-difference Jacobian. A configuration
+without "|" gives oxpetsc the example's default options, which choose the Jacobian C uses. Configurations
 with such options also allow JAC_RTOL relative to the previous norm, since the truncation error of
 the finite differences changes each Newton step by that much.
 """
@@ -37,11 +38,11 @@ EX19 = [
     "-snes_mf",
     "-snes_mf_operator",
     "-snes_mf_operator -mat_mffd_type ds -ksp_type fgmres",
-    "| -jacobian ad",
-    "-ksp_type fgmres | -jacobian ad",
-    "-grashof 1e4 -lidvelocity 10 | -jacobian ad",
-    "| -jacobian ad_product | -snes_mf",
-    "-grashof 1e4 -lidvelocity 10 | -jacobian ad_product | -snes_mf",
+    "| -snes_jacobian ad",
+    "-ksp_type fgmres | -snes_jacobian ad",
+    "-grashof 1e4 -lidvelocity 10 | -snes_jacobian ad",
+    "| -snes_jacobian ad_product | -snes_mf",
+    "-grashof 1e4 -lidvelocity 10 | -snes_jacobian ad_product | -snes_mf",
 ]
 EX14 = [
     "",
@@ -51,22 +52,23 @@ EX14 = [
     "-par 3",
     "-snes_mf",
     "-snes_mf_operator",
-    "| -jacobian fd | -fdcoloring",
-    "-mat_fd_type ds | -jacobian fd | -fdcoloring",
-    "| -jacobian ad",
+    "| -snes_jacobian fd | -fdcoloring",
+    "-mat_fd_type ds | -snes_jacobian fd | -fdcoloring",
+    "-pc_type none",
 ]
 # The source is an eigenvector of the periodic Laplacian, so one Krylov step solves each system.
 EX78 = [
     "-pc_type jacobi",
     "-pc_type none -ksp_type cg",
     "-snes_mf",
-    "-pc_type jacobi | -jacobian ad",
-    "-pc_type jacobi | -jacobian fd",
+    "-pc_type none -ksp_type cg | -snes_jacobian ad_product | -snes_mf",
+    "-pc_type jacobi | -snes_jacobian fd",
 ]
+# C's ex19 uses finite differences with coloring, and ex14 and ex78 an exact Jacobian like AD.
 EXAMPLES = {
-    "ex19": (EX19, ["", "-da_refine 2", "-da_grid_x 20 -da_grid_y 11"]),
-    "ex14": (EX14, ["", "-da_refine 1", "-da_grid_x 9 -da_grid_y 7 -da_grid_z 6"]),
-    "ex78": (EX78, ["-da_refine 3", "-n 7 -da_refine 2"]),
+    "ex19": (EX19, ["", "-da_refine 2", "-da_grid_x 20 -da_grid_y 11"], "-snes_jacobian fd"),
+    "ex14": (EX14, ["", "-da_refine 1", "-da_grid_x 9 -da_grid_y 7 -da_grid_z 6"], ""),
+    "ex78": (EX78, ["-da_refine 3", "-n 7 -da_refine 2"], ""),
 }
 PROCS = [1, 2, 4]
 
@@ -92,7 +94,7 @@ def parse(out):
 
 def main():
     example = sys.argv[1] if len(sys.argv) > 1 else "ex19"
-    configs, grids = EXAMPLES[example]
+    configs, grids, ox_default = EXAMPLES[example]
     petsc_dir, arch = os.environ["PETSC_DIR"], os.environ["PETSC_ARCH"]
     root = Path(__file__).resolve().parent.parent
     out = root / "target" / "petsc-ref"
@@ -120,6 +122,8 @@ def main():
         for grid in grids:
             for cfg in configs:
                 common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
+                if "|" not in cfg:
+                    ox_only = ox_default
                 options = f"{grid} {common} {MONITOR}"
                 c_norms, c_lines = parse(run(out / example, np, f"{options} {c_only}"))
                 o_norms, o_lines = parse(run(ox, np, f"{options} {ox_only}"))

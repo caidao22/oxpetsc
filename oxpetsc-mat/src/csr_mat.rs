@@ -117,6 +117,36 @@ impl<T: Scalar> CsrMat<T> {
         entries
     }
 
+    /// The transpose, distributed by the column layout. Collective.
+    ///
+    /// Each entry moves to the process that owns its column, so this costs about one assembly.
+    ///
+    /// # Errors
+    ///
+    /// - `OutOfRange` if the off-process columns of a process exceed the local index limit.
+    /// - `Remote` if that happens on another process.
+    /// - `Comm` if the communication library fails.
+    #[track_caller]
+    pub fn transpose(&self) -> Result<CsrMat<T>> {
+        let _e = log_event!("MatTranspose");
+        let mut b = MatBuilder::new(&self.cols, &self.rows)?;
+        b.entries.reserve(self.local_nnz());
+        let (rstart, cstart) = (self.rows.start(), self.cols.start());
+        for i in 0..self.rows.local_size() {
+            let row = rstart + i as GlobalIndex;
+            let (dc, dv) = self.diag.row(i);
+            for (&c, &v) in dc.iter().zip(dv) {
+                b.entries.push((cstart + c as GlobalIndex, row, v));
+            }
+            let (oc, ov) = self.offd.row(i);
+            for (&c, &v) in oc.iter().zip(ov) {
+                b.entries.push((self.garray[c as usize], row, v));
+            }
+        }
+        b.inserted = true;
+        b.assemble()
+    }
+
     #[track_caller]
     fn check_vectors(&self, x: &Vector<T>, y: &Vector<T>) -> Result<()> {
         ensure!(

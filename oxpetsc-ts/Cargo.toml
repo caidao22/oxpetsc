@@ -1,0 +1,33 @@
+[package]
+name = "oxpetsc-ts"
+description = "oxpetsc time integrators with discrete adjoints"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["mpi"]
+mpi = [
+    "oxpetsc-core/mpi",
+    "oxpetsc-vec/mpi",
+    "oxpetsc-mat/mpi",
+    "oxpetsc-ksp/mpi",
+    "oxpetsc-dm/mpi",
+    "oxpetsc-snes/mpi",
+]
+# The step interface for new families of integrators. It may change until a multistep family
+# has used it.
+unstable-method = []
+
+[dependencies]
+oxpetsc-core.workspace = true
+oxpetsc-vec.workspace = true
+oxpetsc-mat.workspace = true
+oxpetsc-ksp.workspace = true
+oxpetsc-dm.workspace = true
+oxpetsc-snes.workspace = true
+
+[lints]
+workspace = true

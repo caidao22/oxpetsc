@@ -46,9 +46,36 @@ Changes that users see. oxpetsc has not had a release yet.
 - `-log_view` counts copies between host and device; `-log_view_gpu_time` times each kernel.
 - Compiled kernels are cached on disk (`OXPETSC_CACHE_DIR`).
 
+### Time integrators and adjoints (M3)
+
+- `Model`: a time-dependent problem `m(u) u' = stiff + nonstiff` given point by point, written
+  once over `Scalar`, with parameters. It replaces PETSc's `IFunction`, `IJacobian`,
+  `RHSFunction`, `RHSJacobian`, and their parameter variants.
+- `Ts`: explicit RK (`1fe` to `5dp`), DIRK (`beuler`, `cn`, and PETSc's `s212` to
+  `es325sal`), and ARKIMEX (`1bee` to `3`) from tableaux that users can add (`register_rk`,
+  `register_dirk`, `register_arkimex`), with PETSc's `basic` step controller, and
+  variable-step BDF of order 1 to 6 (`-ts_type bdf`) with PETSc's start or a DIRK start.
+- Discrete adjoints of every integrator from a record of each step: `ts.solve_recorded(...)`
+  then `rec.adjoint(&mut lambda, &mut mu)`, with gradients for the initial state and the
+  parameters. Checkpoints store every step, or follow revolve or cams under a memory limit.
+- Costs: a `Cost` gives terminal terms `φ(u(T), p)` and integrands `r(t, u, p)` point by
+  point, and `rec.adjoint_with_cost(&cost, ...)` returns `Σ φ + ∫ r dt`, with the integral by
+  the method's own quadrature, and its gradients.
+- Hessian-vector products: `rec.hessian_product(...)` and
+  `rec.hessian_product_with_cost(...)` return the gradients and `H (du0, dp)`, with second
+  derivatives from nested dual numbers and no Hessian code from users. `rec.tangent(...)`
+  gives forward sensitivities `du(T)` in one direction. A recording can be swept any number of
+  times.
+- `Scalar::sin` and `Scalar::cos`, with dual numbers, and `Scalar::from_tangent`.
+- `Snes::solve_grid` solves a function given point by point, with `-snes_jacobian
+  (ad|fd|ad_product)`; the examples' `-jacobian` option is gone.
+- `CsrMat::transpose` and `Transposer`, for repeated transposes of one sparsity pattern.
+- ILU(0) factors rows with the same columns together and reuses its analysis of a pattern,
+  about 2.5 times faster than before. `Csr::pattern_id` and `Csr::groups` are new.
+
 ### Testing against PETSc
 
-- `make compare` runs PETSc's ex2, ex19, ex14, and ex78 beside their ports in 417
-  configurations on 1, 2, and 4 processes; `make compare-cuda` runs ex2 on the GPU beside PETSc's
+- `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex20adj, ex5adj, and ex9adj beside their
+  ports in 514 configurations on 1, 2, and 4 processes; `make compare-cuda` runs ex2 on the GPU beside PETSc's
   CUDA build in 108.
 - `scripts/bench.py` times the ports against an optimized PETSc, on the CPU or with `GPU=1`.

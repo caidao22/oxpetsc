@@ -18,9 +18,9 @@ takes it, and C PETSc is the reference it is tested and timed against, configura
 configuration.
 
 > [!NOTE]
-> oxpetsc is young research software. It covers linear and nonlinear solvers on structured
-> grids; time integrators, multigrid, and unstructured meshes are not done yet, and the API will
-> change.
+> oxpetsc is young research software. It covers linear and nonlinear solvers and time
+> integrators with discrete adjoints on structured grids; multigrid and unstructured meshes are
+> not done yet, and the API will change.
 
 ## What you get over C PETSc
 
@@ -28,8 +28,10 @@ configuration.
 | --- | --- | --- |
 | **Scalar types** | one per build, fixed at configure time | `f32`, `f64`, and complex in one build |
 | **Mixed precision** | no general option | a single-precision preconditioner in a double-precision solve: `-pc_precision single` |
-| **Jacobians** | finite differences with coloring, or written by hand | exact, by automatic differentiation of the residual you already wrote: `-jacobian ad` |
-| **Matrix-free products** | finite differences | exact, by automatic differentiation: `-jacobian ad_product` |
+| **Jacobians** | finite differences with coloring, or written by hand | exact, by automatic differentiation of the residual you already wrote, by default |
+| **Matrix-free products** | finite differences | exact, by automatic differentiation: `-snes_jacobian ad_product` |
+| **Time-dependent models** | `IFunction`, `IJacobian`, `RHSFunction`, `RHSJacobian`, and their parameter Jacobians, written by hand | one function with labeled stiff and nonstiff terms; every derivative comes from it |
+| **Discrete adjoints** | written by hand for each integrator | derived for every integrator, including ones users add, from a record of its vector operations |
 | **CUDA** | chosen at configure time | loaded at run time; the same binary runs on the CPU or the GPU: `-device cuda` |
 | **GPU and CPU results** | differ in rounding | elementwise kernels give the CPU's bits, `-device_mat_mult cpu_order` makes products match too, and reductions repeat exactly from run to run |
 | **Memory and thread safety** | run-time tools: `-malloc_debug`, valgrind | checked by the compiler |
@@ -46,12 +48,40 @@ source transformation, no truncation error, and no extra code, on stable Rust. N
 picks the Jacobian with an option:
 
 ```sh
-cargo run --release --example ex19 -- -da_refine 5 -snes_monitor -jacobian ad
+cargo run --release --example ex19 -- -da_refine 5 -snes_monitor
 ```
 
 Exact Jacobians are not just more accurate; they are faster than finite differences:
 
 <p align="center"><img src="docs/img/jacobian.svg" width="100%" alt="Jacobian time in ex19: C PETSc's finite differences, oxpetsc's finite differences, and oxpetsc's automatic differentiation"></p>
+
+## Gradients from the same model
+
+A time-dependent model is one function too. It fills labeled terms of
+`m(u) u' = stiff + nonstiff`; implicit, explicit, and IMEX integrators all use it, and moving a
+term between `stiff` and `nonstiff` is the only change between them:
+
+```rust
+impl Model<2> for VanDerPol {
+    fn eval<S: Scalar>(&self, _t: f64, u: &Patch<S, 2>, p: &Params<S>, eq: &mut Terms<S, 2>) {
+        let [y, z] = *u.center();
+        eq.nonstiff = [z, S::zero()];
+        eq.stiff = [S::zero(), p.global(0) * ((S::one() - y * y) * z - y)];
+    }
+}
+
+let mut rec = ts.solve_recorded(&da, &VanDerPol, &[mu], &mut u)?;   // -ts_type cn|rk|arkimex|bdf|...
+rec.adjoint(&mut lambda, &mut mu_grad)?;                         // d u(T) / d u(0) and d u(T) / d mu
+```
+
+The adjoint is derived, not written: each step's vector operations are recorded and replayed in
+reverse, so every integrator, including tableaux users register, has an exact discrete adjoint.
+Costs `φ(u(T), p) + ∫ r(t, u, p) dt` are given point by point as well, and the integral is
+computed with the method's own stages (`rec.adjoint_with_cost`). Hessian-vector products come from the same
+record (`rec.hessian_product`), with second derivatives from nested dual numbers, and so do
+forward sensitivities (`rec.tangent`).
+Under a memory limit, checkpoints follow revolve or cams (`-ts_trajectory_max_cps_ram`), and every
+schedule gives the same gradient to the last bit.
 
 ## Compose the solver at run time
 
@@ -70,13 +100,14 @@ Each dot is one configuration: solver, grid, and process count; the white tick i
 `scripts/bench.py` runs them against an optimized C PETSc, and `scripts/readme_figures.py` draws
 this figure from its logs.
 
-- ex2's linear solves take 0.93 to 1.04 of C's time, and ex19's Newton solves 0.78 to 0.99,
+- ex2's linear solves take 0.93 to 1.04 of C's time, and ex19's Newton solves 0.76 to 0.96,
   where oxpetsc's ILU(0) solves are faster.
+- ex5adj's forward run and adjoint take 0.67 to 0.97 of C's time, and its adjoint steps 0.66
+  to 1.04.
 - On the GPU, the Krylov solve takes 0.82 to 0.94 of C's time. The total is 1.02 to 1.10, partly
   because oxpetsc starts cuSPARSE and copies the matrix in the first product.
 - Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. On the CPU, VecNorm and
-  VecMDot are up to 1.3 times slower than OpenBLAS, and ex19's ILU(0) factorization is 2.5
-  times slower, under 4 percent of the run.
+  VecMDot are up to 1.3 times slower than OpenBLAS.
 
 ## Tested against PETSc
 
@@ -89,6 +120,9 @@ and requires the same iteration counts and matching error or function norms.
 | [`ex19`](oxpetsc/examples/ex19.rs) | driven cavity, Newton | 153 | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians |
 | [`ex14`](oxpetsc/examples/ex14.rs) | Bratu problem in 3-D | 90 | all steps, with exact, finite-difference, AD, and matrix-free Jacobians |
 | [`ex78`](oxpetsc/examples/ex78.rs) | `u'' = f` on a periodic 1-D grid | 30 | all steps; periodic coupling and colorings |
+| [`ex20adj`](oxpetsc/examples/ex20adj.rs) | van der Pol, sensitivities | 29 | time steps, including adaptive RK and ARKIMEX; gradients for the initial state and `mu`, with every checkpoint schedule |
+| [`ex5adj`](oxpetsc/examples/ex5adj.rs) | Gray-Scott on a periodic 2-D grid | 54 | time steps, including adaptive DIRK and BDF; the gradient for the initial state at every grid point |
+| [`ex9adj`](oxpetsc/examples/ex9adj.rs) | generator swing equation with a fault | 14 | an integral cost and its gradients for the initial state and a parameter |
 
 ## Quick start
 
@@ -102,7 +136,7 @@ uses MPI, found through `mpicc` or `MPI_PKG_CONFIG`, and needs `libclang`:
 
 ```sh
 cargo build --release --example ex19
-mpiexec -n 4 target/release/examples/ex19 -da_refine 6 -jacobian ad -log_view
+mpiexec -n 4 target/release/examples/ex19 -da_refine 6 -log_view
 ```
 
 To use oxpetsc in your own crate (it is not on crates.io yet):
@@ -152,7 +186,7 @@ ksp.set_from_options(env.options())?;
 let info = ksp.solve(&a, &b, &mut x)?;
 ```
 
-The crate documentation of `oxpetsc-ksp`, `oxpetsc-snes`, and `oxpetsc-dm` lists their options.
+The crate documentation of `oxpetsc-ksp`, `oxpetsc-snes`, `oxpetsc-ts`, and `oxpetsc-dm` lists their options.
 
 ### On the GPU
 
@@ -184,9 +218,9 @@ flowchart LR
   classDef done fill:#2dd4bf,stroke:#0f766e,color:#0b1020
   classDef next fill:#fbbf24,stroke:#b45309,color:#0b1020
   classDef later fill:#a78bfa,stroke:#6d28d9,color:#0b1020
-  class M0,M1,M2,G1,G2 done
-  class M3,G3 next
-  class M4,M5 later
+  class M0,M1,M2,G1,G2,M3 done
+  class G3,M4 next
+  class M5 later
 ```
 
 The design, its decisions, and the GPU plan are in [`docs/design.md`](docs/design.md).
@@ -198,9 +232,9 @@ User-visible changes are in [`CHANGELOG.md`](CHANGELOG.md).
 ```sh
 make check                                      # formatting, lints, docs, and tests, with and without MPI
 make check-cuda                                 # tests that need a CUDA GPU
-make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, and ex78 against C PETSc
+make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, and the TS examples against C PETSc
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2 on the GPU against C PETSc's CUDA build
-python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19; GPU=1)
+python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj; GPU=1)
 python3 scripts/readme_figures.py               # the figures in this README, from the bench logs
 ```
 
@@ -218,6 +252,7 @@ shift with unrelated code changes. A program that uses oxpetsc can set the same 
 | `oxpetsc-ksp` | Krylov solvers and preconditioners |
 | `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation |
 | `oxpetsc-snes` | Newton's method and line searches |
+| `oxpetsc-ts` | time integrators, models, discrete adjoints, checkpoints |
 | `oxpetsc-mpitest` | programs that check oxpetsc under `mpiexec`, and the tests that run them |
 
 ## History

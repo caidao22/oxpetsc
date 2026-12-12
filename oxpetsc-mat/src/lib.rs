@@ -10,8 +10,10 @@ mod csr_mat;
 mod cuda;
 mod fd_coloring;
 mod operator;
+mod transpose;
 
 pub use csr::Csr;
 pub use csr_mat::{CsrMat, InsertMode, MatBuilder};
 pub use fd_coloring::{FdColoring, FdStep, VectorFn};
 pub use operator::Operator;
+pub use transpose::Transposer;

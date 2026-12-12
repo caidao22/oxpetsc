@@ -4,8 +4,8 @@
 Usage: readme_figures.py
 
 The timing figures read the logs of scripts/bench.py: target/bench-ex2.log, target/bench-ex19.log,
-and target/bench-gpu-ex2.log. The other figures are drawings. Animations stop under
-prefers-reduced-motion and leave the final picture.
+target/bench-gpu-ex2.log, and target/bench-ex5adj.log. The other figures are drawings. Animations
+stop under prefers-reduced-motion and leave the final picture.
 """
 
 import math
@@ -224,9 +224,9 @@ def ad():
                      f'font-size="12.5">{t}</text>')
     outputs = [
         ("Residual F(x)", "T = f64, f32, or complex", "every Newton step", TEAL, "f64"),
-        ("Exact Jacobian J", "T = Dual, one evaluation per grid point", "-jacobian ad", VIOLET,
+        ("Exact Jacobian J", "T = Dual, one evaluation per grid point", "-snes_jacobian ad", VIOLET,
          "Dual<f64, N>"),
-        ("Exact product J·v", "T = Dual seeded with v, matrix-free", "-jacobian ad_product", AMBER,
+        ("Exact product J·v", "T = Dual seeded with v, matrix-free", "-snes_jacobian ad_product", AMBER,
          "Dual<f64, 1>"),
     ]
     css = ""
@@ -306,7 +306,7 @@ def read_log(name):
     return rows
 
 
-def speed(ex2, ex19, gpu):
+def speed(ex2, ex19, gpu, ex5adj):
     """Each configuration as a dot at its oxpetsc to C time ratio, on a log axis."""
     groups = [
         ("ex2 linear solve, CPU", "KSPSolve", BLUE, ex2, None),
@@ -314,6 +314,8 @@ def speed(ex2, ex19, gpu):
         ("ex19 nonlinear solve, CPU", "SNESSolve", VIOLET, ex19, None),
         ("ex19 total, CPU", "total", VIOLET, ex19, None),
         ("ex19 AD Jacobian vs C's FD", "SNESJacobianEval", AMBER, ex19, "newton+ad"),
+        ("ex5adj adjoint, CPU", "TSAdjointStep", PINK, ex5adj, None),
+        ("ex5adj forward and adjoint, CPU", "total", PINK, ex5adj, None),
         ("ex2 linear solve, GPU", "KSPSolve", TEAL, gpu, None),
         ("ex2 total, GPU", "total", TEAL, gpu, None),
     ]
@@ -435,10 +437,10 @@ def main():
     stack()
     ad()
     logs = [os.path.join(ROOT, "target", n) for n in
-            ("bench-ex2.log", "bench-ex19.log", "bench-gpu-ex2.log")]
+            ("bench-ex2.log", "bench-ex19.log", "bench-gpu-ex2.log", "bench-ex5adj.log")]
     if all(os.path.exists(p) for p in logs):
-        ex2, ex19, gpu = (read_log(os.path.basename(p)) for p in logs)
-        speed(ex2, ex19, gpu)
+        ex2, ex19, gpu, ex5adj = (read_log(os.path.basename(p)) for p in logs)
+        speed(ex2, ex19, gpu, ex5adj)
         jacobian(ex19)
     else:
         print("skipped the timing figures: run scripts/bench.py first")

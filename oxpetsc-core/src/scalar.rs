@@ -43,6 +43,8 @@ pub trait Scalar:
     type Single: Scalar;
     /// Whether the type is complex.
     const IS_COMPLEX: bool;
+    /// Whether the type is a dual number.
+    const IS_DUAL: bool = false;
     /// The type's name in messages, for example `f64` or `complex<f64>`.
     const NAME: &'static str;
 
@@ -57,6 +59,13 @@ pub trait Scalar:
     /// Converts from `f64`.
     fn from_f64(x: f64) -> Self {
         Self::from_parts(x, 0.0)
+    }
+    /// `value` with derivative `tangent` in the first direction of the innermost dual number,
+    /// for second derivatives through nested dual numbers. Types without dual numbers drop the
+    /// tangent.
+    fn from_tangent(value: f64, tangent: f64) -> Self {
+        let _ = tangent;
+        Self::from_f64(value)
     }
     /// The real part.
     fn re(self) -> Self::Real;
@@ -74,6 +83,10 @@ pub trait Scalar:
     fn exp(self) -> Self;
     /// The natural logarithm, the principal value for complex types.
     fn ln(self) -> Self;
+    /// The sine.
+    fn sin(self) -> Self;
+    /// The cosine.
+    fn cos(self) -> Self;
     /// Whether the value has no infinite or NaN part.
     fn is_finite(self) -> bool;
     /// Converts to another scalar type, rounding to its precision. Real targets drop the imaginary part.
@@ -117,6 +130,8 @@ macro_rules! real_scalar {
             fn sqrt(self) -> Self { $t::sqrt(self) }
             fn exp(self) -> Self { $t::exp(self) }
             fn ln(self) -> Self { $t::ln(self) }
+            fn sin(self) -> Self { $t::sin(self) }
+            fn cos(self) -> Self { $t::cos(self) }
             fn is_finite(self) -> bool { $t::is_finite(self) }
         }
 
@@ -155,6 +170,8 @@ macro_rules! complex_scalar {
             fn sqrt(self) -> Self { Complex::sqrt(self) }
             fn exp(self) -> Self { Complex::exp(self) }
             fn ln(self) -> Self { Complex::ln(self) }
+            fn sin(self) -> Self { Complex::sin(self) }
+            fn cos(self) -> Self { Complex::cos(self) }
             fn is_finite(self) -> bool { Complex::is_finite(self) }
         }
     )*};

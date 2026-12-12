@@ -132,6 +132,15 @@ impl<'a, T, const D: usize> Patch<'a, T, D> {
     pub fn k(&self) -> GlobalIndex {
         self.point[2]
     }
+
+    /// The values at the point itself, on a grid of any dimension.
+    #[inline(always)]
+    pub fn center(&self) -> &[T; D] {
+        let at = self.center * D;
+        debug_assert!(at + D <= self.data.len());
+        // SAFETY: the center is a point of the local vector or stencil box the patch was made on.
+        unsafe { &*(self.data.as_ptr().add(at) as *const [T; D]) }
+    }
 }
 
 impl<T, P: GridPoint, const D: usize> Index<P> for Patch<'_, T, D> {
@@ -299,6 +308,34 @@ impl Da {
             }
         }
         log::add_flops(fun.flops() * walk.owned.len() as f64);
+        Ok(())
+    }
+}
+
+impl Da {
+    /// Calls `visit(n, x)` for each owned point, the `n`-th of a global vector, with its patch of
+    /// `local`, a ghosted array from [`Da::local_vec`] whose ghost values are current.
+    ///
+    /// Unlike [`Da::eval_points`], the scalar type is fixed by the caller, so `visit` can pass
+    /// values of that type, such as dual numbers seeded with parameters, to generic code.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `local` does not hold `D` values per ghosted point.
+    #[track_caller]
+    pub fn visit_points<S: Scalar, const D: usize>(
+        &self,
+        local: &[S],
+        mut visit: impl FnMut(usize, &Patch<S, D>),
+    ) -> Result<()> {
+        self.check_view::<D>(local.len(), self.ghosted())?;
+        let walk = Walk::new(self);
+        let strides = walk.ghosted_strides();
+        let mut x = Patch::new(local, 0, strides, [0; 3], &walk);
+        walk.for_each(|n, center, p| {
+            x.move_to(center, p, &walk);
+            visit(n, &x);
+        });
         Ok(())
     }
 }

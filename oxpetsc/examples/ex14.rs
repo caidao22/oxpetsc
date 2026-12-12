@@ -3,29 +3,18 @@
 //! Solves `-lap(u) - lambda e^u = 0` on the unit cube with `u = 0` on the boundary, by finite
 //! differences on a 7-point stencil and Newton's method.
 //!
-//! Options: -par sets lambda (0 < lambda < 6.81), -jacobian (exact|fd|ad) the Jacobian, the grid
-//! reads the -da_ options (default 4 by 4 by 4), and the solver reads the -snes_, -ksp_, and -pc_
-//! options. For example:
+//! The solver derives the exact Jacobian from the residual by automatic differentiation, where C
+//! PETSc's example codes it by hand.
 //!
-//!   mpiexec -n 4 ex14 -da_refine 2 -snes_monitor -jacobian ad
+//! Options: -par sets lambda (0 < lambda < 6.81), the grid reads the -da_ options (default 4 by 4
+//! by 4), and the solver reads the -snes_, -ksp_, and -pc_ options. For example:
+//!
+//!   mpiexec -n 4 ex14 -da_refine 2 -snes_monitor
 
 use oxpetsc::{
-    AdJacobian, CsrMat, Da, DaBuilder, Env, FdColoring, GlobalIndex, Jacobian, MatBuilder,
-    NormType, Patch, PointFunction, Result, Scalar, Snes, Stencil, Vector, cfmt, ensure,
+    Da, DaBuilder, Env, GlobalIndex, NormType, Patch, PointFunction, Result, Scalar, Snes, Stencil,
+    Vector, cfmt, ensure,
 };
-
-#[derive(Clone, Copy, PartialEq)]
-enum JacobianType {
-    Exact,
-    Fd,
-    Ad,
-}
-
-oxpetsc::option_choices!(JacobianType {
-    "exact" => JacobianType::Exact,
-    "fd" => JacobianType::Fd,
-    "ad" => JacobianType::Ad,
-});
 
 /// The residual, scaled by the cell volume.
 struct Bratu {
@@ -77,11 +66,6 @@ fn main() -> Result<()> {
         OutOfRange,
         "Lambda is out of range"
     );
-    let jacobian = options.read(
-        "jacobian",
-        JacobianType::Exact,
-        "Jacobian: exact formula, finite differences, or AD",
-    )?;
     let da = DaBuilder::new_3d(comm, 4, 4, 4)
         .stencil(Stencil::Star)
         .set_from_options(options)?
@@ -95,37 +79,9 @@ fn main() -> Result<()> {
 
     let mut x = da.global_vector();
     initial_guess(&bratu, &da, &mut x)?;
-    let mut local = da.local_vec();
-    let mut residual =
-        |x: &Vector<f64>, f: &mut Vector<f64>| da.eval_points(&bratu, x, f, &mut local);
-    let info = match jacobian {
-        JacobianType::Exact => {
-            let mut j = da.create_matrix()?;
-            let mut compute =
-                |x: &Vector<f64>, j: &mut CsrMat<f64>| exact_jacobian(&da, &bratu, x, j);
-            snes.solve(
-                &mut residual,
-                Jacobian::Matrix(&mut j, &mut compute),
-                &mut x,
-            )?
-        }
-        JacobianType::Fd => {
-            let mut fd = FdColoring::new(da.create_matrix()?, &da.coloring())?;
-            snes.solve(&mut residual, Jacobian::Coloring(&mut fd), &mut x)?
-        }
-        JacobianType::Ad => {
-            let mut ad = AdJacobian::new(&da);
-            let mut j = da.create_matrix()?;
-            let mut compute = |x: &Vector<f64>, j: &mut CsrMat<f64>| ad.compute(&bratu, x, j);
-            snes.solve(
-                &mut residual,
-                Jacobian::Matrix(&mut j, &mut compute),
-                &mut x,
-            )?
-        }
-    };
+    let info = snes.solve_grid(&da, &bratu, &mut x)?;
     let mut f = da.global_vector();
-    residual(&x, &mut f)?;
+    da.eval_points(&bratu, &x, &mut f, &mut da.local_vec())?;
     let fnorm = f.norm(NormType::Two)?;
     if comm.rank() == 0 {
         println!(
@@ -159,38 +115,5 @@ fn initial_guess(p: &Bratu, da: &Da, x: &mut Vector<f64>) -> Result<()> {
             }
         }
     }
-    Ok(())
-}
-
-/// The Jacobian by its formula, in the pattern of [`Da::create_matrix`].
-fn exact_jacobian(da: &Da, p: &Bratu, x: &Vector<f64>, j: &mut CsrMat<f64>) -> Result<()> {
-    let mut local = da.local_vec();
-    da.global_to_local(x, &mut local)?;
-    let u = da.ghosted_view::<f64, 1>(&local)?;
-    let [cx, cy, cz, sc] = p.coefficients();
-    let mut builder = MatBuilder::square(da.layout());
-    let r = da.owned();
-    for k in r.zs..r.ze {
-        for jj in r.ys..r.ye {
-            for i in r.xs..r.xe {
-                let row = da.global_index((i, jj, k), 0);
-                let boundary = p.on_boundary([i, jj, k]);
-                let diag = 2.0 * (cx + cy + cz) - sc * u[(i, jj, k)][0].exp();
-                builder.insert(row, row, if boundary { 1.0 } else { diag })?;
-                for (d, w) in [(0, cx), (1, cy), (2, cz)] {
-                    for s in [-1, 1] {
-                        let mut q = [i, jj, k];
-                        q[d] += s;
-                        // Boundary rows keep the stencil's pattern with zeros, as in PETSc.
-                        if (0..p.m[d]).contains(&q[d]) {
-                            let col = da.global_index((q[0], q[1], q[2]), 0);
-                            builder.insert(row, col, if boundary { 0.0 } else { -w })?;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    *j = builder.assemble()?;
     Ok(())
 }

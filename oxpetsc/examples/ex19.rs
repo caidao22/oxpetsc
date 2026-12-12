@@ -10,20 +10,19 @@
 //!
 //! The lid moves with velocity -lidvelocity, and buoyancy drives the flow with the Grashof
 //! number. Five-point finite differences with upwinding for convection give the residual. Newton's
-//! method solves it with a Jacobian from finite differences with coloring, or with -jacobian ad
-//! from automatic differentiation of the same residual code, or matrix-free with -jacobian
-//! ad_product, where automatic differentiation gives exact Jacobian-vector products.
+//! method solves it with the exact Jacobian, which the solver derives from the same residual code
+//! by automatic differentiation. `-snes_jacobian fd` uses finite differences with coloring, as C
+//! PETSc's example does, and `-snes_jacobian ad_product` is matrix-free with exact products.
 //!
 //! Options: -lidvelocity, -prandtl, and -grashof set the parameters, -scalar (f64|f32) the scalar
-//! type, -jacobian (fd|ad|ad_product) the Jacobian, the grid reads the -da_ options (default 4 by
-//! 4, refine with -da_refine), and the solver reads the -snes_, -ksp_, and -pc_ options. For
-//! example:
+//! type, the grid reads the -da_ options (default 4 by 4, refine with -da_refine), and the solver
+//! reads the -snes_, -ksp_, and -pc_ options. For example:
 //!
 //!   mpiexec -n 2 ex19 -da_refine 3 -snes_monitor -ksp_type fgmres
 
 use oxpetsc::{
-    AdJacobian, AdProduct, Comm, CsrMat, Da, DaBuilder, Env, FdColoring, GlobalIndex, Jacobian,
-    Options, Patch, PointFunction, RealScalar, Result, Scalar, Snes, Stencil, Vector, cfmt,
+    Comm, Da, DaBuilder, Env, GlobalIndex, Options, Patch, PointFunction, RealScalar, Result,
+    Scalar, Snes, Stencil, Vector, cfmt,
 };
 
 const U: usize = 0;
@@ -40,19 +39,6 @@ enum ScalarType {
 oxpetsc::option_choices!(ScalarType {
     "f64" => ScalarType::F64,
     "f32" => ScalarType::F32,
-});
-
-#[derive(Clone, Copy, PartialEq)]
-enum JacobianType {
-    Fd,
-    Ad,
-    AdProduct,
-}
-
-oxpetsc::option_choices!(JacobianType {
-    "fd" => JacobianType::Fd,
-    "ad" => JacobianType::Ad,
-    "ad_product" => JacobianType::AdProduct,
 });
 
 struct Params {
@@ -183,11 +169,6 @@ fn run<T: RealScalar>(comm: &Comm, options: &Options) -> Result<()> {
         false,
         "draw contour plots (not supported, ignored)",
     )?;
-    let jacobian = options.read(
-        "jacobian",
-        JacobianType::Fd,
-        "Jacobian: finite differences, AD, or matrix-free AD products",
-    )?;
 
     let mut snes = Snes::<T>::new(comm);
     snes.set_from_options(options)?;
@@ -203,26 +184,7 @@ fn run<T: RealScalar>(comm: &Comm, options: &Options) -> Result<()> {
     let mut x = da.global_vector();
     initial_guess(&params, &da, &mut x)?;
     let cavity = Cavity::new(&params, &da);
-    let mut local = da.local_vec();
-    let residual = |x: &Vector<T>, f: &mut Vector<T>| da.eval_points(&cavity, x, f, &mut local);
-    let info = match jacobian {
-        JacobianType::Fd => {
-            let mut fd = FdColoring::new(da.create_matrix()?, &da.coloring())?;
-            snes.solve(residual, Jacobian::Coloring(&mut fd), &mut x)?
-        }
-        JacobianType::Ad => {
-            let mut ad = AdJacobian::new(&da);
-            let mut j = da.create_matrix()?;
-            let mut compute = |x: &Vector<T>, j: &mut CsrMat<T>| ad.compute(&cavity, x, j);
-            snes.solve(residual, Jacobian::Matrix(&mut j, &mut compute), &mut x)?
-        }
-        JacobianType::AdProduct => {
-            let mut ad = AdProduct::new(&da);
-            let mut product =
-                |x: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>| ad.apply(&cavity, x, a, y);
-            snes.solve(residual, Jacobian::Product(&mut product), &mut x)?
-        }
-    };
+    let info = snes.solve_grid(&da, &cavity, &mut x)?;
     if comm.rank() == 0 {
         println!("Number of SNES iterations = {}", info.iterations);
     }

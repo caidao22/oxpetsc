@@ -4,30 +4,13 @@
 //! point 0 reads the ghost point -1, which holds point `m - 1`. The source `sin(2 pi x)` has mean
 //! zero, so the singular system is consistent.
 //!
-//! Options: -n sets the number of points (default 5), -jacobian (exact|fd|ad) the Jacobian, the
-//! grid reads the -da_ options, and the solver reads the -snes_, -ksp_, and -pc_ options. For
-//! example:
+//! Options: -n sets the number of points (default 5), the grid reads the -da_ options, and the
+//! solver reads the -snes_, -ksp_, and -pc_ options. For example:
 //!
 //!   mpiexec -n 2 ex78 -da_refine 3 -pc_type jacobi -snes_monitor
 
-use oxpetsc::{
-    AdJacobian, Boundary, CsrMat, Da, DaBuilder, Env, FdColoring, GlobalIndex, Jacobian,
-    MatBuilder, Patch, PointFunction, Result, Scalar, Snes, Vector,
-};
+use oxpetsc::{Boundary, DaBuilder, Env, GlobalIndex, Patch, PointFunction, Result, Scalar, Snes};
 use std::f64::consts::PI;
-
-#[derive(Clone, Copy, PartialEq)]
-enum JacobianType {
-    Exact,
-    Fd,
-    Ad,
-}
-
-oxpetsc::option_choices!(JacobianType {
-    "exact" => JacobianType::Exact,
-    "fd" => JacobianType::Fd,
-    "ad" => JacobianType::Ad,
-});
 
 /// `f_i = (u_{i-1} - 2 u_i + u_{i+1}) / h^2 - sin(2 pi i h)`.
 struct Periodic {
@@ -49,11 +32,6 @@ fn main() -> Result<()> {
     let comm = env.world();
     options.section("ex78");
     let n = options.read("n", 5, "number of grid points before refinement")?;
-    let jacobian = options.read(
-        "jacobian",
-        JacobianType::Exact,
-        "Jacobian: exact formula, finite differences, or AD",
-    )?;
     let da = DaBuilder::new_1d(comm, n)
         .boundary(&[Boundary::Periodic])
         .set_from_options(options)?
@@ -63,39 +41,6 @@ fn main() -> Result<()> {
     snes.set_from_options(options)?;
 
     let mut x = da.global_vector();
-    let mut local = da.local_vec();
-    let residual = |x: &Vector<f64>, f: &mut Vector<f64>| da.eval_points(&fun, x, f, &mut local);
-    match jacobian {
-        JacobianType::Exact => {
-            let mut j = da.create_matrix()?;
-            let mut compute = |_: &Vector<f64>, j: &mut CsrMat<f64>| exact_jacobian(&da, j);
-            snes.solve(residual, Jacobian::Matrix(&mut j, &mut compute), &mut x)?
-        }
-        JacobianType::Fd => {
-            let mut fd = FdColoring::new(da.create_matrix()?, &da.coloring())?;
-            snes.solve(residual, Jacobian::Coloring(&mut fd), &mut x)?
-        }
-        JacobianType::Ad => {
-            let mut ad = AdJacobian::new(&da);
-            let mut j = da.create_matrix()?;
-            let mut compute = |x: &Vector<f64>, j: &mut CsrMat<f64>| ad.compute(&fun, x, j);
-            snes.solve(residual, Jacobian::Matrix(&mut j, &mut compute), &mut x)?
-        }
-    };
+    snes.solve_grid(&da, &fun, &mut x)?;
     env.finalize()
-}
-
-/// The constant Jacobian. Entries add up, as when the grid has fewer than 3 points.
-fn exact_jacobian(da: &Da, j: &mut CsrMat<f64>) -> Result<()> {
-    let h = 1.0 / da.mx() as f64;
-    let mut builder = MatBuilder::square(da.layout());
-    let r = da.owned();
-    for i in r.xs..r.xe {
-        let row = da.global_index(i, 0);
-        for (di, v) in [(-1, 1.0), (0, -2.0), (1, 1.0)] {
-            builder.add(row, da.global_index(i + di, 0), v / (h * h))?;
-        }
-    }
-    *j = builder.assemble()?;
-    Ok(())
 }

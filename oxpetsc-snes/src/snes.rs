@@ -3,6 +3,7 @@
 use crate::linesearch::{LineSearch, LineSearchReason, Problem, Vectors};
 use crate::mffd::{Mffd, MffdParams, Residual};
 use oxpetsc_core::{Comm, Options, RealScalar, Result, Scalar, bail, cfmt, ensure, log_event};
+use oxpetsc_dm::{AdJacobian, AdProduct, Da, PointFunction};
 use oxpetsc_ksp::{Ksp, PcType};
 use oxpetsc_mat::{CsrMat, FdColoring, FdStep, Operator};
 use oxpetsc_vec::{Layout, NormType, Vector};
@@ -113,6 +114,23 @@ impl<T: Scalar> std::fmt::Debug for Jacobian<'_, T> {
     }
 }
 
+/// How [`Snes::solve_grid`] forms derivatives of a function given point by point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JacobianSource {
+    /// The exact Jacobian matrix, by automatic differentiation.
+    Ad,
+    /// The Jacobian matrix by finite differences with a coloring.
+    Fd,
+    /// No matrix: exact Jacobian-vector products by automatic differentiation.
+    AdProduct,
+}
+
+oxpetsc_core::option_choices!(JacobianSource {
+    "ad" => JacobianSource::Ad,
+    "fd" => JacobianSource::Fd,
+    "ad_product" => JacobianSource::AdProduct,
+});
+
 /// A nonlinear solver for `F(x) = 0` (PETSc's `SNES`): Newton's method with a line search.
 ///
 /// Each iteration solves `J(x) y = F(x)` with a [`Ksp`] and sets `x = x - lambda y`, where the
@@ -184,6 +202,7 @@ pub struct Snes<T: Scalar> {
     mf: bool,
     mf_operator: bool,
     mffd: MffdParams,
+    jacobian: JacobianSource,
     // f, y, w, g: the function, the Newton step, and the line search's trial point and function.
     // For matrix-free products also u, F(u), and the perturbed point.
     work: Vec<Vector<T>>,
@@ -219,6 +238,7 @@ impl<T: Scalar> Snes<T> {
                 error_rel: <T::Real as RealScalar>::EPSILON.to_f64().sqrt(),
                 umin: 1e-6,
             },
+            jacobian: JacobianSource::Ad,
             work: Vec::new(),
         }
     }
@@ -275,6 +295,17 @@ impl<T: Scalar> Snes<T> {
         self.mf_operator = operator_only;
         self.mf = both;
         self
+    }
+
+    /// Chooses how [`Snes::solve_grid`] forms derivatives (`-snes_jacobian`).
+    pub fn set_jacobian_source(&mut self, source: JacobianSource) -> &mut Self {
+        self.jacobian = source;
+        self
+    }
+
+    /// How [`Snes::solve_grid`] forms derivatives.
+    pub fn jacobian_source(&self) -> JacobianSource {
+        self.jacobian
     }
 
     /// The linear solver.
@@ -337,6 +368,8 @@ impl<T: Scalar> Snes<T> {
         )?;
         let mf = "matrix-free Jacobian products and no Jacobian matrix";
         self.mf = o.read("snes_mf", self.mf, mf)?;
+        let jac = "derivatives of a function given point by point";
+        self.jacobian = o.read("snes_jacobian", self.jacobian, jac)?;
         let step = "step rule of the matrix-free products";
         self.mffd.step = o.read("mat_mffd_type", self.mffd.step, step)?;
         let err = o.read_optional(
@@ -460,7 +493,87 @@ impl<T: Scalar> Snes<T> {
         }
         Ok(info)
     }
+}
 
+impl<T: RealScalar> Snes<T> {
+    /// Solves `F(x) = 0` for a function given point by point on `da`, starting from the given
+    /// `x`. Collective.
+    ///
+    /// The solver derives the Jacobian from `fun` as `-snes_jacobian` chooses: exactly by
+    /// automatic differentiation (the default), by finite differences with a coloring, or as
+    /// matrix-free products by automatic differentiation. `-snes_mf` and `-snes_mf_operator`
+    /// work as in [`Snes::solve`].
+    ///
+    /// # Examples
+    ///
+    /// Solves `x_i^2 = 2` at every point of a grid.
+    ///
+    /// ```
+    /// use oxpetsc_core::{Comm, Scalar};
+    /// use oxpetsc_dm::{DaBuilder, Patch, PointFunction};
+    /// use oxpetsc_snes::Snes;
+    ///
+    /// struct F;
+    /// impl PointFunction<1> for F {
+    ///     fn eval<S: Scalar>(&self, x: &Patch<S, 1>) -> [S; 1] {
+    ///         let [u] = x[0];
+    ///         [u * u - S::from_f64(2.0)]
+    ///     }
+    /// }
+    ///
+    /// # fn main() -> oxpetsc_core::Result<()> {
+    /// let da = DaBuilder::new_1d(&Comm::serial(), 3).build()?;
+    /// let mut x = da.global_vector::<f64>();
+    /// x.set(1.0);
+    /// let info = Snes::new(da.comm()).solve_grid(&da, &F, &mut x)?;
+    /// assert!(info.reason.converged());
+    /// assert!((x.as_slice()[0] - 2.0_f64.sqrt()).abs() < 1e-10);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `x` does not belong to `da` or `D` is not its number of degrees of
+    ///   freedom.
+    /// - Errors of [`Snes::solve`].
+    #[track_caller]
+    pub fn solve_grid<F: PointFunction<D>, const D: usize>(
+        &mut self,
+        da: &Da,
+        fun: &F,
+        x: &mut Vector<T>,
+    ) -> Result<SnesInfo> {
+        ensure!(
+            D == da.dof() && x.layout().same(da.layout()),
+            Incompatible,
+            "x and a function with {D} values per point need the grid's layout and {} values",
+            da.dof()
+        );
+        let mut local = da.local_vec();
+        let residual = |x: &Vector<T>, f: &mut Vector<T>| da.eval_points(fun, x, f, &mut local);
+        match self.jacobian {
+            JacobianSource::Ad => {
+                let mut ad = AdJacobian::new(da);
+                let mut j = da.create_matrix()?;
+                let mut compute = |x: &Vector<T>, j: &mut CsrMat<T>| ad.compute(fun, x, j);
+                self.solve(residual, Jacobian::Matrix(&mut j, &mut compute), x)
+            }
+            JacobianSource::Fd => {
+                let mut fd = FdColoring::new(da.create_matrix()?, &da.coloring())?;
+                self.solve(residual, Jacobian::Coloring(&mut fd), x)
+            }
+            JacobianSource::AdProduct => {
+                let mut ad = AdProduct::new(da);
+                let mut product =
+                    |x: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>| ad.apply(fun, x, a, y);
+                self.solve(residual, Jacobian::Product(&mut product), x)
+            }
+        }
+    }
+}
+
+impl<T: Scalar> Snes<T> {
     fn newton(
         &mut self,
         func: &Residual<'_, T>,

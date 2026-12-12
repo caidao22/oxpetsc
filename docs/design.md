@@ -274,7 +274,7 @@ G1 and G2 come before M3.
   point against its stencil (section 15). One evaluation covers up to 20 inputs, with the lanes
   rounded up to a multiple of 4, since unused lanes cost more than their arithmetic: on ex19 (20
   inputs), 20 lanes took 0.033 s per two Jacobians, 8 lanes 0.048 s, and 24 lanes 0.049 s. ex19
-  selects it with `-jacobian ad` without changing its residual code. The AD Jacobian equals a hand-coded one to 1e-14 (Bratu in `dm-check`) and
+  selects it with `-snes_jacobian ad` without changing its residual code. The AD Jacobian equals a hand-coded one to 1e-14 (Bratu in `dm-check`) and
   equals column-by-column differentiation exactly. `compare-snes.py ex19` runs 27 AD configurations
   against C's finite-difference Jacobian. Iteration counts and line search steps are equal, and
   norms differ by at most 7e-6 of the previous norm, the effect of the finite-difference error.
@@ -285,13 +285,113 @@ G1 and G2 come before M3.
   and with the AD Jacobian against C's finite differences. The total time is 0.79 to 1.00 of the C
   time. The ILU(0) solves take 0.64 to 0.92 of the C time, and the matrix product 0.76 to 1.03.
   The AD Jacobian takes 0.41 to 0.49 of the time of C's finite-difference Jacobian, and oxpetsc's
-  own finite-difference Jacobian 0.48 to 0.90. The factorization is about 2.5 times slower than
-  C's on 1 process, and the function evaluations 1.2 to 1.7 times slower, but together they take
-  under 4 percent of the time. These times are from after the grid gained 1-D, 3-D, and periodic
-  support.
+  own finite-difference Jacobian 0.48 to 0.90. The function evaluations are 1.2 to 1.7 times
+  slower, under 1 percent of the time. These times are from after the grid gained 1-D, 3-D, and
+  periodic support. (The factorization, then 2.5 times slower, was fixed in M3.)
 - ex2 after M2: the solve takes 0.95 to 1.04 of the C time and the total 0.95 to 1.02.
 - M2 is complete. Left for later from section 12: the manual with its options index and PETSc
   guide. Null spaces (`MatNullSpace`) are not done.
+
+### M3 results
+
+- New crate `oxpetsc-ts`. A `Model<D>` fills `stiff`, `nonstiff`, and the diagonal `mass` at a
+  grid point (decision 11); `Params<S>` passes replicated parameters, seeded with dual numbers
+  for parameter derivatives. A system of a few unknowns is a grid of one point
+  (`Ts::system_grid`). `Ts` runs three families of Runge-Kutta tableaux: explicit RK (`1fe`,
+  `2a`, `2b`, `3`, `3bs`, `4`, `5f`, `5dp`), diagonally implicit DIRK (`beuler`, `cn`, `s212`,
+  `es122sal`, `es213sal`, `es324sal`, `es325sal`), and ARKIMEX (`1bee`, `ars122`, `a2`, `l2`,
+  `2c`, `2d`, `2e`, `prssp2`, `3`), with PETSc's coefficients, PETSc's `basic` controller with
+  its defaults, and PETSc's `matchstep` handling of the final time. Backward Euler and
+  Crank-Nicolson are DIRK tableaux (`-ts_type beuler|cn` select them), so there is no separate
+  θ-method; DIRK takes models with any diagonal mass, and an explicit first stage uses the
+  slope `f/m`, zero where `m = 0`. Users add tableaux with `register_rk`, `register_dirk`, and
+  `register_arkimex`.
+- BDF of order 1 to 6 (`-ts_type bdf -ts_bdf_order k`), variable step as PETSc's `TSBDF`: the
+  coefficients come from the Lagrange polynomial through the actual times, the initial guess
+  extrapolates the past states, and the error estimate is PETSc's. It takes any diagonal mass,
+  so index-1 DAEs too. It starts as PETSc does (a backward Euler half step, then the order
+  rises by one per step), or with `-ts_bdf_start dirk` by `es324sal` steps, which keeps fixed
+  steps at full order up to 4 (the half step limits them to 2). Integral costs integrate the
+  step's interpolating polynomial over the step (order k + 1). The runner keeps the past
+  states: a step reads them as inputs (`StepContext::history`) and names those it keeps
+  (`Step::keep`), so a step's record has several inputs, a state checkpoint holds the window,
+  and the reverse sweep carries one adjoint per past state between steps, hidden from users.
+  BDF is 140 lines with no adjoint code, and its adjoints, tangents, and Hessian products need
+  none either. `compare-ts.py ex5adj` matches C's adaptive steps, with rejections, for orders 2
+  to 6 on 1, 2, and 4 processes; C's `TSBDF` has no adjoint, so its gradients are checked
+  against central differences, and every schedule gives the same gradients to the bit.
+- Each step is recorded through `StepContext` as three kinds of operations on numbered vectors:
+  linear combinations, function evaluations, and Newton solves of `m(x) σ (x - z) - f(x) = 0`.
+  The three families take about 190 lines, with no adjoint code.
+  The reverse sweep transposes the combinations, applies `Jᵀ` from per-point AD to evaluations,
+  and solves `(∂G/∂x)ᵀ w = x̄` for each Newton solve with the SNES's KSP on an explicit `Jᵀ`.
+  Parameter gradients take one `Dual<T, 1>` pass per parameter. `Transposer` moves the values
+  of a Jacobian into its transpose's pattern, found once, with one message per neighbor.
+- Checkpoints hold a state (one vector) or a step's record compacted to the values its adjoint
+  reads (CN: three vectors, `u`, the stage base `z`, and the solution). Schedules: store-all,
+  offline revolve (the closed form of the binomial cost, with the initial state counted as a
+  checkpoint as in PETSc), and cams, which here is oxpetsc's own dynamic program over both
+  kinds with PETSc's cost model, since C's libcams is external. The last step's record is kept, as in PETSc's first turn. A unit test
+  checks that every schedule gives the store-all gradients to the bit, and another that
+  every method's adjoint matches central differences to 1e-6.
+- `compare-ts.py ex20adj` (29 configurations, one process): the step sequences, including
+  adaptive RK and ARKIMEX runs with rejections, equal C's, and the printed gradients agree to
+  every digit, with store-all, states only, revolve, and cams. `compare-ts.py ex5adj` (54
+  configurations on 1, 2, and 4 processes) compares the full gradient field. C's DIRK adjoint
+  fails on both examples (`ADJOINT_DIVERGED_LINEAR_SOLVE`, for every tableau tried), so DIRK is
+  compared on its adaptive forward steps (`s212`, `es213sal`, `es324sal`), and its gradients
+  against central differences in the unit test, with and without a state-dependent mass.
+- Costs `J_c = Σ φ_c(u(T), p) + ∫ Σ r_c dt`: a `Cost<D>` gives the terminal terms `φ_c` and
+  the integrands `r_c` point by point, written once over the scalar type, either one zero by
+  default. Each step reports its quadrature, `h Σ b_i r(t_i, Y_i)`
+  over its stages, so the integral has the method's order (CN and backward Euler give C's
+  rules; ARKIMEX uses its implicit weights). The stages are already in the record, so the cost
+  is given at adjoint time, `rec.adjoint_with_cost(&cost, &mut lambda, &mut mu, &mut value)`,
+  which also returns the values. `∂r/∂u` comes from the AD Jacobian of the integrands
+  applied transposed to ones (`D` costs per Jacobian), `∂r/∂p` from one dual pass per
+  parameter; the terminal terms are the same code at `u(T)` with weight 1. Linear terminal
+  terms can still be given through `lambda` and `mu` on entry. `compare-ts.py ex9adj` (14 configurations, the swing equation with a fault)
+  matches C's integral and gradients to every printed digit, with RK, CN, and backward Euler,
+  adaptive steps, and every schedule.
+- Hessian-vector products (second-order adjoints), forward over reverse:
+  `rec.hessian_product(&mut lambda, &mut mu, hv)` returns the gradients and `H (du0, dp)` for
+  the initial state and the parameters, with costs too (`hessian_product_with_cost`). Each step's tangents come from
+  its record (a tangent evaluation per `Eval`, a linear solve per `Newton`), and the reverse
+  sweep adds `J̇ᵀ w` to each transposed product, with `J̇` from an AD Jacobian on dual values
+  and parameter terms from nested dual numbers (`Scalar::from_tangent` puts a tangent in the
+  innermost dual). Users write no Hessian terms. The tangents at the checkpoints come from a
+  forward tangent sweep, and recomputed segments carry their tangents, so every schedule gives
+  the same products to the bit. A point-by-point terminal term gets its second-order seed
+  from the tangent `u̇(T)` the sweep computes first; other terminal costs pass their seeds in
+  `hu` and `hp` on entry, as PETSc's `Lambda2` and `Mup2`, with `u̇(T)` from
+  `rec.tangent(&du0, &dp, &mut du)`: forward sensitivities in one direction from the same
+  records, matching central differences to 1e-8 with every schedule. A recording is
+  reusable (`&mut self`): store-all keeps its checkpoints, and under a memory limit the next
+  sweep first reruns the forward steps from the kept initial state. The unit tests match
+  central differences of the gradients to 1e-9 (CN, RK4, DIRK, and ARKIMEX, with mass and
+  integral costs), and `ts-check` repeats it on 1 to 4 processes with equal products. C's
+  second-order examples need TAO and hand-written Hessian terms, so there is no C comparison.
+- SNES takes models the same way: `Snes::solve_grid(&da, &f, &mut x)` with `-snes_jacobian
+  ad|fd|ad_product`, default `ad`. ex19, ex14, and ex78 use it.
+- Timing (`bench.py ex5adj`, 64x64 for 100 steps and 256x256 for 20, best of 3, 1, 2, and 4
+  processes, against `arch-leapfrog-double-opt`): the forward run plus the adjoint takes 0.75
+  to 0.97 of C's time with CN, 0.76 to 0.94 with CN storing states only, and 0.67 to 0.97
+  with RK4. The adjoint steps take 0.73 to 1.04 of C's time with CN and 0.66 to 0.94 with RK4.
+  The RK4 forward steps take 1.5 to 2.4 times C's, under 7 percent of the total.
+- ILU(0) after M3: the factorization treats each group of rows with the same columns together,
+  as the solves already did, and writes the factors directly in the layout of the solves. It
+  keeps the analysis of a pattern (groups, layout) while the matrix keeps its
+  `Csr::pattern_id`, and keeps a second one, since an adjoint alternates between a matrix and its
+  transpose. The setup took 2.1 times C's time on ex5adj and 2.4 times on ex19; it now takes 0.89
+  to 1.06 and 0.71 to 0.82, and ex5adj's KSPSolve 0.84 to 1.05 (C's KSPSolveTranspose added).
+  CN runs of ex5adj took 0.89 to 1.16 of C's time before. ex2's ILU(0) solves are unchanged,
+  and ex19's Newton solves take 0.76 to 0.96. Comparing a row with the next by length and first
+  column before memcmp halved ex2's assembly (0.12 s to 0.07 s on 1000x1000).
+- A model's `eval` must be inlined into the point loop: without `#[inline]`, the Gray-Scott
+  function evaluation is 2.5 times slower, because the caller reloads the terms the call
+  stored, and the two stores cannot be forwarded to the one wide load.
+- Not in M3: variable-order BDF, online and disk checkpoints,
+  `TSInterpolate`, PETSc's DIRK tableaux of order 6 and above, and models with mass in ARKIMEX.
 
 ## 14. Decisions
 
@@ -343,28 +443,34 @@ G1 and G2 come before M3.
     each operation (forward over reverse), with second derivatives from nested dual numbers, so
     users write no Hessian products. Methods that use the Jacobian inside a step (Rosenbrock) come last,
     since their adjoints need higher derivatives. dolfin-adjoint is the precedent. M3 ships
-    the families PETSc has adjoints for, so gradients can be compared: θ-methods (beuler, cn,
-    theta in both forms), explicit RK from tableaux (default `3bs`), and ARKIMEX from tableau
-    pairs. BDF comes after M3. A transposed solve forms `Jᵀ` explicitly and runs the usual KSP
+    three families of tableaux: explicit RK (default `3bs`), DIRK (with backward Euler and
+    Crank-Nicolson as tableaux, in place of PETSc's θ-methods), and ARKIMEX pairs, and BDF of
+    order 1 to 6, whose past states the runner carries through records, checkpoints, and
+    adjoints. A transposed solve forms `Jᵀ` explicitly and runs the usual KSP
     and preconditioner on `σI − Jᵀ`, so every solver, including later external ones and the
     GPU path, works in adjoints without transpose code of its own. The reverse sweep recomputes
     `J` and the preconditioner at each step anyway, so the transpose is the only added cost.
     C offers the same as `-ksp_use_explicittranspose`; here it is the only way.
     A checkpoint holds either the state, from which the reverse sweep reruns a segment to
     rebuild its tape, or the step's stage values, which spare it the rerun. Schedules implement a trait; M3 has store-all, revolve, and CAMS
-    in memory for a known number of steps. A checkpoint records `t`, `dt`, and controller state
-    so reruns repeat the forward run exactly. Adaptive steps use the tableaux's embedded error
+    in memory for a known number of steps. The recording keeps each step's `t` and `dt`, and
+    reruns skip the controller, so they repeat the forward run exactly. Adaptive steps use the tableaux's embedded error
     estimates and a controller that repeats PETSc's `basic` step sequence. The adjoint treats
     accepted step sizes as constants and leaves rejected steps off the tape, as C does.
     Adaptive runs use store-all; online schedules and disk come after M3. A recorded forward
-    run returns a recording that owns the checkpoints: `ts.solve_recorded(&model, &mut u)`,
-    then `rec.adjoint(&model, &p, &costs)` as often as needed, so the compiler rules out an
-    adjoint without a forward run. Costs are terminal or integral generic functions; the
-    integrator accumulates integrals, which replaces PETSc's quadrature TS. Models receive
-    parameters as `&Params<S>`; in M3 it holds a replicated slice (`p.global()`), and a
+    run returns a recording that owns the checkpoints and borrows the stepper, grid, model, and
+    parameters: `ts.solve_recorded(&da, &model, &p, &mut u)`, then `rec.adjoint(&mut lambda,
+    &mut mu)`, so the compiler rules out an adjoint without a forward run or after the model
+    changed. The recording can be swept again, for other costs or Hessian products. Several
+    costs share one reverse sweep, one `lambda` each. Terminal and integral terms are given
+    point by point as a `Cost` to `rec.adjoint_with_cost`, with every derivative from dual
+    numbers and the integrals by the method's own quadrature in place of PETSc's quadrature TS;
+    linear terminal terms can also come as `lambda = dJ/du(T)`. Models receive
+    parameters as `&Params<S>`; in M3 it holds replicated values (`p.global(i)`), and a
     distributed field (`p.field()`) can join later, with matrix-free `Jᵀv`, without breaking
     models. Users register RK and ARKIMEX tableaux; the `Method` trait for new families sits
-    behind the `unstable-method` feature until a multistep family (BDF) has shaped it.
+    behind the `unstable-method` feature; BDF has now shaped it (`StepContext::history`,
+    `Step::keep`).
 11. **Decided: models are written once; the library derives every derivative.** A model is one
     function generic over `Scalar`, per grid point or over a small system, with parameters as
     arguments of the same type. A time-dependent model fills labeled terms of
@@ -374,9 +480,10 @@ G1 and G2 come before M3.
     a diagonal `m(u)` is allowed. Mass matrices that couple neighbors wait for unstructured
     meshes (M5). Jacobians, shifted Jacobians, parameter Jacobians, transposed products,
     Hessian terms, and cost-function derivatives come from dual numbers, with sparsity from the
-    stencil; `-jacobian ad|fd|mf|ad_product` chooses the source. This replaces PETSc's
+    stencil; `-snes_jacobian ad|fd|ad_product` chooses the source, and `-snes_mf` keeps
+    PETSc's finite-difference products. This replaces PETSc's
     `IFunction`, `IJacobian`, `RHSFunction`, `RHSJacobian`, their parameter and Hessian
-    variants, the shift, and the quadrature TS. SNES moves to the same pattern in M3. A model
+    variants, the shift, and the quadrature TS. SNES uses the same pattern (`Snes::solve_grid`). A model
     that cannot be generic runs with finite differences, or wraps its non-generic call in a
     type that supplies the call's derivative, so dual numbers pass through it.
 
@@ -520,7 +627,7 @@ residual.
   periodic grid add up. On ex19 it takes 6 percent fewer instructions than the colored version.
 - `AdProduct` gives exact Jacobian-vector products with `Dual<T, 1>`, packing `x` and the
   direction into one ghost update, and `Jacobian::Product` makes Newton's method use them. ex19
-  with `-jacobian ad_product` matches C's `-snes_mf` runs in Newton, linear, and line search steps
+  with `-snes_jacobian ad_product` matches C's `-snes_mf` runs in Newton, linear, and line search steps
   in 18 configurations, with norms differing by the finite-difference error.
 - Timing after G1 (`scripts/bench.py`). ex2: the solve takes 0.93 to 1.04 of the C time and the
   total 0.94 to 1.03. ex19: the total takes 0.79 to 0.99, the AD Jacobian 0.33 to 0.48 of C's

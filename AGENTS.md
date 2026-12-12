@@ -41,7 +41,7 @@ published.
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (144), ex19 (153), ex14 (90), ex78 (30) against C PETSc
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (144), ex19 (153), ex14 (90), ex78 (30), ex20adj (29), ex5adj (54), ex9adj (14)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 on the GPU (108) against C PETSc's CUDA build
 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19); C_OPTS adds options to the C runs only
 GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing; GPU_TIME=1 adds -log_view_gpu_time
@@ -72,10 +72,17 @@ selects the launcher.
   and GPU-aware MPI are left for a machine with several GPUs.
 - Known gaps: VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
   vector width). The ex2 matrix product is up to 7 percent slower on 2 and 4 processes. In ex19,
-  the ILU(0) factorization is 2.5 times slower and the function evaluation 1.4 to 1.7 times
-  slower, under 4 percent of the time together.
+  the function evaluation is 1.4 to 1.8 times slower, under 1 percent of the time.
+- M3 is done: `oxpetsc-ts` with models (decision 11), RK, DIRK, and ARKIMEX tableaux, BDF,
+  PETSc's `basic` controller, and discrete adjoints from a per-step tape (decision 10), with
+  store-all, revolve, and cams checkpoints. ex20adj matches C PETSc's gradients in 29
+  configurations, ex5adj in 54 (1, 2, and 4 processes; DIRK and BDF forward only, since C's
+  DIRK adjoint fails and C's BDF has none), and ex9adj (integral costs) in 14. Hessian-vector products (forward over
+  reverse) match central differences; C has no comparable example. SNES takes models too
+  (`Snes::solve_grid`, `-snes_jacobian`). ex5adj (forward and adjoint) takes 0.67 to 0.97 of
+  C's time. ILU(0) factors rows with the same columns together and keeps its analysis while
+  the pattern (`Csr::pattern_id`) stays; its setup takes 0.71 to 1.06 of C's time.
 - Not done: null spaces and the manual (design section 12). `CHANGELOG.md` records changes
   users see.
-- Next: M3, time integrators with discrete adjoints from a tape of vector operations (design
-  decision 10). Then M4 (GAMG or hypre, MUMPS), or step 3 of design section 15 (residuals, AD,
-  and assembly on the device).
+- Next: M4 (GAMG or hypre, MUMPS), or step 3 of design section 15 (residuals, AD, and assembly
+  on the device).

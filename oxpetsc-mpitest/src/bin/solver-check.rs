@@ -3,7 +3,7 @@
 
 use oxpetsc::{
     BlockPc, ConvergedReason, Env, ErrorKind, GlobalIndex, Ilu0, InsertMode, Ksp, KspType, Layout,
-    MatBuilder, NormType, Result, Sf, SinglePrecision, Vector,
+    MatBuilder, NormType, Result, Sf, SinglePrecision, Transposer, Vector,
 };
 
 fn main() -> Result<()> {
@@ -92,6 +92,34 @@ fn main() -> Result<()> {
     )?;
     r.mult(&xc, &mut ax)?;
     assert_eq!(ax.as_slice(), local(&|i| (i % 7) as f64).as_slice());
+
+    // The transpose of the rectangular matrix: (R^T y)_j = the number of rows i with i % 7 = j,
+    // and transposing twice gives R back.
+    let rt = r.transpose()?;
+    assert!(rt.rows().same(&cols) && rt.cols().same(&layout));
+    let mut yc = Vector::new(&cols);
+    rt.mult(&y, &mut yc)?;
+    let count = |j: GlobalIndex| (0..n).filter(|i| i % 7 == j).count() as f64;
+    let expect: Vec<f64> = (cols.start()..cols.end()).map(count).collect();
+    assert_eq!(yc.as_slice(), expect.as_slice());
+    let rtt = rt.transpose()?;
+    for i in 0..layout.local_size() {
+        assert_eq!(rtt.row(i), r.row(i));
+    }
+    // A transpose plan moves new values to the same places as a fresh transpose.
+    let mut r2 = r.clone();
+    let mut plan = Transposer::new(&r2)?;
+    for (k, v) in r2.blocks_mut().1.values_mut().iter_mut().enumerate() {
+        *v += k as f64 + 0.5;
+    }
+    for (k, v) in r2.blocks_mut().0.values_mut().iter_mut().enumerate() {
+        *v -= k as f64;
+    }
+    let fresh = r2.transpose()?;
+    let planned = plan.update(&r2)?;
+    for i in 0..cols.local_size() {
+        assert_eq!(planned.row(i), fresh.row(i));
+    }
 
     // Solves of the 1-D Laplacian with solution u_i = i.
     let m: GlobalIndex = 50;

@@ -1,6 +1,9 @@
 //! Sequential compressed sparse row storage.
 
 use oxpetsc_core::{LocalIndex, Result, Scalar, ensure};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_PATTERN: AtomicU64 = AtomicU64::new(0);
 
 /// A sequential sparse matrix in compressed sparse row form.
 ///
@@ -9,7 +12,7 @@ use oxpetsc_core::{LocalIndex, Result, Scalar, ensure};
 ///
 /// The matrix product treats consecutive rows with the same columns together, as PETSc's inode
 /// routines do, so it reads their column indices and the entries of `x` once.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Csr<T> {
     nrows: usize,
     ncols: usize,
@@ -19,10 +22,27 @@ pub struct Csr<T> {
     // First row and size of each group of rows with the same columns, if any group has more than
     // one row.
     groups: Option<Vec<(usize, usize)>>,
+    // Identifies the pattern; copies and casts keep it.
+    pattern: u64,
+}
+
+impl<T: PartialEq> PartialEq for Csr<T> {
+    fn eq(&self, other: &Self) -> bool {
+        (self.nrows, self.ncols) == (other.nrows, other.ncols)
+            && self.rowptr == other.rowptr
+            && self.cols == other.cols
+            && self.values == other.values
+    }
 }
 
 /// The largest group of rows the product treats together.
 const MAX_GROUP: usize = 5;
+
+/// Whether two rows have the same columns. Lengths and first columns reject most rows without
+/// a call to memcmp.
+fn same(a: &[LocalIndex], b: &[LocalIndex]) -> bool {
+    a.len() == b.len() && (a.is_empty() || (a[0] == b[0] && a == b))
+}
 
 /// The groups of consecutive rows with the same columns, or `None` if every group has one row.
 fn find_groups(rowptr: &[usize], cols: &[LocalIndex]) -> Option<Vec<(usize, usize)>> {
@@ -32,7 +52,7 @@ fn find_groups(rowptr: &[usize], cols: &[LocalIndex]) -> Option<Vec<(usize, usiz
     let mut start = 0;
     while start < n {
         let mut k = 1;
-        while k < MAX_GROUP && start + k < n && row(start + k) == row(start) {
+        while k < MAX_GROUP && start + k < n && same(row(start + k), row(start)) {
             k += 1;
         }
         groups.push((start, k));
@@ -88,6 +108,7 @@ impl<T: Scalar> Csr<T> {
             cols,
             values,
             groups,
+            pattern: NEXT_PATTERN.fetch_add(1, Ordering::Relaxed),
         })
     }
 
@@ -108,6 +129,7 @@ impl<T: Scalar> Csr<T> {
             cols,
             values,
             groups,
+            pattern: NEXT_PATTERN.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -139,6 +161,18 @@ impl<T: Scalar> Csr<T> {
     /// The values of all rows.
     pub fn values(&self) -> &[T] {
         &self.values
+    }
+
+    /// The first row and size of each group of up to 5 consecutive rows with the same columns, or
+    /// `None` if every group has one row.
+    pub fn groups(&self) -> Option<&[(usize, usize)]> {
+        self.groups.as_deref()
+    }
+
+    /// Identifies the sparsity pattern, so that factorizations can reuse their analysis of it.
+    /// Matrices with the same id have the same rows and columns; copies and casts keep the id.
+    pub fn pattern_id(&self) -> u64 {
+        self.pattern
     }
 
     /// The values of all rows, for writing. The sparsity pattern cannot change.
@@ -308,6 +342,7 @@ impl<T: Scalar> Csr<T> {
             cols: self.cols.clone(),
             values: self.values.iter().map(|v| v.cast()).collect(),
             groups: self.groups.clone(),
+            pattern: self.pattern,
         }
     }
 }

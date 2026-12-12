@@ -17,6 +17,7 @@ Nonlinear solver (SNES):
 | `-snes_error_if_not_converged` | `bool` | `false` | return an error if the solve does not converge |
 | `-snes_mf_operator` | `bool` | `false` | matrix-free Jacobian products, with the Jacobian matrix for the preconditioner |
 | `-snes_mf` | `bool` | `false` | matrix-free Jacobian products and no Jacobian matrix |
+| `-snes_jacobian` | `(ad\|fd\|ad_product)` | `ad` | derivatives of a function given point by point |
 | `-mat_mffd_type` | `(wp\|ds)` | `wp` | step rule of the matrix-free products |
 | `-mat_mffd_err` | `real` | `square root of the machine epsilon` | relative error in the function, for the matrix-free step |
 | `-mat_mffd_umin` | `real` | `1e-06` | smallest \|u . a\| relative to \|\|a\|\|_1 for the ds step |

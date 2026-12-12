@@ -1,9 +1,12 @@
 //! Nonlinear solvers.
 //!
-//! A [`Snes`] solves `F(x) = 0` with Newton's method and a line search. The Jacobian comes from
-//! the user, from finite differences with a coloring ([`FdColoring`](oxpetsc_mat::FdColoring)), or
-//! from automatic differentiation, or the solver is matrix-free with products by finite
-//! differences ([`Jacobian::MatrixFree`]) or from the function ([`Jacobian::Product`]).
+//! A [`Snes`] solves `F(x) = 0` with Newton's method and a line search. A function given point by
+//! point on a grid is written once over the scalar type, and [`Snes::solve_grid`] derives its
+//! Jacobian: exactly by automatic differentiation, by finite differences with a coloring, or as
+//! matrix-free products (`-snes_jacobian`). [`Snes::solve`] is the lower-level entry for other
+//! functions: the Jacobian comes from the caller, from finite differences with a coloring
+//! ([`FdColoring`](oxpetsc_mat::FdColoring)), or the solver is matrix-free with products by finite
+//! differences ([`Jacobian::MatrixFree`]) or from a function ([`Jacobian::Product`]).
 //!
 #![doc = include_str!("../options.md")]
 
@@ -12,7 +15,9 @@ mod mffd;
 mod snes;
 
 pub use linesearch::LineSearchType;
-pub use snes::{Jacobian, JacobianFn, ProductFn, Snes, SnesConvergedReason, SnesInfo};
+pub use snes::{
+    Jacobian, JacobianFn, JacobianSource, ProductFn, Snes, SnesConvergedReason, SnesInfo,
+};
 
 #[cfg(test)]
 mod tests {
