@@ -6,10 +6,14 @@
 #![doc = include_str!("../options.md")]
 
 mod cg;
+#[cfg(feature = "faer")]
+mod direct;
 mod gmres;
 mod ksp;
 mod pc;
 
+#[cfg(feature = "faer")]
+pub use direct::{Direct, Factorization};
 pub use ksp::{ConvergedReason, Ksp, KspType, SolveInfo};
 pub use pc::{BlockPc, Ilu0, Jacobi, LocalPc, Pc, PcNone, PcType, Precision, SinglePrecision};
 

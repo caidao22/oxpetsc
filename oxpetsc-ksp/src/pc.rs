@@ -103,6 +103,11 @@ pub enum PcType {
     Ilu,
     /// A local preconditioner on the diagonal block of each process (`-sub_pc_type`).
     BJacobi,
+    /// Sparse LU, an exact solve, from faer (feature `faer`). Needs one process.
+    Lu,
+    /// Sparse Cholesky of a Hermitian positive definite matrix, from faer (feature `faer`).
+    /// Needs one process.
+    Cholesky,
 }
 
 oxpetsc_core::option_choices!(PcType {
@@ -110,6 +115,8 @@ oxpetsc_core::option_choices!(PcType {
     "jacobi" => PcType::Jacobi,
     "ilu" => PcType::Ilu,
     "bjacobi" => PcType::BJacobi,
+    "lu" => PcType::Lu,
+    "cholesky" => PcType::Cholesky,
 });
 
 /// The precision a local preconditioner stores and applies its data in.
@@ -174,10 +181,13 @@ impl PcConfig {
     pub(crate) fn build<T: Scalar>(&self, comm: &Comm, default: PcType) -> Result<Box<dyn Pc<T>>> {
         let precision = self.precision.unwrap_or(Precision::Same);
         let local = match self.ty.unwrap_or(default) {
-            PcType::Ilu if comm.size() > 1 => bail!(
-                Unsupported,
-                "pc_type ilu needs one process; use pc_type bjacobi with sub_pc_type ilu"
-            ),
+            ty @ (PcType::Ilu | PcType::Lu | PcType::Cholesky) if comm.size() > 1 => {
+                let name = oxpetsc_core::FromOption::to_option(&ty);
+                bail!(
+                    Unsupported,
+                    "pc_type {name} needs one process; use pc_type bjacobi with sub_pc_type {name}"
+                )
+            }
             PcType::BJacobi => {
                 let ty = self.sub_ty.unwrap_or(PcType::Ilu);
                 ensure!(
@@ -185,27 +195,40 @@ impl PcConfig {
                     Options,
                     "sub_pc_type cannot be bjacobi"
                 );
-                local_in(ty, self.sub_precision.unwrap_or(precision))
+                local_in(ty, self.sub_precision.unwrap_or(precision))?
             }
-            ty => local_in(ty, precision),
+            ty => local_in(ty, precision)?,
         };
         Ok(Box::new(BlockPc::new(local)))
     }
 }
 
-fn local_in<T: Scalar>(ty: PcType, precision: Precision) -> Box<dyn LocalPc<T>> {
-    match precision {
-        Precision::Same => local(ty),
-        Precision::Single => Box::new(SinglePrecision::<T>::new(local(ty))),
-    }
+#[track_caller]
+fn local_in<T: Scalar>(ty: PcType, precision: Precision) -> Result<Box<dyn LocalPc<T>>> {
+    Ok(match precision {
+        Precision::Same => local(ty)?,
+        Precision::Single => Box::new(SinglePrecision::<T>::new(local(ty)?)),
+    })
 }
 
-fn local<T: Scalar>(ty: PcType) -> Box<dyn LocalPc<T>> {
-    match ty {
+#[track_caller]
+fn local<T: Scalar>(ty: PcType) -> Result<Box<dyn LocalPc<T>>> {
+    Ok(match ty {
         PcType::None => Box::new(PcNone),
         PcType::Jacobi => Box::new(Jacobi::new()),
         PcType::Ilu | PcType::BJacobi => Box::new(Ilu0::new()),
-    }
+        #[cfg(feature = "faer")]
+        PcType::Lu => Box::new(crate::Direct::new(crate::Factorization::Lu)),
+        #[cfg(feature = "faer")]
+        PcType::Cholesky => Box::new(crate::Direct::new(crate::Factorization::Cholesky)),
+        #[cfg(not(feature = "faer"))]
+        PcType::Lu | PcType::Cholesky => {
+            bail!(
+                Unsupported,
+                "direct solves need oxpetsc built with the faer feature"
+            )
+        }
+    })
 }
 
 /// Applies a [`LocalPc`] to the diagonal block of each process: block Jacobi with one block per

@@ -19,7 +19,7 @@ Preconditioner (PC):
 
 | Option | Values | Default | Description |
 | --- | --- | --- | --- |
-| `-pc_type` | `(none\|jacobi\|ilu\|bjacobi)` | `ilu on one process, bjacobi on more` | preconditioner |
+| `-pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky)` | `ilu on one process, bjacobi on more` | preconditioner |
 | `-pc_precision` | `(same\|single)` | `same` | precision of the preconditioner inside the solve |
-| `-sub_pc_type` | `(none\|jacobi\|ilu\|bjacobi)` | `ilu` | block preconditioner of bjacobi |
+| `-sub_pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky)` | `ilu` | block preconditioner of bjacobi |
 | `-sub_pc_precision` | `(same\|single)` | `the -pc_precision value` | precision of the block preconditioner |

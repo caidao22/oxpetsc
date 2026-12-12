@@ -41,7 +41,7 @@ published.
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (144), ex19 (153), ex14 (90), ex78 (30), ex20adj (29), ex5adj (54), ex9adj (14)
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (162), ex14 (90), ex78 (30), ex20adj (29), ex5adj (57), ex9adj (14)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 on the GPU (108) against C PETSc's CUDA build
 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19); C_OPTS adds options to the C runs only
 GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing; GPU_TIME=1 adds -log_view_gpu_time
@@ -54,7 +54,7 @@ selects the launcher.
 
 ## Status
 
-- M0, M1, and M2 are done. ex2 matches C PETSc in 144 configurations, ex19 in 153 (27 with the
+- M0, M1, and M2 are done. ex2 matches C PETSc in 162 configurations, ex19 in 162 (27 with the
   AD Jacobian, 27 matrix-free, 18 with AD products), ex14 (3-D) in 90, and ex78 (1-D periodic)
   in 30. Solve and total times are 0.78 to 1.04 of an optimized C PETSc on 1, 2, and 4
   processes. The AD Jacobian of ex19 takes 0.34 to 0.50 of the time of C's finite-difference
@@ -76,7 +76,7 @@ selects the launcher.
 - M3 is done: `oxpetsc-ts` with models (decision 11), RK, DIRK, and ARKIMEX tableaux, BDF,
   PETSc's `basic` controller, and discrete adjoints from a per-step tape (decision 10), with
   store-all, revolve, and cams checkpoints. ex20adj matches C PETSc's gradients in 29
-  configurations, ex5adj in 54 (1, 2, and 4 processes; DIRK and BDF forward only, since C's
+  configurations, ex5adj in 57 (1, 2, and 4 processes; DIRK and BDF forward only, since C's
   DIRK adjoint fails and C's BDF has none), and ex9adj (integral costs) in 14. Hessian-vector products (forward over
   reverse) match central differences; C has no comparable example. SNES takes models too
   (`Snes::solve_grid`, `-snes_jacobian`). ex5adj (forward and adjoint) takes 0.67 to 0.97 of
@@ -84,5 +84,10 @@ selects the launcher.
   the pattern (`Csr::pattern_id`) stays; its setup takes 0.71 to 1.06 of C's time.
 - Not done: null spaces and the manual (design section 12). `CHANGELOG.md` records changes
   users see.
-- Next: M4 (GAMG or hypre, MUMPS), or step 3 of design section 15 (residuals, AD, and assembly
-  on the device).
+- M4 started: sparse LU and Cholesky from the pure-Rust faer crate (`-pc_type lu|cholesky`,
+  feature `faer`, on by default), alone on one process or as block Jacobi blocks. Setup takes
+  0.12 to 0.80 of C's time; solves take 1.7 to 1.9 times C's, since faer's AMD and COLAMD
+  orderings fill more than C's nested dissection on grids.
+- Next in M4: unstructured simplicial meshes from Gmsh with P1 and P2 Lagrange spaces and
+  `f0`/`f1` models with AD (decision 12, design section 16), compared with SNES ex12, ex17, and
+  TS ex45. GAMG is not planned.

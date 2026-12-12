@@ -32,6 +32,7 @@ EX19 = [
     "-ksp_type fgmres",
     "-pc_type jacobi -ksp_gmres_restart 10",
     "-pc_type bjacobi -sub_pc_type jacobi",
+    "-pc_type bjacobi -sub_pc_type lu",
     "-grashof 1e4 -lidvelocity 10",
     "-grashof 1e4 -lidvelocity 10 -snes_linesearch_order 2",
     "-grashof 1e5 -lidvelocity 100 -snes_max_it 12",

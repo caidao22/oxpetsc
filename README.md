@@ -116,12 +116,12 @@ and requires the same iteration counts and matching error or function norms.
 
 | Tutorial | Problem | Configurations | What matches |
 | --- | --- | ---: | --- |
-| [`ex2`](oxpetsc/examples/ex2.rs) | Poisson, linear solve | 144 on the CPU, 108 on the GPU | iterations; error norms; residual histories to about 1e-11 |
-| [`ex19`](oxpetsc/examples/ex19.rs) | driven cavity, Newton | 153 | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians |
+| [`ex2`](oxpetsc/examples/ex2.rs) | Poisson, linear solve | 162 on the CPU, 108 on the GPU | iterations; error norms; residual histories to about 1e-11 |
+| [`ex19`](oxpetsc/examples/ex19.rs) | driven cavity, Newton | 162 | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians |
 | [`ex14`](oxpetsc/examples/ex14.rs) | Bratu problem in 3-D | 90 | all steps, with exact, finite-difference, AD, and matrix-free Jacobians |
 | [`ex78`](oxpetsc/examples/ex78.rs) | `u'' = f` on a periodic 1-D grid | 30 | all steps; periodic coupling and colorings |
 | [`ex20adj`](oxpetsc/examples/ex20adj.rs) | van der Pol, sensitivities | 29 | time steps, including adaptive RK and ARKIMEX; gradients for the initial state and `mu`, with every checkpoint schedule |
-| [`ex5adj`](oxpetsc/examples/ex5adj.rs) | Gray-Scott on a periodic 2-D grid | 54 | time steps, including adaptive DIRK and BDF; the gradient for the initial state at every grid point |
+| [`ex5adj`](oxpetsc/examples/ex5adj.rs) | Gray-Scott on a periodic 2-D grid | 57 | time steps, including adaptive DIRK and BDF; the gradient for the initial state at every grid point |
 | [`ex9adj`](oxpetsc/examples/ex9adj.rs) | generator swing equation with a fault | 14 | an integral cost and its gradients for the initial state and a parameter |
 
 ## Quick start
@@ -131,8 +131,10 @@ git clone https://github.com/caidao22/oxpetsc && cd oxpetsc
 cargo run --release --no-default-features --example ex2 -- -ksp_type cg -pc_type jacobi -ksp_monitor
 ```
 
-`--no-default-features` builds without MPI and needs no system libraries. The default build
-uses MPI, found through `mpicc` or `MPI_PKG_CONFIG`, and needs `libclang`:
+`--no-default-features` builds without MPI and needs no system libraries; it also leaves out the
+sparse direct solvers (`-pc_type lu|cholesky`, from the pure-Rust faer crate), which
+`--features oxpetsc/faer` adds back. The default build uses MPI, found through `mpicc` or
+`MPI_PKG_CONFIG`, and needs `libclang`:
 
 ```sh
 cargo build --release --example ex19
@@ -249,7 +251,7 @@ shift with unrelated code changes. A program that uses oxpetsc can set the same 
 | `oxpetsc-core` | communicators, options, errors, logging, scalars and dual numbers, devices |
 | `oxpetsc-vec` | layouts, distributed vectors, star forests, CUDA vectors |
 | `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
-| `oxpetsc-ksp` | Krylov solvers and preconditioners |
+| `oxpetsc-ksp` | Krylov solvers, preconditioners, sparse direct solvers through faer |
 | `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation |
 | `oxpetsc-snes` | Newton's method and line searches |
 | `oxpetsc-ts` | time integrators, models, discrete adjoints, checkpoints |

@@ -20,6 +20,12 @@ Changes that users see. oxpetsc has not had a release yet.
 - CG, GMRES, and FGMRES; no preconditioner, Jacobi, ILU(0), and block Jacobi.
 - Preconditioners in single precision inside a double-precision solve (`-pc_precision single`).
 
+### Direct solvers (M4)
+
+- Sparse LU and Cholesky from the pure-Rust faer crate (`-pc_type lu|cholesky`, feature `faer`,
+  on by default), on one process or as block Jacobi blocks (`-sub_pc_type lu`), for `f32`,
+  `f64`, and their complex types. The analysis of a pattern is reused.
+
 ### Nonlinear solvers (M2)
 
 - Structured grids in 1, 2, and 3 dimensions with periodic boundaries.
@@ -76,6 +82,6 @@ Changes that users see. oxpetsc has not had a release yet.
 ### Testing against PETSc
 
 - `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex20adj, ex5adj, and ex9adj beside their
-  ports in 514 configurations on 1, 2, and 4 processes; `make compare-cuda` runs ex2 on the GPU beside PETSc's
+  ports in 544 configurations on 1, 2, and 4 processes; `make compare-cuda` runs ex2 on the GPU beside PETSc's
   CUDA build in 108.
 - `scripts/bench.py` times the ports against an optimized PETSc, on the CPU or with `GPU=1`.

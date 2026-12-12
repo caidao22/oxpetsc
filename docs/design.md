@@ -190,8 +190,8 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M1 | layout, vector, star forest, CSR matrix (sequential and MPI), CG, GMRES, Jacobi, block Jacobi with ILU(0) | ex2 matches C PETSc within tolerances; timing is comparable; a mixed-precision run works |
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
 | M3 | time integrators with discrete adjoints (decision 10); models for SNES and TS (decision 11) | `ex20adj`, then `ex5adj`, match C PETSc's gradients |
-| M4 | GAMG or hypre, MUMPS | to be planned after M3 |
-| M5 | unstructured meshes (like DMPlex), TAO | to be planned after M4 |
+| M4 | sparse direct solvers through faer (done); unstructured simplicial meshes from Gmsh, P1 and P2 Lagrange, models at quadrature points (decision 12) | `-pc_type lu` and `cholesky` match C PETSc; SNES ex12, ex17, and TS ex45 match C PETSc on DMPlex |
+| M5 | TAO; the scalable preconditioner for unstructured meshes; quadrilaterals, hexahedra, and finite volumes | to be planned after M4 |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
 
@@ -393,6 +393,24 @@ G1 and G2 come before M3.
 - Not in M3: variable-order BDF, online and disk checkpoints,
   `TSInterpolate`, PETSc's DIRK tableaux of order 6 and above, and models with mass in ARKIMEX.
 
+### M4 results (in progress)
+
+- `Direct` (`-pc_type lu|cholesky`) wraps faer's sparse LU, with partial pivoting and a COLAMD
+  column ordering, and its supernodal Cholesky with AMD. faer reads the CSR arrays as a column
+  matrix, so it factors `A^T`, and the solves undo the transpose (for Cholesky, conjugation).
+  The symbolic analysis is kept per `Csr::pattern_id`, two patterns at a time, as in ILU(0).
+  faer runs on `f32`, `f64`, and their complex types, converted from `T`; dual numbers give
+  `Unsupported`. The `faer` feature is on by default and needs no system library.
+- `make compare` adds LU and Cholesky to ex2, block Jacobi with LU to ex19 and ex5adj, and runs
+  ex9adj's implicit methods with LU on both sides: 544 configurations. Exact solves leave
+  errors of about 1e-12 that differ from C's by the ordering, so ex2's rounding floor is now
+  1e-11.
+- Timing on ex2, one process, against `arch-leapfrog-double-opt`: LU setup takes 0.80 of C's
+  time on 300x300 and 0.49 on 1000x1000, Cholesky setup 0.25 and 0.12. Solves take 1.7 to 1.9
+  times C's. On 1000x1000, faer's Cholesky factor has 1.7 times the entries of C's, since AMD
+  fills more than C's nested dissection on grids, so the solve gap is the ordering. A native
+  nested dissection, from the graph partitioner that unstructured meshes need, would close it.
+
 ## 14. Decisions
 
 1. **Decided: stable core, nightly optional.** Everything builds on stable Rust. Cargo features
@@ -486,6 +504,16 @@ G1 and G2 come before M3.
     variants, the shift, and the quadrature TS. SNES uses the same pattern (`Snes::solve_grid`). A model
     that cannot be generic runs with finite differences, or wraps its non-generic call in a
     type that supplies the call's derivative, so dual numbers pass through it.
+
+12. **Decided: unstructured meshes come from outside; assembly stays in oxpetsc.** Meshes come
+    from Gmsh files or plain arrays. oxpetsc owns distribution, degree-of-freedom maps, the cell
+    loop, quadrature, element geometry, and assembly, so a model written once over `Scalar`
+    keeps AD, adjoints, and Hessian products. MFEM, deal.II, and Firedrake are not linked; they
+    are sources of meshes and baselines. The first version has triangles and tetrahedra, P1 and
+    P2 Lagrange spaces, models in PETSc's `f0`/`f1` form at quadrature points with AD in place
+    of `g0` to `g3`, a native Hilbert-curve partitioner, and matrix-free AD products besides
+    assembled Jacobians. GAMG is not planned; the scalable preconditioner is chosen in M5.
+    Section 16 gives the design.
 
 ## 15. GPUs
 
@@ -730,3 +758,62 @@ several GPUs, since this one has one.
   0.78 to 0.99, the AD Jacobian 0.34 to 0.50 of C's finite-difference Jacobian, and the function
   evaluation 1.36 to 1.69 times C's. On the GPU, KSPSolve takes 0.82 to 0.94 and the total 1.02
   to 1.10.
+
+## 16. Unstructured meshes
+
+The direction was chosen on 2026-12-11 and the choices below on 2026-12-12 (decision 12).
+
+**Direction.** Meshes come from outside: Gmsh files, or plain arrays of cell types,
+connectivity, coordinates, and boundary labels. oxpetsc owns everything after that:
+distribution, degree-of-freedom maps, the cell loop, quadrature, element geometry, and assembly.
+The physics is written once over `Scalar`, as in decision 11, so Jacobians, adjoints, Hessian
+products, and tangents come from AD as they do on `Da`. AD is lost only where another library
+owns assembly, so oxpetsc does not link MFEM, deal.II, or Firedrake. They serve as sources of
+meshes and as baselines run beside oxpetsc, as C PETSc is now. GAMG is not planned. Direct
+solves use the pure-Rust faer crate now and MUMPS later, behind a feature.
+
+**Layers.**
+
+1. *Mesh.* Cell types, cell-to-vertex connectivity, coordinates, and labeled boundary regions.
+   Faces and edges are derived on demand from sorted vertex tuples, not stored as a general
+   topology as in DMPlex. Input is a native Gmsh `.msh` reader; output is VTU for ParaView.
+2. *Distribution.* Cells are partitioned over processes with one layer of ghost cells. Each
+   shared vertex or degree of freedom has one owner, and the star forest exchanges ghosts, as
+   on `Da`.
+3. *Spaces.* A map from mesh entities to degrees of freedom (the role of `PetscSection`), with
+   global numbering through the star forest and Dirichlet values as constraints.
+4. *Cell loop.* For each cell: gather its values, evaluate the solution and its gradient at
+   quadrature points, call the model there, integrate against the test functions, and add into
+   the residual. Finite volumes loop over faces with a numerical flux instead.
+5. *Derivatives.* AD at each quadrature point gives element Jacobians, assembled into `CsrMat`
+   with the pattern from cell adjacency and no coloring. `Dual<T, 1>` gives matrix-free
+   products. Element geometry is computed over `Scalar` too, so coordinates can be parameters,
+   which gives shape derivatives. The TS tape (decision 10) needs no change.
+6. *Solvers.* faer for direct solves, coarse problems, and subdomains; ASM with faer subdomains.
+   The scalable preconditioner is chosen after the mesh design.
+
+**Comparisons.** C PETSc's SNES ex12 (Poisson, simplices, PetscFE), SNES ex17 (elasticity),
+TS ex45 (heat equation), and TS ex11 (finite volumes) run on DMPlex beside oxpetsc on the same
+Gmsh meshes. C has no adjoint example on DMPlex, so gradients are checked against finite
+differences, as the Hessian products are.
+
+**Choices.** Each was decided from the alternatives listed.
+
+1. *Roadmap.* Unstructured meshes are M4, with faer; TAO moves to M5. The alternative kept M4
+   for solvers (ASM, geometric multigrid on `Da`).
+2. *Cell types.* Triangles and tetrahedra first: the least code, Gmsh's default, and SNES ex12's
+   mesh. Cell loops are written per cell type, so quadrilaterals, hexahedra (ex56), and mixed
+   meshes batched by type can follow without redesign.
+3. *Spaces.* P1 and P2 Lagrange first, compared with ex12, ex17, and ex45. Cell-centered finite
+   volumes (ex11) follow.
+4. *Form of the model.* PETSc's form: the residual is the integral of `f0(u, ∇u, x) v +
+   f1(u, ∇u, x) · ∇v`, written over `Scalar`, and AD at each quadrature point replaces the
+   hand-written `g0` to `g3`. It covers nonsymmetric and advective problems. An energy density
+   `W(u, ∇u)`, turned into `f0`/`f1` by AD, can be added later. In TS, the time term `m(u) u'`
+   becomes a mass matrix that couples neighbors.
+5. *Partitioner.* A native Hilbert curve of cell centers, cut into equal pieces: no dependency.
+   A native graph partitioner can follow, which also gives faer a nested-dissection ordering.
+   ParMETIS (non-commercial license) and PT-Scotch were the alternatives.
+6. *Matrix-free products.* From the start: the cell loop runs on `Dual<T, 1>` for exact
+   products without a matrix, which keeps the GPU path of section 15 open. Preconditioners use
+   the assembled matrix.

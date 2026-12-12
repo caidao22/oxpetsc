@@ -8,13 +8,16 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["mpi"]
+default = ["mpi", "faer"]
 mpi = ["oxpetsc-core/mpi", "oxpetsc-vec/mpi", "oxpetsc-mat/mpi"]
+# Sparse direct solvers from the pure-Rust faer crate.
+faer = ["dep:faer"]
 
 [dependencies]
 oxpetsc-core.workspace = true
 oxpetsc-vec.workspace = true
 oxpetsc-mat.workspace = true
+faer = { workspace = true, optional = true }
 
 [lints]
 workspace = true

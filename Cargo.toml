@@ -30,6 +30,7 @@ oxpetsc-snes = { path = "oxpetsc-snes", default-features = false }
 oxpetsc-ts = { path = "oxpetsc-ts", default-features = false }
 mpi-sys = "0.2.4"
 num-complex = "0.4"
+faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cusparse", "dynamic-loading", "cuda-12080"] }
 
 [workspace.lints.rust]

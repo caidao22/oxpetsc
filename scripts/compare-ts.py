@@ -75,11 +75,12 @@ EX5ADJ = [
     f"-forwardonly -ts_max_steps 15 -ts_type bdf -ts_bdf_order 3 -ts_rtol 1e-6 -ts_atol 1e-6 "
     f"{G20}",
     f"-ts_max_steps 10 -pc_type jacobi -ts_trajectory_solution_only {G20}",
+    f"-ts_max_steps 10 -pc_type bjacobi -sub_pc_type lu {G20}",
     f"-ts_max_steps 10 {G20} | -snes_jacobian fd | -snes_fd_color",
     f"-ts_max_steps 20 {G20} | -ts_trajectory_max_cps_ram 4",
     "-ts_max_steps 4",
 ]
-# Integral costs. oxpetsc has no LU yet; on this 2x2 system ILU(0) is exact.
+# Integral costs.
 EX9ADJ = [
     "-ts_adapt_type none",
     "",
@@ -90,9 +91,9 @@ EX9ADJ = [
     "-ts_adapt_type none -ts_trajectory_solution_only",
     "-ts_adapt_type none -Pm 1.0 -tcl 0.25",
     "-ts_adapt_type none -du 0.01,0",
-    "-ts_adapt_type none -ts_type cn | | -pc_type lu",
-    "-ts_adapt_type none -ts_type beuler | | -pc_type lu",
-    "-ts_adapt_type none -ts_type cn -ts_trajectory_solution_only | | -pc_type lu",
+    "-ts_adapt_type none -ts_type cn -pc_type lu",
+    "-ts_adapt_type none -ts_type beuler -pc_type lu",
+    "-ts_adapt_type none -ts_type cn -ts_trajectory_solution_only -pc_type lu",
     "-ts_adapt_type none -ts_max_steps 300 | -ts_trajectory_max_cps_ram 4",
     "-ts_adapt_type none -ts_max_steps 300 | -ts_trajectory_memory_type cams "
     "-ts_trajectory_max_units_ram 6",

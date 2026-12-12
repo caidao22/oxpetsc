@@ -2,13 +2,13 @@
 # Compares oxpetsc's ex2 with PETSc's src/ksp/ksp/tutorials/ex2.c over solver configurations.
 # Needs PETSC_DIR and PETSC_ARCH. Builds the C example in target/petsc-ref, outside PETSC_DIR.
 # A configuration passes when the iteration counts agree and the error norms agree to RTOL, or
-# both are below ATOL, where only rounding is left.
+# both are below ATOL, where only rounding is left (exact solves with LU or Cholesky reach 2e-12).
 # With GPU=1, both run on the GPU (C with -vec_type cuda -mat_type aijcusparse, oxpetsc with
 # -device cuda) over the configurations whose preconditioners run there; PETSC_ARCH must have CUDA.
 set -euo pipefail
 : "${PETSC_DIR:?set PETSC_DIR}" "${PETSC_ARCH:?set PETSC_ARCH}"
 RTOL=${RTOL:-1e-3}
-ATOL=${ATOL:-1e-12}
+ATOL=${ATOL:-1e-11}
 GPU=${GPU:-0}
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$root/target/petsc-ref
@@ -47,6 +47,8 @@ configs=(
   "-ksp_type fgmres"
   "-ksp_type fgmres -ksp_gmres_restart 5 -pc_type jacobi"
   "-ksp_type fgmres -ksp_initial_guess_nonzero"
+  "-pc_type bjacobi -sub_pc_type lu"
+  "-ksp_type cg -pc_type bjacobi -sub_pc_type cholesky"
 )
 if [[ $GPU == 1 ]]; then
   configs=(
