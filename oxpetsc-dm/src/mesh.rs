@@ -1,0 +1,573 @@
+//! Unstructured meshes of simplices.
+
+use oxpetsc_core::{Comm, LocalIndex, Result, bail, ensure};
+use std::path::Path;
+
+/// The shape of a mesh entity. Only simplices for now (design decision 12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellType {
+    /// A vertex.
+    Point,
+    /// A segment, 2 vertices.
+    Segment,
+    /// A triangle, 3 vertices.
+    Triangle,
+    /// A tetrahedron, 4 vertices.
+    Tetrahedron,
+}
+
+impl CellType {
+    /// The simplex of dimension `dim`.
+    ///
+    /// # Errors
+    ///
+    /// `OutOfRange` if `dim` is above 3.
+    #[track_caller]
+    pub fn simplex(dim: usize) -> Result<CellType> {
+        Ok(match dim {
+            0 => CellType::Point,
+            1 => CellType::Segment,
+            2 => CellType::Triangle,
+            3 => CellType::Tetrahedron,
+            _ => bail!(OutOfRange, "no simplex of dimension {dim}"),
+        })
+    }
+
+    /// The topological dimension.
+    pub fn dim(self) -> usize {
+        match self {
+            CellType::Point => 0,
+            CellType::Segment => 1,
+            CellType::Triangle => 2,
+            CellType::Tetrahedron => 3,
+        }
+    }
+
+    /// The number of vertices.
+    pub fn vertices(self) -> usize {
+        self.dim() + 1
+    }
+}
+
+/// Mesh entities with the same tag: a Gmsh physical group, such as a boundary region with a
+/// boundary condition or a region of cells with one material.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    name: Option<String>,
+    tag: i32,
+    dim: usize,
+    members: Vec<LocalIndex>,
+}
+
+impl Group {
+    /// Creates a group of entities of dimension `dim`. For cells (`dim` equal to the mesh
+    /// dimension), `members` are cell indices. Otherwise they are the `dim + 1` vertices of
+    /// each entity.
+    pub fn new(name: Option<String>, tag: i32, dim: usize, members: Vec<LocalIndex>) -> Group {
+        Group {
+            name,
+            tag,
+            dim,
+            members,
+        }
+    }
+
+    /// The name, if the mesh file gives one.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// The tag, unique among groups of the same dimension.
+    pub fn tag(&self) -> i32 {
+        self.tag
+    }
+
+    /// The dimension of the entities.
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// The members as stored: cell indices for a group of cells, vertex lists otherwise.
+    pub fn members(&self) -> &[LocalIndex] {
+        &self.members
+    }
+
+    /// The vertices of each entity, for a group of entities of lower dimension than the cells.
+    pub fn simplices(&self) -> std::slice::ChunksExact<'_, LocalIndex> {
+        self.members.chunks_exact(self.dim + 1)
+    }
+}
+
+/// An unstructured mesh of simplices: triangles in 2-D, tetrahedra in 3-D (PETSc's `DMPlex`,
+/// restricted to what design decision 12 needs).
+///
+/// A mesh holds each process's cells, the coordinates of their vertices, and groups of tagged
+/// entities. Cells are oriented so that the map from the reference simplex has a positive
+/// determinant. Faces and edges are derived when needed, not stored.
+///
+/// Before distribution, which comes with the parallel cell loop, the whole mesh is on process 0
+/// and the other processes have no cells.
+#[derive(Clone, Debug)]
+pub struct Mesh {
+    comm: Comm,
+    cell_type: CellType,
+    cells: Vec<LocalIndex>,
+    coords: Vec<f64>,
+    groups: Vec<Group>,
+}
+
+/// The signed volume of a simplex times `dim!`, from its vertex coordinates.
+fn signed_measure(dim: usize, v: &[&[f64]]) -> f64 {
+    match dim {
+        1 => v[1][0] - v[0][0],
+        2 => {
+            let (a, b) = (
+                [v[1][0] - v[0][0], v[1][1] - v[0][1]],
+                [v[2][0] - v[0][0], v[2][1] - v[0][1]],
+            );
+            a[0] * b[1] - a[1] * b[0]
+        }
+        3 => {
+            let d = |i: usize| [v[i][0] - v[0][0], v[i][1] - v[0][1], v[i][2] - v[0][2]];
+            let (a, b, c) = (d(1), d(2), d(3));
+            a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                + a[2] * (b[0] * c[1] - b[1] * c[0])
+        }
+        _ => unreachable!("cells have dimension 1 to 3"),
+    }
+}
+
+impl Mesh {
+    /// Creates a mesh from this process's cells: the vertices of each cell (`cell_type`'s count
+    /// per cell, local indices) and `dim` coordinates per vertex, with `dim` the cells'
+    /// dimension. Cells with a negative orientation are reoriented by swapping two vertices.
+    ///
+    /// # Errors
+    ///
+    /// - `ArgWrong` if the arrays do not fit `cell_type`, a vertex index is out of range, a cell
+    ///   has zero volume, or a group refers to a cell or vertex that does not exist.
+    /// - `Unsupported` if `cell_type` is a point.
+    #[track_caller]
+    pub fn from_arrays(
+        comm: &Comm,
+        cell_type: CellType,
+        mut cells: Vec<LocalIndex>,
+        coords: Vec<f64>,
+        groups: Vec<Group>,
+    ) -> Result<Mesh> {
+        let dim = cell_type.dim();
+        ensure!(
+            dim > 0,
+            Unsupported,
+            "a mesh needs cells of dimension 1 to 3"
+        );
+        let nv = cell_type.vertices();
+        ensure!(
+            cells.len() % nv == 0 && coords.len() % dim == 0,
+            ArgWrong,
+            "{} cell entries and {} coordinates do not fit {:?} cells in {dim}-D",
+            cells.len(),
+            coords.len(),
+            cell_type
+        );
+        let nvert = coords.len() / dim;
+        let in_range = |v: LocalIndex| v >= 0 && (v as usize) < nvert;
+        for (c, cell) in cells.chunks_exact_mut(nv).enumerate() {
+            ensure!(
+                cell.iter().all(|&v| in_range(v)),
+                ArgWrong,
+                "cell {c} has a vertex outside 0..{nvert}"
+            );
+            let x: Vec<&[f64]> = cell
+                .iter()
+                .map(|&v| &coords[v as usize * dim..][..dim])
+                .collect();
+            let m = signed_measure(dim, &x);
+            ensure!(m != 0.0, ArgWrong, "cell {c} has zero volume");
+            if m < 0.0 {
+                cell.swap(0, 1);
+            }
+        }
+        let ncells = cells.len() / nv;
+        for g in &groups {
+            let ok = if g.dim == dim {
+                g.members.iter().all(|&c| c >= 0 && (c as usize) < ncells)
+            } else {
+                g.dim < dim
+                    && g.members.len() % (g.dim + 1) == 0
+                    && g.members.iter().all(|&v| in_range(v))
+            };
+            ensure!(
+                ok,
+                ArgWrong,
+                "group {} of dimension {} refers to entities that do not exist",
+                g.tag,
+                g.dim
+            );
+        }
+        Ok(Mesh {
+            comm: comm.clone(),
+            cell_type,
+            cells,
+            coords,
+            groups,
+        })
+    }
+
+    /// Reads a Gmsh mesh file, MSH 2.2 or 4.1, ASCII or binary. Process 0 reads the file and
+    /// holds the mesh; the other processes get the dimension and the groups without entities.
+    /// The cells are the simplices of the highest dimension, and physical groups become
+    /// [`Group`]s. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Io` if the file cannot be read.
+    /// - `ArgWrong` if the file is not a valid MSH 2.2 or 4.1 file.
+    /// - `Unsupported` for cells that are not linear simplices, such as quadrilaterals or
+    ///   high-order cells, and for 2-D meshes that do not lie in the plane `z = 0`.
+    /// - `Remote` if reading fails on process 0, seen from the other processes.
+    /// - `Comm` if the communication library fails.
+    #[track_caller]
+    pub fn read_gmsh(comm: &Comm, path: impl AsRef<Path>) -> Result<Mesh> {
+        let read = if comm.rank() == 0 {
+            crate::gmsh::read(path.as_ref())
+                .and_then(|m| Mesh::from_arrays(comm, m.cell_type, m.cells, m.coords, m.groups))
+        } else {
+            Mesh::from_arrays(comm, CellType::Segment, Vec::new(), Vec::new(), Vec::new())
+        };
+        let mut mesh = comm.all_ok(read)?;
+        // Process 0 sends the cell type and the groups' names, tags, and dimensions.
+        let mut header = Vec::new();
+        if comm.rank() == 0 {
+            header.push(mesh.cell_type.dim() as i64);
+            for g in &mesh.groups {
+                let name = g.name.as_deref().unwrap_or("");
+                header.extend([g.tag as i64, g.dim as i64, g.name.is_some() as i64]);
+                header.push(name.len() as i64);
+                header.extend(name.bytes().map(i64::from));
+            }
+        }
+        let mut len = [header.len() as u64];
+        comm.broadcast(&mut len, 0)?;
+        header.resize(len[0] as usize, 0);
+        comm.broadcast(&mut header, 0)?;
+        if comm.rank() != 0 {
+            mesh.cell_type = CellType::simplex(header[0] as usize)?;
+            let mut i = 1;
+            while i < header.len() {
+                let (tag, dim, named, n) = (header[i], header[i + 1], header[i + 2], header[i + 3]);
+                let bytes: Vec<u8> = header[i + 4..i + 4 + n as usize]
+                    .iter()
+                    .map(|&b| b as u8)
+                    .collect();
+                let name = (named != 0).then(|| String::from_utf8_lossy(&bytes).into_owned());
+                mesh.groups
+                    .push(Group::new(name, tag as i32, dim as usize, Vec::new()));
+                i += 4 + n as usize;
+            }
+        }
+        Ok(mesh)
+    }
+
+    /// The communicator.
+    pub fn comm(&self) -> &Comm {
+        &self.comm
+    }
+
+    /// The dimension of the cells and of the coordinates.
+    pub fn dim(&self) -> usize {
+        self.cell_type.dim()
+    }
+
+    /// The type of the cells.
+    pub fn cell_type(&self) -> CellType {
+        self.cell_type
+    }
+
+    /// The number of cells on this process.
+    pub fn num_cells(&self) -> usize {
+        self.cells.len() / self.cell_type.vertices()
+    }
+
+    /// The number of vertices on this process.
+    pub fn num_vertices(&self) -> usize {
+        self.coords.len() / self.dim()
+    }
+
+    /// The vertices of cell `c`.
+    pub fn cell(&self, c: usize) -> &[LocalIndex] {
+        let nv = self.cell_type.vertices();
+        &self.cells[c * nv..(c + 1) * nv]
+    }
+
+    /// The vertices of all cells, cell by cell.
+    pub fn cells(&self) -> &[LocalIndex] {
+        &self.cells
+    }
+
+    /// The coordinates of vertex `v`.
+    pub fn vertex(&self, v: usize) -> &[f64] {
+        let d = self.dim();
+        &self.coords[v * d..(v + 1) * d]
+    }
+
+    /// The coordinates of all vertices, vertex by vertex.
+    pub fn coordinates(&self) -> &[f64] {
+        &self.coords
+    }
+
+    /// The groups of tagged entities.
+    pub fn groups(&self) -> &[Group] {
+        &self.groups
+    }
+
+    /// The group with name `name`, if any.
+    pub fn group(&self, name: &str) -> Option<&Group> {
+        self.groups.iter().find(|g| g.name() == Some(name))
+    }
+
+    /// The group of entities of dimension `dim` with tag `tag`, if any.
+    pub fn group_by_tag(&self, dim: usize, tag: i32) -> Option<&Group> {
+        self.groups.iter().find(|g| g.dim == dim && g.tag == tag)
+    }
+
+    /// The measure (length, area, or volume) of cell `c`.
+    pub fn cell_measure(&self, c: usize) -> f64 {
+        let d = self.dim();
+        let x: Vec<&[f64]> = self
+            .cell(c)
+            .iter()
+            .map(|&v| self.vertex(v as usize))
+            .collect();
+        let factorial = [1.0, 1.0, 2.0, 6.0][d];
+        signed_measure(d, &x) / factorial
+    }
+
+    /// The measure of the simplex with vertices `vertices`, which may have lower dimension than
+    /// the cells: a facet's length or area. It is `sqrt(det(E E^T)) / k!` for the `k` edge
+    /// vectors `E` from the first vertex.
+    pub fn simplex_measure(&self, vertices: &[LocalIndex]) -> f64 {
+        let x0 = self.vertex(vertices[0] as usize);
+        let edges: Vec<Vec<f64>> = vertices[1..]
+            .iter()
+            .map(|&v| {
+                self.vertex(v as usize)
+                    .iter()
+                    .zip(x0)
+                    .map(|(a, b)| a - b)
+                    .collect()
+            })
+            .collect();
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(p, q)| p * q).sum::<f64>();
+        let g = |i: usize, j: usize| dot(&edges[i], &edges[j]);
+        let det = match edges.len() {
+            0 => 1.0,
+            1 => g(0, 0),
+            2 => g(0, 0) * g(1, 1) - g(0, 1) * g(1, 0),
+            3 => {
+                g(0, 0) * (g(1, 1) * g(2, 2) - g(1, 2) * g(2, 1))
+                    - g(0, 1) * (g(1, 0) * g(2, 2) - g(1, 2) * g(2, 0))
+                    + g(0, 2) * (g(1, 0) * g(2, 1) - g(1, 1) * g(2, 0))
+            }
+            _ => unreachable!("simplices have at most 4 vertices"),
+        };
+        det.max(0.0).sqrt() / [1.0, 1.0, 2.0, 6.0][edges.len()]
+    }
+
+    /// Writes the mesh and `fields` to a VTK unstructured grid file (`.vtu`) for ParaView. The
+    /// file holds this process's cells. Not collective.
+    ///
+    /// # Errors
+    ///
+    /// - `ArgWrong` if a field's length does not match its location and component count.
+    /// - `Io` if the file cannot be written.
+    #[track_caller]
+    pub fn write_vtu(&self, path: impl AsRef<Path>, fields: &[crate::VtuField<'_>]) -> Result<()> {
+        crate::vtu::write(self, path.as_ref(), fields)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Location, VtuField};
+    use oxpetsc_core::ErrorKind;
+
+    fn path(name: &str) -> String {
+        format!("{}/meshes/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    const FORMATS: [&str; 4] = ["2.2-ascii", "2.2-bin", "4.1-ascii", "4.1-bin"];
+
+    /// The total measure of a group of facets.
+    fn group_measure(mesh: &Mesh, name: &str) -> f64 {
+        let g = mesh.group(name).expect("the group exists");
+        g.simplices().map(|s| mesh.simplex_measure(s)).sum()
+    }
+
+    #[test]
+    fn every_format_reads_the_same_square() -> Result<()> {
+        let comm = Comm::serial();
+        let first = Mesh::read_gmsh(&comm, path("square-2.2-ascii.msh"))?;
+        assert_eq!((first.dim(), first.cell_type()), (2, CellType::Triangle));
+        for f in FORMATS {
+            let mesh = Mesh::read_gmsh(&comm, path(&format!("square-{f}.msh")))?;
+            assert_eq!(mesh.cells(), first.cells(), "{f}");
+            // ASCII files keep 16 digits, so coordinates differ from binary ones in the last bit.
+            let close = mesh
+                .coordinates()
+                .iter()
+                .zip(first.coordinates())
+                .all(|(a, b)| (a - b).abs() < 1e-15);
+            assert!(close && mesh.num_vertices() == first.num_vertices(), "{f}");
+            assert_eq!(mesh.groups(), first.groups(), "{f}");
+            let area: f64 = (0..mesh.num_cells()).map(|c| mesh.cell_measure(c)).sum();
+            assert!(
+                (area - 1.0).abs() < 1e-14
+                    && (0..mesh.num_cells()).all(|c| mesh.cell_measure(c) > 0.0)
+            );
+            assert!((group_measure(&mesh, "bottom") - 1.0).abs() < 1e-14);
+            assert!((group_measure(&mesh, "walls") - 3.0).abs() < 1e-14);
+            let domain = mesh.group_by_tag(2, 21).expect("the surface group exists");
+            assert_eq!(
+                (domain.name(), domain.members().len()),
+                (Some("domain"), mesh.num_cells())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_format_reads_the_same_cube() -> Result<()> {
+        let comm = Comm::serial();
+        let first = Mesh::read_gmsh(&comm, path("cube-2.2-ascii.msh"))?;
+        assert_eq!(first.cell_type(), CellType::Tetrahedron);
+        for f in FORMATS {
+            let mesh = Mesh::read_gmsh(&comm, path(&format!("cube-{f}.msh")))?;
+            assert_eq!(mesh.cells(), first.cells(), "{f}");
+            assert_eq!(mesh.groups(), first.groups(), "{f}");
+            let volume: f64 = (0..mesh.num_cells()).map(|c| mesh.cell_measure(c)).sum();
+            assert!((volume - 1.0).abs() < 1e-14, "{f}: volume {volume}");
+            assert!((0..mesh.num_cells()).all(|c| mesh.cell_measure(c) > 0.0));
+            assert!((group_measure(&mesh, "bottom") - 1.0).abs() < 1e-14);
+            assert!((group_measure(&mesh, "sides") - 5.0).abs() < 1e-14);
+            assert_eq!(
+                mesh.group("solid").map(|g| g.members().len()),
+                Some(mesh.num_cells())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn arrays_are_checked_and_cells_oriented() -> Result<()> {
+        let comm = Comm::serial();
+        let coords = vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        // The second triangle is clockwise.
+        let mesh = Mesh::from_arrays(
+            &comm,
+            CellType::Triangle,
+            vec![0, 1, 2, 1, 2, 3],
+            coords.clone(),
+            vec![],
+        )?;
+        assert_eq!(mesh.cell(1), &[2, 1, 3]);
+        assert!((mesh.cell_measure(1) - 0.5).abs() < 1e-15);
+        let bad = |cells: Vec<LocalIndex>, groups: Vec<Group>| {
+            Mesh::from_arrays(&comm, CellType::Triangle, cells, coords.clone(), groups)
+                .unwrap_err()
+                .kind()
+        };
+        assert_eq!(bad(vec![0, 1, 4], vec![]), ErrorKind::ArgWrong);
+        assert_eq!(bad(vec![0, 1, 1], vec![]), ErrorKind::ArgWrong);
+        assert_eq!(bad(vec![0, 1], vec![]), ErrorKind::ArgWrong);
+        assert_eq!(
+            bad(vec![0, 1, 2], vec![Group::new(None, 1, 2, vec![1])]),
+            ErrorKind::ArgWrong
+        );
+        assert_eq!(
+            bad(vec![0, 1, 2], vec![Group::new(None, 1, 1, vec![0, 5])]),
+            ErrorKind::ArgWrong
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_and_missing_files_are_errors() {
+        let comm = Comm::serial();
+        let dir = std::env::temp_dir().join(format!("oxpetsc-mesh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let quads = dir.join("quad.msh");
+        std::fs::write(
+            &quads,
+            "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n4\n1 0 0 0\n2 1 0 0\n3 1 1 0\n4 0 1 0\n\
+             $EndNodes\n$Elements\n1\n1 3 2 1 1 1 2 3 4\n$EndElements\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Mesh::read_gmsh(&comm, &quads).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        let old = dir.join("old.msh");
+        std::fs::write(&old, "$MeshFormat\n4.0 0 8\n$EndMeshFormat\n").unwrap();
+        assert_eq!(
+            Mesh::read_gmsh(&comm, &old).unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        let missing = dir.join("missing.msh");
+        assert_eq!(
+            Mesh::read_gmsh(&comm, &missing).unwrap_err().kind(),
+            ErrorKind::Io
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn vtu_holds_the_mesh_and_fields() -> Result<()> {
+        let comm = Comm::serial();
+        let mesh = Mesh::read_gmsh(&comm, path("square-4.1-bin.msh"))?;
+        let x: Vec<f64> = (0..mesh.num_vertices())
+            .map(|v| mesh.vertex(v)[0])
+            .collect();
+        let area: Vec<f64> = (0..mesh.num_cells())
+            .map(|c| mesh.cell_measure(c))
+            .collect();
+        let fields = [
+            VtuField {
+                name: "x",
+                location: Location::Vertices,
+                components: 1,
+                values: &x,
+            },
+            VtuField {
+                name: "area",
+                location: Location::Cells,
+                components: 1,
+                values: &area,
+            },
+        ];
+        let file = std::env::temp_dir().join(format!("oxpetsc-mesh-{}.vtu", std::process::id()));
+        mesh.write_vtu(&file, &fields)?;
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let header = format!(
+            "NumberOfPoints=\"{}\" NumberOfCells=\"{}\"",
+            mesh.num_vertices(),
+            mesh.num_cells()
+        );
+        assert!(
+            text.contains(&header) && text.contains("Name=\"x\"") && text.contains("Name=\"area\"")
+        );
+        let short = [VtuField {
+            name: "x",
+            location: Location::Cells,
+            components: 1,
+            values: &x,
+        }];
+        assert_eq!(
+            mesh.write_vtu(&file, &short).unwrap_err().kind(),
+            ErrorKind::ArgWrong
+        );
+        Ok(())
+    }
+}

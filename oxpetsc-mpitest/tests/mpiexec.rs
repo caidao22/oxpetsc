@@ -123,6 +123,15 @@ fn gpu_check() {
 }
 
 #[test]
+fn mesh_check() {
+    for &n in process_counts() {
+        let out = run(env!("CARGO_BIN_EXE_mesh-check"), n);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout.trim(), format!("mesh-check: ok on {n} processes"));
+    }
+}
+
+#[test]
 fn ts_check() {
     let mut products = Vec::new();
     for &n in process_counts() {

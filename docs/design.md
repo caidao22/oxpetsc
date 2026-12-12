@@ -410,6 +410,15 @@ G1 and G2 come before M3.
   times C's. On 1000x1000, faer's Cholesky factor has 1.7 times the entries of C's, since AMD
   fills more than C's nested dissection on grids, so the solve gap is the ordering. A native
   nested dissection, from the graph partitioner that unstructured meshes need, would close it.
+- Step 1 of the unstructured meshes: `Mesh` in `oxpetsc-dm` holds triangles or tetrahedra,
+  coordinates, and `Group`s (Gmsh physical groups: cell indices for regions, vertex lists for
+  boundary entities). `Mesh::read_gmsh` reads MSH 2.2 and 4.1, ASCII and binary, with a native
+  parser; process 0 reads and holds the mesh, and the other processes get the dimension and
+  the groups until distribution comes. Cells are reoriented to a positive determinant; MSH
+  2.2's repeated cells (one per physical group) are merged. `Mesh::write_vtu` writes ASCII VTU
+  with vertex and cell fields. The tests read a square and a cube in all four formats and
+  check areas, volumes, and boundary measures; `mesh-check` runs on 1 to 4 processes. Finite
+  element spaces go into a new crate, `oxpetsc-fe`.
 
 ## 14. Decisions
 

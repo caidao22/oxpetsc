@@ -88,6 +88,8 @@ selects the launcher.
   feature `faer`, on by default), alone on one process or as block Jacobi blocks. Setup takes
   0.12 to 0.80 of C's time; solves take 1.7 to 1.9 times C's, since faer's AMD and COLAMD
   orderings fill more than C's nested dissection on grids.
+- M4 step 1 is done: `Mesh` in `oxpetsc-dm` (triangles and tetrahedra, Gmsh MSH 2.2 and 4.1
+  reader, VTU writer); test meshes are in `oxpetsc-dm/meshes`.
 - Next in M4: unstructured simplicial meshes from Gmsh with P1 and P2 Lagrange spaces and
   `f0`/`f1` models with AD (decision 12, design section 16), compared with SNES ex12, ex17, and
   TS ex45. GAMG is not planned.

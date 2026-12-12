@@ -26,6 +26,11 @@ Changes that users see. oxpetsc has not had a release yet.
   on by default), on one process or as block Jacobi blocks (`-sub_pc_type lu`), for `f32`,
   `f64`, and their complex types. The analysis of a pattern is reused.
 
+### Unstructured meshes (M4, in progress)
+
+- `Mesh`: triangles and tetrahedra from Gmsh files (MSH 2.2 and 4.1, ASCII and binary) or
+  arrays, with physical groups as `Group`s, and VTU output for ParaView (`Mesh::write_vtu`).
+
 ### Nonlinear solvers (M2)
 
 - Structured grids in 1, 2, and 3 dimensions with periodic boundaries.

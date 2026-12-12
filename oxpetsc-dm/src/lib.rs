@@ -1,4 +1,4 @@
-//! Structured grids.
+//! Structured grids and unstructured meshes.
 //!
 //! A [`Da`] (PETSc's `DMDA`) distributes a logically rectangular grid over the processes. It
 //! creates vectors and matrices for the grid, updates ghost points, and colors the grid for
@@ -6,15 +6,24 @@
 //! which [`Da::eval_points`] evaluates, [`AdJacobian`] differentiates, and [`AdProduct`]
 //! multiplies by its Jacobian.
 //!
+//! A [`Mesh`] holds an unstructured mesh of triangles or tetrahedra, read from Gmsh
+//! ([`Mesh::read_gmsh`]) or built from arrays, with [`Group`]s of tagged entities for boundary
+//! conditions and regions. [`Mesh::write_vtu`] writes it with fields for ParaView.
+//!
 #![doc = include_str!("../options.md")]
 
 mod ad;
 mod da;
+mod gmsh;
+mod mesh;
 mod point;
+mod vtu;
 
 pub use ad::{AdJacobian, AdProduct};
 pub use da::{Boundary, Da, DaBuilder, GhostedView, GridPoint, OwnedViewMut, Region, Stencil};
+pub use mesh::{CellType, Group, Mesh};
 pub use point::{Patch, PointFunction};
+pub use vtu::{Location, VtuField};
 
 #[cfg(test)]
 mod tests {
