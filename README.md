@@ -19,8 +19,8 @@ configuration.
 
 > [!NOTE]
 > oxpetsc is young research software. It covers linear and nonlinear solvers and time
-> integrators with discrete adjoints on structured grids; unstructured meshes with finite
-> elements are in progress, multigrid is not done, and the API will change.
+> integrators with discrete adjoints on structured grids and on unstructured meshes with finite
+> elements; multigrid is not done, and the API will change.
 
 ## What you get over C PETSc
 
@@ -106,7 +106,11 @@ this figure from its logs.
   to 1.04.
 - On the GPU, the Krylov solve takes 0.82 to 0.94 of C's time. The total is 1.02 to 1.10, partly
   because oxpetsc starts cuSPARSE and copies the matrix in the first product.
-- Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. On the CPU, VecNorm and
+- On unstructured meshes (ex12, ex17, ex45), finite element residuals take 0.04 to 0.20 of C's
+  time and AD Jacobians 0.08 to 0.54 of C's hand-written ones; explicit steps of the heat
+  equation take 0.13 to 0.29. Solves on one process take 0.86 to 1.14.
+- Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. Matrix products have no
+  inodes, so elasticity solves take up to 1.12 times C's time. On the CPU, VecNorm and
   VecMDot are up to 1.3 times slower than OpenBLAS.
 
 ## Tested against PETSc
@@ -223,8 +227,8 @@ flowchart LR
   classDef done fill:#2dd4bf,stroke:#0f766e,color:#0b1020
   classDef next fill:#fbbf24,stroke:#b45309,color:#0b1020
   classDef later fill:#a78bfa,stroke:#6d28d9,color:#0b1020
-  class M0,M1,M2,G1,G2,M3 done
-  class G3,M4 next
+  class M0,M1,M2,G1,G2,M3,M4 done
+  class G3 next
   class M5 later
 ```
 

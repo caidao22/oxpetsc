@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Times an oxpetsc example (release build) against its PETSc tutorial with -log_view.
 
-Usage: bench.py (ex2|ex19|ex5adj)
+Usage: bench.py (ex2|ex19|ex5adj|ex12|ex17|ex45)
 
 Needs PETSC_DIR and PETSC_ARCH (an optimized PETSc build). Builds the C tutorial in
 target/petsc-bench. Reports the best of REPEAT runs of each configuration. Times are the maximum
 over processes. C_OPTS adds options to the C runs only, for example "-vec_mdot_use_gemv 0".
 Options after "|" in a configuration go to oxpetsc only, for example ex19's AD Jacobian.
 BLAS runs single-threaded, so it does not oversubscribe the MPI processes.
+
+The finite element examples run on meshes that Gmsh (GMSH, default gmsh) generates from
+oxpetsc-dm/meshes/*.geo into target/petsc-bench/meshes on first use.
 
 With GPU=1, both run on the GPU: C with -vec_type cuda -mat_type aijcusparse, oxpetsc with
 -device cuda, on PROCS processes (default 1). GPU kernels run asynchronously, so only the totals
@@ -74,7 +77,59 @@ EXAMPLES = {
                   ("256x256", "-da_grid_x 256 -da_grid_y 256 -ts_max_steps 20")],
         "iterations": None,
     },
+    # Finite elements: the residual and Jacobian assembly (C: DMPlexResidualFE and
+    # DMPlexJacobianFE inside the SNES events; oxpetsc: AD Jacobians) and the distribution.
+    "ex12": {
+        "source": "src/snes/tutorials/ex12.c",
+        "c_opts": "-dm_plex_boundary_label marker -quiet",
+        "events": ["SNESSolve", "SNESFunctionEval", "SNESJacobianEval", "KSPSolve"],
+        "configs": [("cg+jacobi", "-ksp_type cg -pc_type jacobi -ksp_rtol 1e-8")],
+        "grids": "petscspace_degree",
+        "iterations": r"iterations (\d+)",
+    },
+    "ex17": {
+        "source": "src/snes/tutorials/ex17.c",
+        "c_opts": "-dm_plex_boundary_label marker",
+        "events": ["SNESSolve", "SNESFunctionEval", "SNESJacobianEval", "KSPSolve"],
+        "configs": [("elas+cg", "-sol_type elas_quad -ksp_type cg -pc_type jacobi -ksp_rtol 1e-8")],
+        "grids": "displacement_petscspace_degree",
+        "iterations": r"iterations (\d+)",
+    },
+    # Ten implicit steps reassemble the Jacobian each step; explicit steps divide by the lumped
+    # mass (P1 only) and are timed as TSStep.
+    "ex45": {
+        "source": "src/ts/tutorials/ex45.c",
+        "c_opts": "-dm_plex_boundary_label marker",
+        "events": ["TSStep", "SNESFunctionEval", "SNESJacobianEval", "KSPSolve", "TSFunctionEval"],
+        "configs": [
+            ("beuler+cg", "-ts_type beuler -ts_max_steps 10 -ts_time_step 0.01 -ksp_type cg "
+             "-pc_type jacobi -ksp_rtol 1e-8"),
+            ("euler+lump", "-explicit -ts_type euler -ts_max_steps 100 -ts_time_step 1e-7"),
+        ],
+        "grids": "temp_petscspace_degree",
+        "iterations": r"iterations (\d+)",
+    },
 }
+# Meshes for the finite element examples: a name, the .geo file, and Gmsh's size factor. The
+# square has about 190,000 triangles and the cube about 330,000 tetrahedra.
+MESHES = [("square", "square.geo", "-2", "0.01"), ("cube", "cube.geo", "-3", "0.06")]
+
+
+def fe_grids(root, degree_option, explicit):
+    """The meshes as grids, generated on first use; P2 has no lumped mass."""
+    out = os.path.join(root, "target/petsc-bench/meshes")
+    os.makedirs(out, exist_ok=True)
+    grids = []
+    for name, geo, dim, scale in MESHES:
+        path = os.path.join(out, f"{name}-{scale}.msh")
+        if not os.path.exists(path):
+            subprocess.run([os.environ.get("GMSH", "gmsh"), dim,
+                            os.path.join(root, "oxpetsc-dm/meshes", geo), "-clscale", scale,
+                            "-format", "msh41", "-bin", "-o", path],
+                           check=True, capture_output=True)
+        for k in [1] if explicit else [1, 2]:
+            grids.append((f"{name} P{k}", f"-dm_plex_filename {path} -{degree_option} {k}"))
+    return grids
 
 
 ENV = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
@@ -117,7 +172,8 @@ def best(cmd, parse, pattern):
     runs = []
     for _ in range(REPEAT):
         out = run(cmd)
-        runs.append((int(re.search(pattern, out).group(1)) if pattern else 0, parse(out)))
+        m = re.search(pattern, out) if pattern else None
+        runs.append((int(m.group(1)) if m else 0, parse(out)))
     its = {r[0] for r in runs}
     assert len(its) == 1, f"iterations vary: {its}"
     keys = runs[0][1].keys()
@@ -151,6 +207,8 @@ def main():
     if GPU and "gpu_configs" not in ex:
         sys.exit(f"{name} has no GPU configurations")
     configs, grids = (ex["gpu_configs"], ex["gpu_grids"]) if GPU else (ex["configs"], ex["grids"])
+    c_opts = ex.get("c_opts", "").split()
+    fe_opts = [] if isinstance(grids, list) else ["-ksp_converged_reason"]
     c_gpu = ["-vec_type", "cuda", "-mat_type", "aijcusparse", *GPU_TIME] if GPU else []
     ox_gpu = ["-device", "cuda", *GPU_TIME] if GPU else []
     ox_ex = os.path.join(root, "target/release/examples", name)
@@ -165,13 +223,14 @@ def main():
     print(f"{'np':>2} {'grid':>9} {'config':<10} {'its':>4}  " +
           "  ".join(f"{c:>17}" for c in cols))
     print(f"{'':>30}" + "  ".join(f"{'C / ox / ox:C':>17}" for _ in cols))
+    cases = [(g, c) for g in grids for c in configs] if isinstance(grids, list) else [
+        (g, c) for c in configs for g in fe_grids(root, grids, "-explicit" in c[1])]
     for np in PROCS:
-        for grid, grid_opts in grids:
-            for config, opts in configs:
+        for (grid, grid_opts), (config, opts) in cases:
                 common, _, ox_only = opts.partition("|")
-                args = [*grid_opts.split(), *common.split(), "-log_view"]
-                ic, c = best([mpiexec, "-n", str(np), c_ex, *args, *c_gpu, *C_OPTS], parse_c_ex,
-                             ex["iterations"])
+                args = [*grid_opts.split(), *common.split(), "-log_view", *fe_opts]
+                ic, c = best([mpiexec, "-n", str(np), c_ex, *args, *c_gpu, *c_opts, *C_OPTS],
+                             parse_c_ex, ex["iterations"])
                 io, o = best([mpiexec, "-n", str(np), ox_ex, *args, *ox_gpu, *ox_only.split()],
                              parse_ox_ex, ex["iterations"])
                 its = str(ic) if ic == io else f"{ic}/{io}"

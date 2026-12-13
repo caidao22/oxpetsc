@@ -43,7 +43,7 @@ make check                                                     # fmt, clippy, do
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
 make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (162), ex14 (90), ex78 (30), ex12 (156), ex17 (144), ex20adj (29), ex5adj (57), ex9adj (14), ex45 (172)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 on the GPU (108) against C PETSc's CUDA build
-PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19); C_OPTS adds options to the C runs only
+PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19|ex5adj|ex12|ex17|ex45; GMSH names gmsh); C_OPTS adds options to the C runs only
 GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing; GPU_TIME=1 adds -log_view_gpu_time
 python3 scripts/readme_figures.py                              # README figures from the bench logs
 cargo test -p oxpetsc-ksp                                      # one crate
@@ -70,7 +70,8 @@ selects the launcher.
   KSPSolve takes 0.82 to 0.94 of C's time. Products use cuSPARSE, or the CPU's order with
   `-device_mat_mult cpu_order`. VecMDot (1.09 to 1.32) is slower than C's. NCCL reductions
   and GPU-aware MPI are left for a machine with several GPUs.
-- Known gaps: VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
+- Known gaps: matrix products have no inodes (C's are 9 percent faster on 2-component
+  elasticity). VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
   vector width). The ex2 matrix product is up to 7 percent slower on 2 and 4 processes. In ex19,
   the function evaluation is 1.4 to 1.8 times slower, under 1 percent of the time.
 - M3 is done: `oxpetsc-ts` with models (decision 11), RK, DIRK, and ARKIMEX tableaux, BDF,
@@ -106,5 +107,7 @@ selects the launcher.
   `FeTimeModel` and `FeCost`; design section 16, choices 14 and 15). FE adjoints, tangents,
   and Hessian products match central differences. ex45 (heat equation) matches C PETSc in 172
   configurations on 1, 2, and 4 processes.
-- With ex45, M4's criteria in the roadmap (design section 13) are met; M5 is to be planned.
-  GAMG is not planned.
+- M4 is done. FE residuals take 0.04 to 0.20 of C's time and AD Jacobians 0.08 to 0.54 (ex12,
+  ex17, ex45 on 1, 2, and 4 processes); solves on one process 0.86 to 1.14. C's elasticity
+  products use inodes, so ex17's P2 square solve takes 1.12. C's build has no graph
+  partitioner, so parallel solves are not compared. M5 is to be planned. GAMG is not planned.

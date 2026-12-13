@@ -394,7 +394,7 @@ G1 and G2 come before M3.
 - Not in M3: variable-order BDF, online and disk checkpoints,
   `TSInterpolate`, PETSc's DIRK tableaux of order 6 and above, and models with mass in ARKIMEX.
 
-### M4 results (in progress)
+### M4 results
 
 - `Direct` (`-pc_type lu|cholesky`) wraps faer's sparse LU, with partial pivoting and a COLAMD
   column ordering, and its supernodal Cholesky with AMD. faer reads the CSR arrays as a column
@@ -498,6 +498,17 @@ G1 and G2 come before M3.
   slopes with the consistent mass leave out the Dirichlet values' time derivatives, so their
   error grows near the boundary; oxpetsc keeps them, and that case is compared only without
   Dirichlet conditions. `make compare` has 1016 configurations.
+- Timing of the finite element examples on one, two, and four processes against
+  `arch-leapfrog-double-opt` (`scripts/bench.py ex12|ex17|ex45`, Gmsh meshes of the square
+  with about 190,000 triangles and the cube with about 330,000 tetrahedra, P1 and P2, CG with
+  Jacobi). Residuals take 0.04 to 0.20 of C's time and AD Jacobians 0.08 to 0.54 of C's
+  hand-written `g0` to `g3`. ex45's explicit steps with the lumped mass take 0.13 to
+  0.29. Solves on one process take 0.86 to 1.14 of C's time (1.12 to 1.14 only on the cube's
+  P1 solves of 0.03 to 0.2 seconds). C's elasticity products use inodes (rows in pairs), 9
+  percent faster than without; oxpetsc's take 1.03 of C's without inodes, so ex17's P2 square
+  solve takes 1.12. The C build has neither ParMETIS nor PT-Scotch, so DMPlex uses its
+  `simple` partitioner on the file's cell order, and C's solves do not scale on 2 and 4
+  processes; parallel solve times are not compared.
 
 ## 14. Decisions
 

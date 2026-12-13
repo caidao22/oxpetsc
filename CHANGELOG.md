@@ -26,7 +26,7 @@ Changes that users see. oxpetsc has not had a release yet.
   on by default), on one process or as block Jacobi blocks (`-sub_pc_type lu`), for `f32`,
   `f64`, and their complex types. The analysis of a pattern is reused.
 
-### Unstructured meshes (M4, in progress)
+### Unstructured meshes (M4)
 
 - `Mesh`: triangles and tetrahedra from Gmsh files (MSH 2.2 and 4.1, ASCII and binary) or
   arrays, with physical groups as `Group`s, and VTU output for ParaView (`Mesh::write_vtu`).
@@ -112,4 +112,5 @@ Changes that users see. oxpetsc has not had a release yet.
 - `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex12, ex17, ex20adj, ex5adj, ex9adj, and
   ex45 beside their ports in 1016 configurations on 1, 2, and 4 processes; `make compare-cuda` runs ex2 on the GPU beside PETSc's
   CUDA build in 108.
-- `scripts/bench.py` times the ports against an optimized PETSc, on the CPU or with `GPU=1`.
+- `scripts/bench.py` times the ports against an optimized PETSc, on the CPU or with `GPU=1`;
+  ex12, ex17, and ex45 run on meshes it generates with Gmsh.
