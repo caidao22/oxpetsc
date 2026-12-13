@@ -40,6 +40,11 @@ Changes that users see. oxpetsc has not had a release yet.
 - Dirichlet conditions on some components (`SpaceBuilder::dirichlet_components`) and natural
   boundary terms on mesh groups (`SpaceBuilder::natural`, `FeModel::boundary` with
   `FacetPoint`). `examples/ex17.rs` ports SNES ex17 (linear elasticity).
+- Time-dependent finite elements: `FeTimeModel` gives stiff and nonstiff integrands and a mass
+  per component at `(t, p)`, and Dirichlet values as functions of time; `FeOde` binds it to a
+  space for `Ts`, with the consistent mass (its own solver, prefix `mass_`) or the lumped mass
+  (`lump_mass`). Adjoints, tangents, and Hessian products work as on grids, with integral
+  costs from `FeCost`. `examples/ex45.rs` ports TS ex45 (heat equation).
 
 ### Nonlinear solvers (M2)
 
@@ -88,6 +93,11 @@ Changes that users see. oxpetsc has not had a release yet.
   gives forward sensitivities `du(T)` in one direction. A recording can be swept any number of
   times.
 - `Scalar::sin` and `Scalar::cos`, with dual numbers, and `Scalar::from_tangent`.
+- `Ts::solve` and `Ts::solve_recorded` take a problem: `GridOde::new(&da, &model, params)`
+  binds a grid `Model`. The `TimeProblem` and `TimeCost` traits behind them are public with
+  the `unstable-problem` feature.
+- `Ts::solve_monitored` calls a monitor with the problem, step, time, and state at each step;
+  `Ts::time_step` returns the step size; `-ts_type euler` is forward Euler.
 - `Snes::solve` takes a `NonlinearProblem`: the residual and the derivatives it offers, among
   which `-snes_jacobian (ad|fd|ad_product)` chooses. `GridResidual` binds a function given point
   by point on a grid, with every derivative by AD. `Snes::solve_grid`, the `Jacobian` enum, and
@@ -99,7 +109,7 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ### Testing against PETSc
 
-- `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex12, ex17, ex20adj, ex5adj, and ex9adj
-  beside their ports in 844 configurations on 1, 2, and 4 processes; `make compare-cuda` runs ex2 on the GPU beside PETSc's
+- `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex12, ex17, ex20adj, ex5adj, ex9adj, and
+  ex45 beside their ports in 1016 configurations on 1, 2, and 4 processes; `make compare-cuda` runs ex2 on the GPU beside PETSc's
   CUDA build in 108.
 - `scripts/bench.py` times the ports against an optimized PETSc, on the CPU or with `GPU=1`.

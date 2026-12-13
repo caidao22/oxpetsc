@@ -1,726 +1,259 @@
-//! A model on a grid: evaluations, Jacobians, transposed products, and parameter derivatives.
+//! What the integrators and their adjoints ask of a time-dependent problem (design decision 13).
 
-use crate::model::{Cost, Model, Params, Part, Terms};
-use oxpetsc_core::{Dual, RealScalar, ReduceOp, Result, Scalar, log_event};
-use oxpetsc_dm::{AdJacobian, AdProduct, Da, Patch, PointFunction, Region};
-use oxpetsc_mat::{CsrMat, Transposer};
-use oxpetsc_snes::{NonlinearProblem, Snes, SnesInfo};
+use crate::model::Part;
+use oxpetsc_core::{RealScalar, Result};
+use oxpetsc_mat::CsrMat;
+use oxpetsc_snes::{Snes, SnesInfo};
 use oxpetsc_vec::{Layout, Vector};
-use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-/// What a point function computes from the model's terms.
+/// The implicit stage `m(x) shift (x - z) - terms(x) = 0` of the selected terms.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Kind<'v, T> {
-    /// The selected terms.
-    Rhs(Part),
-    /// The slope `(stiff + nonstiff) / m`, zero where `m = 0`.
-    Explicit,
-    /// `m(x) shift (x - z) - terms(x)`, the residual of an implicit stage.
-    Stage(Part, f64, &'v [T]),
-    /// The mass.
-    Mass,
+pub struct Stage<'v, T> {
+    /// The terms treated implicitly.
+    pub part: Part,
+    /// The coefficient of `x` in the stage's time derivative `shift (x - z)`.
+    pub shift: f64,
+    /// The stage's known part, in the problem's layout.
+    pub z: &'v [T],
 }
 
-/// Tangents for second derivatives: of the parameters, and of the kind's `z`. They enter the
-/// innermost dual number (`Scalar::from_tangent`).
+/// A function of the state that an integrator evaluates.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Tan<'v, T> {
-    pub(crate) dp: &'v [f64],
-    pub(crate) dz: Option<&'v [T]>,
+pub enum Fun<'v, T> {
+    /// The slope `m^{-1} terms(x)` of the selected terms, zero for algebraic components.
+    Slope(Part),
+    /// The residual of an implicit stage.
+    Stage(Stage<'v, T>),
 }
 
-/// A model evaluation of one kind at one time, as a point function.
-pub(crate) struct PointFn<'a, 'v, M, T> {
-    model: &'a M,
-    t: f64,
-    params: &'a [f64],
-    kind: Kind<'v, T>,
-    tan: Option<Tan<'v, T>>,
-    owned: Region,
+/// Tangents for second derivatives, in the innermost dual number: of the parameters, and of a
+/// stage's `z`.
+#[derive(Clone, Copy, Debug)]
+pub struct Tangent<'v, T> {
+    /// The tangent of each parameter.
+    pub dp: &'v [f64],
+    /// The tangent of `z`, for a stage.
+    pub dz: Option<&'v [T]>,
 }
 
-impl<M, T: RealScalar> PointFn<'_, '_, M, T> {
-    /// The parameters, with their tangents if any.
-    #[inline(always)]
-    fn params<S: Scalar>(&self) -> Params<'_, S> {
-        let p = Params::new(self.params);
-        match self.tan {
-            Some(t) => p.with_tangent(t.dp),
-            None => p,
-        }
-    }
+/// A time-dependent problem `m(u) u' = stiff(t, u, p) + nonstiff(t, u, p)` as [`Ts`](crate::Ts)
+/// uses it: evaluations, stage solves, and the derivatives of its tangents and adjoints.
+///
+/// A discretization binds its models to this trait: [`GridOde`](crate::GridOde) on grids, and
+/// `FeOde` in oxpetsc-fe on meshes. The trait is public only with the `unstable-problem`
+/// feature until the bindings have settled it (design decision 13). Every method is
+/// collective, and vectors have the problem's layout.
+///
+/// # Errors
+///
+/// The methods return the errors of the problem's evaluations and solvers, which end the run.
+#[allow(clippy::missing_errors_doc)]
+pub trait TimeProblem<T: RealScalar> {
+    /// The layout of the state.
+    fn layout(&self) -> &Arc<Layout>;
 
-    /// The position of the patch's point among the owned points.
-    #[inline(always)]
-    fn index<S, const D: usize>(&self, x: &Patch<S, D>) -> usize {
-        let o = self.owned;
-        ((x.k() - o.zs) as usize * o.ym() + (x.j() - o.ys) as usize) * o.xm()
-            + (x.i() - o.xs) as usize
-    }
+    /// The number of parameters.
+    fn num_params(&self) -> usize;
 
-    #[inline(always)]
-    fn value<S: Scalar, const D: usize>(&self, x: &Patch<S, D>, p: &Params<S>) -> [S; D]
-    where
-        M: Model<D>,
-    {
-        let mut eq = Terms::new();
-        self.model.eval(self.t, x, p, &mut eq);
-        let dz = self.tan.and_then(|t| t.dz);
-        let aux = |v: &[T], n: usize, c: usize| {
-            let i = n * D + c;
-            match dz {
-                Some(dz) => S::from_tangent(v[i].to_f64(), dz[i].to_f64()),
-                None => S::from_f64(v[i].to_f64()),
-            }
-        };
-        match self.kind {
-            Kind::Rhs(part) => part.of(&eq),
-            Kind::Explicit => std::array::from_fn(|c| {
-                // Algebraic components get slope 0, as in PETSc's TSARKIMEX.
-                if eq.mass[c] == S::zero() {
-                    S::zero()
-                } else {
-                    (eq.stiff[c] + eq.nonstiff[c]) / eq.mass[c]
-                }
-            }),
-            Kind::Stage(part, shift, z) => {
-                let n = self.index(x);
-                let f = part.of(&eq);
-                let u = x.center();
-                let (a, b) = (S::from_f64(-shift), S::from_f64(shift));
-                // Ydot = -shift z + shift x, in the order PETSc forms it.
-                std::array::from_fn(|c| eq.mass[c] * (a * aux(z, n, c) + b * u[c]) - f[c])
-            }
-            Kind::Mass => eq.mass,
-        }
-    }
-}
+    /// Whether some equation is algebraic (zero mass) at `u`.
+    fn has_algebraic(&mut self, t: f64, u: &Vector<T>) -> Result<bool>;
 
-impl<M: Model<D>, T: RealScalar, const D: usize> PointFunction<D> for PointFn<'_, '_, M, T> {
-    #[inline(always)]
-    fn eval<S: Scalar>(&self, x: &Patch<S, D>) -> [S; D] {
-        self.value(x, &self.params())
-    }
+    /// `out = f(t, x)`.
+    fn eval(&mut self, t: f64, f: Fun<'_, T>, x: &Vector<T>, out: &mut Vector<T>) -> Result<()>;
 
-    fn flops(&self) -> f64 {
-        self.model.flops()
-    }
-}
-
-/// Calls `f` with a zeroed buffer of `n` values, on the stack for a few costs.
-#[inline(always)]
-fn with_buffer<S: Scalar, R>(n: usize, f: impl FnOnce(&mut [S]) -> R) -> R {
-    if n <= 8 {
-        f(&mut [S::zero(); 8][..n])
-    } else {
-        f(&mut vec![S::zero(); n])
-    }
-}
-
-/// Integrands `c0..c0 + D` of a cost as a point function, zero past the last cost.
-struct IntegrandFn<'a, I> {
-    cost: &'a I,
-    t: f64,
-    params: &'a [f64],
-    dp: Option<&'a [f64]>,
-    c0: usize,
-}
-
-impl<I: Cost<D>, const D: usize> PointFunction<D> for IntegrandFn<'_, I> {
-    #[inline(always)]
-    fn eval<S: Scalar>(&self, x: &Patch<S, D>) -> [S; D] {
-        let n = self.cost.costs();
-        let p = Params::new(self.params);
-        let p = match self.dp {
-            Some(dp) => p.with_tangent(dp),
-            None => p,
-        };
-        with_buffer(n, |r| {
-            self.cost.integrand(self.t, x, &p, r);
-            std::array::from_fn(|k| r.get(self.c0 + k).copied().unwrap_or(S::zero()))
-        })
-    }
-}
-
-/// The work space of second derivatives: values with tangents, and the Jacobian with its
-/// derivative along the tangent.
-struct SecondWork<'a, T: RealScalar> {
-    ad: AdJacobian<'a, Dual<T, 1>>,
-    jac: CsrMat<Dual<T, 1>>,
-    jdot: CsrMat<T>,
-    transposer: Option<Transposer<T>>,
-    x: Vector<Dual<T, 1>>,
-    f: Vector<Dual<T, 1>>,
-    local: Vec<Dual<T, 1>>,
-}
-
-/// `out = sum of the derivative parts of the dual values` into a real vector.
-fn tangent_parts<T: RealScalar>(d: &Vector<Dual<T, 1>>, out: &mut Vector<T>) -> Result<()> {
-    for (o, v) in out.cpu_mut()?.iter_mut().zip(d.cpu()?) {
-        *o = v.derivatives()[0];
-    }
-    Ok(())
-}
-
-/// A model on a grid with its parameters, and the work space of its derivatives.
-pub(crate) struct Problem<'a, T: RealScalar, M, const D: usize> {
-    pub(crate) da: &'a Da,
-    pub(crate) model: &'a M,
-    pub(crate) params: &'a [f64],
-    owned: Region,
-    local: Vec<T>,
-    ad: AdJacobian<'a, T>,
-    product: AdProduct<'a, T>,
-    jac: CsrMat<T>,
-    transposer: Option<Transposer<T>>,
-    second: Option<SecondWork<'a, T>>,
-    // Function evaluations, for statistics.
-    pub(crate) evaluations: usize,
-}
-
-impl<'a, T: RealScalar, M: Model<D>, const D: usize> Problem<'a, T, M, D> {
-    pub(crate) fn new(da: &'a Da, model: &'a M, params: &'a [f64]) -> Result<Self> {
-        Ok(Problem {
-            da,
-            model,
-            params,
-            owned: da.owned(),
-            local: da.local_vec(),
-            ad: AdJacobian::new(da),
-            product: AdProduct::new(da),
-            jac: da.create_matrix()?,
-            transposer: None,
-            second: None,
-            evaluations: 0,
-        })
-    }
-
-    fn point<'v>(&self, t: f64, kind: Kind<'v, T>) -> PointFn<'a, 'v, M, T> {
-        PointFn {
-            model: self.model,
-            t,
-            params: self.params,
-            kind,
-            tan: None,
-            owned: self.owned,
-        }
-    }
-
-    fn point_tan<'v>(&self, t: f64, kind: Kind<'v, T>, tan: Tan<'v, T>) -> PointFn<'a, 'v, M, T> {
-        PointFn {
-            tan: Some(tan),
-            ..self.point(t, kind)
-        }
-    }
-
-    /// `out = F(x)` for the kind at time `t`.
-    pub(crate) fn eval(
+    /// `out = d/deps f(t, x + eps dx)`, with the parameters and a stage's `z` moving along
+    /// their tangents.
+    fn tangent_eval(
         &mut self,
         t: f64,
-        kind: Kind<'_, T>,
+        f: Fun<'_, T>,
+        tan: Tangent<'_, T>,
         x: &Vector<T>,
+        dx: &Vector<T>,
         out: &mut Vector<T>,
-    ) -> Result<()> {
-        self.evaluations += 1;
-        let _e = log_event!("TSFunctionEval");
-        let f = self.point(t, kind);
-        self.da.eval_points(&f, x, out, &mut self.local)
-    }
+    ) -> Result<()>;
 
-    /// The transposed Jacobian of the kind at `x`, formed explicitly (design decision 10).
-    pub(crate) fn transposed_jacobian(
+    /// Solves the stage with `snes`, starting from `x`.
+    fn solve_stage(
+        &mut self,
+        snes: &mut Snes<T>,
+        t: f64,
+        stage: Stage<'_, T>,
+        x: &mut Vector<T>,
+    ) -> Result<SnesInfo>;
+
+    /// The stage's Jacobian at `x`, for tangent solves.
+    fn jacobian(&mut self, t: f64, stage: Stage<'_, T>, x: &Vector<T>) -> Result<&CsrMat<T>>;
+
+    /// The transpose of the stage's Jacobian at `x`, for adjoint solves.
+    fn transposed_jacobian(
         &mut self,
         t: f64,
-        kind: Kind<'_, T>,
+        stage: Stage<'_, T>,
         x: &Vector<T>,
-    ) -> Result<&CsrMat<T>> {
-        let f = self.point(t, kind);
-        self.ad.compute(&f, x, &mut self.jac)?;
-        if self.transposer.is_none() {
-            self.transposer = Some(Transposer::new(&self.jac)?);
-        }
-        self.transposer
-            .as_mut()
-            .expect("created above")
-            .update(&self.jac)
-    }
+    ) -> Result<&CsrMat<T>>;
 
-    /// `mu[k] += alpha w . dF/dp_k` at `x`, one dual pass per parameter. Collective.
-    pub(crate) fn param_product_add(
+    /// `J^T` of the stage at `x` and `(dJ/deps)^T` along the tangents `dx` and `tan`.
+    fn dual_transposed_jacobians(
         &mut self,
         t: f64,
-        kind: Kind<'_, T>,
+        stage: Stage<'_, T>,
+        tan: Tangent<'_, T>,
+        x: &Vector<T>,
+        dx: &Vector<T>,
+    ) -> Result<(&CsrMat<T>, &CsrMat<T>)>;
+
+    /// `mu += alpha (dG/dp)^T w` for the stage residual `G` at `x`.
+    fn stage_param_add(
+        &mut self,
+        t: f64,
+        stage: Stage<'_, T>,
         x: &Vector<T>,
         alpha: f64,
         w: &Vector<T>,
         mu: &mut [f64],
-    ) -> Result<()> {
-        if self.params.is_empty() {
-            return Ok(());
-        }
-        self.da.global_to_local(x, &mut self.local)?;
-        let local: Vec<Dual<T, 1>> = self.local.iter().map(|&v| Dual::constant(v)).collect();
-        let w = w.cpu()?;
-        let f = self.point(t, kind);
-        let mut sums = vec![0.0; self.params.len()];
-        for (k, sum) in sums.iter_mut().enumerate() {
-            let seed = Dual::variable(T::from_f64(self.params[k]), 0);
-            let mut s = T::zero();
-            self.da
-                .visit_points(&local, |n, x: &Patch<Dual<T, 1>, D>| {
-                    let p = Params::with_seed(self.params, k, seed);
-                    let v = f.value(x, &p);
-                    for c in 0..D {
-                        s += w[n * D + c] * v[c].derivatives()[0];
-                    }
-                })?;
-            *sum = s.to_f64();
-        }
-        self.da
-            .comm()
-            .all_reduce_in_place(&mut sums, ReduceOp::Sum)?;
-        for (m, s) in mu.iter_mut().zip(sums) {
-            *m += alpha * s;
-        }
-        Ok(())
-    }
+    ) -> Result<()>;
 
-    /// `out[c] += w * sum over points of r_c(t, x)`. Collective.
-    pub(crate) fn integral_add<I: Cost<D>>(
-        &mut self,
-        cost: &I,
-        t: f64,
-        x: &Vector<T>,
-        w: f64,
-        out: &mut [f64],
-    ) -> Result<()> {
-        self.da.global_to_local(x, &mut self.local)?;
-        let mut sums = vec![T::zero(); cost.costs()];
-        let p = Params::new(self.params);
-        self.da.visit_points(&self.local, |_, x: &Patch<T, D>| {
-            with_buffer(sums.len(), |r| {
-                cost.integrand(t, x, &p, r);
-                for (s, &v) in sums.iter_mut().zip(r.iter()) {
-                    *s += v;
-                }
-            });
-        })?;
-        let mut sums: Vec<f64> = sums.into_iter().map(|v| v.to_f64()).collect();
-        self.da
-            .comm()
-            .all_reduce_in_place(&mut sums, ReduceOp::Sum)?;
-        for (o, s) in out.iter_mut().zip(sums) {
-            *o += w * s;
-        }
-        Ok(())
-    }
-
-    /// `grads[c] = d/dx sum over points of r_c(t, x)`, the transposed Jacobian of the
-    /// integrands applied to ones, `D` costs per AD Jacobian. Collective.
-    pub(crate) fn integrand_gradients<I: Cost<D>>(
-        &mut self,
-        cost: &I,
-        t: f64,
-        x: &Vector<T>,
-        grads: &mut [Vector<T>],
-    ) -> Result<()> {
-        let mut ones = x.duplicate();
-        for c0 in (0..grads.len()).step_by(D) {
-            let f = IntegrandFn {
-                cost,
-                t,
-                params: self.params,
-                dp: None,
-                c0,
-            };
-            self.ad.compute(&f, x, &mut self.jac)?;
-            if self.transposer.is_none() {
-                self.transposer = Some(Transposer::new(&self.jac)?);
-            }
-            let jt = self
-                .transposer
-                .as_mut()
-                .expect("created above")
-                .update(&self.jac)?;
-            for (k, g) in grads[c0..].iter_mut().take(D).enumerate() {
-                for (i, v) in ones.cpu_mut()?.iter_mut().enumerate() {
-                    *v = if i % D == k { T::one() } else { T::zero() };
-                }
-                jt.mult(&ones, g)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// `mu[c][k] += w d/dp_k sum over points of r_c(t, x)`, one dual pass per parameter.
-    /// Collective.
-    pub(crate) fn integrand_param_add<I: Cost<D>>(
-        &mut self,
-        cost: &I,
-        t: f64,
-        x: &Vector<T>,
-        w: f64,
-        mu: &mut [Vec<f64>],
-    ) -> Result<()> {
-        let (np, nc) = (self.params.len(), cost.costs());
-        if np == 0 || mu.is_empty() {
-            return Ok(());
-        }
-        self.da.global_to_local(x, &mut self.local)?;
-        let local: Vec<Dual<T, 1>> = self.local.iter().map(|&v| Dual::constant(v)).collect();
-        let mut sums = vec![0.0; np * nc];
-        for k in 0..np {
-            let seed = Dual::variable(T::from_f64(self.params[k]), 0);
-            let p = Params::with_seed(self.params, k, seed);
-            let mut s = vec![T::zero(); nc];
-            self.da
-                .visit_points(&local, |_, x: &Patch<Dual<T, 1>, D>| {
-                    with_buffer(nc, |r| {
-                        cost.integrand(t, x, &p, r);
-                        for (s, v) in s.iter_mut().zip(r.iter()) {
-                            *s += v.derivatives()[0];
-                        }
-                    });
-                })?;
-            for c in 0..nc {
-                sums[c * np + k] = s[c].to_f64();
-            }
-        }
-        self.da
-            .comm()
-            .all_reduce_in_place(&mut sums, ReduceOp::Sum)?;
-        for (c, m) in mu.iter_mut().enumerate() {
-            for (k, v) in m.iter_mut().enumerate() {
-                *v += w * sums[c * np + k];
-            }
-        }
-        Ok(())
-    }
-
-    fn second(&mut self) -> Result<&mut SecondWork<'a, T>> {
-        if self.second.is_none() {
-            let da = self.da;
-            self.second = Some(SecondWork {
-                ad: AdJacobian::new(da),
-                jac: da.create_matrix()?,
-                jdot: da.create_matrix()?,
-                transposer: None,
-                x: da.global_vector(),
-                f: da.global_vector(),
-                local: da.local_vec(),
-            });
-        }
-        Ok(self.second.as_mut().expect("created above"))
-    }
-
-    /// Sets the dual state `x + eps dx` of the second-derivative work space.
-    fn set_dual(&mut self, x: &Vector<T>, dx: &Vector<T>) -> Result<()> {
-        let w = self.second()?;
-        for ((d, &v), &t) in w.x.cpu_mut()?.iter_mut().zip(x.cpu()?).zip(dx.cpu()?) {
-            *d = Dual::new(v, [t]);
-        }
-        Ok(())
-    }
-
-    /// `out = d/deps F(x + eps dx)` for the kind, with the parameters and `z` moving along
-    /// their tangents. Collective.
-    pub(crate) fn tangent_eval(
-        &mut self,
-        t: f64,
-        kind: Kind<'_, T>,
-        tan: Tan<'_, T>,
-        x: &Vector<T>,
-        dx: &Vector<T>,
-        out: &mut Vector<T>,
-    ) -> Result<()> {
-        self.evaluations += 1;
-        self.set_dual(x, dx)?;
-        let f = self.point_tan(t, kind, tan);
-        let w = self.second.as_mut().expect("set up");
-        self.da.eval_points(&f, &w.x, &mut w.f, &mut w.local)?;
-        tangent_parts(&w.f, out)
-    }
-
-    /// The transposed Jacobian `J^T` of a point function at `x` and the transpose of its
-    /// derivative along the tangent, `(dJ/deps)^T`, from one AD Jacobian on dual values.
-    fn dual_transposes<F: PointFunction<D>>(
-        &mut self,
-        f: &F,
-        x: &Vector<T>,
-        dx: &Vector<T>,
-    ) -> Result<(&CsrMat<T>, &CsrMat<T>)> {
-        self.set_dual(x, dx)?;
-        let w = self.second.as_mut().expect("set up");
-        w.ad.compute(f, &w.x, &mut w.jac)?;
-        let (vd, vo) = (w.jac.diag_block().values(), w.jac.offd_block().values());
-        {
-            let (d, o) = self.jac.blocks_mut();
-            for (a, b) in d.values_mut().iter_mut().zip(vd) {
-                *a = b.value();
-            }
-            for (a, b) in o.values_mut().iter_mut().zip(vo) {
-                *a = b.value();
-            }
-        }
-        {
-            let (d, o) = w.jdot.blocks_mut();
-            for (a, b) in d.values_mut().iter_mut().zip(vd) {
-                *a = b.derivatives()[0];
-            }
-            for (a, b) in o.values_mut().iter_mut().zip(vo) {
-                *a = b.derivatives()[0];
-            }
-        }
-        if self.transposer.is_none() {
-            self.transposer = Some(Transposer::new(&self.jac)?);
-        }
-        if w.transposer.is_none() {
-            w.transposer = Some(Transposer::new(&w.jdot)?);
-        }
-        let jt = self
-            .transposer
-            .as_mut()
-            .expect("created above")
-            .update(&self.jac)?;
-        let jdt = w
-            .transposer
-            .as_mut()
-            .expect("created above")
-            .update(&w.jdot)?;
-        Ok((jt, jdt))
-    }
-
-    /// `J^T` and `(dJ/deps)^T` of the kind at `x` along the tangent. Collective.
-    pub(crate) fn dual_transposed_jacobians(
-        &mut self,
-        t: f64,
-        kind: Kind<'_, T>,
-        tan: Tan<'_, T>,
-        x: &Vector<T>,
-        dx: &Vector<T>,
-    ) -> Result<(&CsrMat<T>, &CsrMat<T>)> {
-        let f = self.point_tan(t, kind, tan);
-        self.dual_transposes(&f, x, dx)
-    }
-
-    /// The Jacobian of the kind at `x`, for tangent solves. Collective.
-    pub(crate) fn jacobian(
-        &mut self,
-        t: f64,
-        kind: Kind<'_, T>,
-        x: &Vector<T>,
-    ) -> Result<&CsrMat<T>> {
-        let f = self.point(t, kind);
-        self.ad.compute(&f, x, &mut self.jac)?;
-        Ok(&self.jac)
-    }
-
-    /// `mu[k] += alpha w . dF/dp_k` and `mu_dot[k] += alpha (w_dot . dF/dp_k + w . d/deps
-    /// dF/dp_k)` at `x` along the tangent, one nested dual pass per parameter. Collective.
+    /// `mu.0 += alpha (dG/dp)^T w.0` and its derivative along the tangents `dx` and `tan`,
+    /// `mu.1 += alpha d/deps (dG/dp)^T w`, where `w.1` is the tangent of `w.0`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn param_products_dual(
+    fn stage_param_dual(
         &mut self,
         t: f64,
-        kind: Kind<'_, T>,
-        tan: Tan<'_, T>,
+        stage: Stage<'_, T>,
+        tan: Tangent<'_, T>,
         x: &Vector<T>,
         dx: &Vector<T>,
         alpha: f64,
         w: (&Vector<T>, &Vector<T>),
         mu: (&mut [f64], &mut [f64]),
-    ) -> Result<()> {
-        if self.params.is_empty() {
-            return Ok(());
-        }
-        let f = self.point_tan(t, kind, tan);
-        let (w0, w1) = (w.0.cpu()?, w.1.cpu()?);
-        let sums = self.nested_param_pass(x, dx, tan.dp, 2, |n, x, p, acc| {
-            let v = f.value(x, p);
-            for (c, vc) in v.iter().enumerate() {
-                let (g, i) = (vc.derivatives()[0], n * D + c);
-                acc[0] += w0[i] * g.value();
-                acc[1] += w1[i] * g.value() + w0[i] * g.derivatives()[0];
-            }
-        })?;
-        for k in 0..self.params.len() {
-            mu.0[k] += alpha * sums[2 * k];
-            mu.1[k] += alpha * sums[2 * k + 1];
-        }
-        Ok(())
-    }
+    ) -> Result<()>;
 
-    /// For each parameter `k`, the `m` sums that `add(n, x, p, acc)` accumulates over the points
-    /// on the dual state `x + eps dx`, with `p_k` seeded in the outer dual number and the
-    /// parameters' tangents in the inner one: `acc[k m..(k + 1) m]`, reduced over processes.
-    fn nested_param_pass<A>(
+    /// `out = m(x)^T w`, the mass at `x` transposed.
+    fn mass_transposed(
         &mut self,
+        t: f64,
         x: &Vector<T>,
-        dx: &Vector<T>,
-        dp: &[f64],
-        m: usize,
-        mut add: A,
-    ) -> Result<Vec<f64>>
-    where
-        A: FnMut(usize, &Patch<Dual<Dual<T, 1>, 1>, D>, &Params<Dual<Dual<T, 1>, 1>>, &mut [T]),
-    {
-        self.set_dual(x, dx)?;
-        let sw = self.second.as_mut().expect("set up");
-        self.da.global_to_local(&sw.x, &mut sw.local)?;
-        let local: Vec<Dual<Dual<T, 1>, 1>> = sw.local.iter().map(|&v| Dual::constant(v)).collect();
-        let np = self.params.len();
-        let mut sums = vec![0.0; m * np];
-        let mut acc = vec![T::zero(); m];
-        for k in 0..np {
-            let inner = Dual::new(T::from_f64(self.params[k]), [T::from_f64(dp[k])]);
-            let p = Params::with_seed(self.params, k, Dual::variable(inner, 0)).with_tangent(dp);
-            acc.fill(T::zero());
-            self.da
-                .visit_points(&local, |n, x: &Patch<Dual<Dual<T, 1>, 1>, D>| {
-                    add(n, x, &p, &mut acc)
-                })?;
-            for (s, a) in sums[k * m..(k + 1) * m].iter_mut().zip(&acc) {
-                *s = a.to_f64();
-            }
-        }
-        self.da
-            .comm()
-            .all_reduce_in_place(&mut sums, ReduceOp::Sum)?;
-        Ok(sums)
-    }
+        w: &Vector<T>,
+        out: &mut Vector<T>,
+    ) -> Result<()>;
 
-    /// `grads[c]` and `gdots[c]`: the gradient of the sum of `r_c` at `x` and its derivative
-    /// along the tangent. Collective.
-    pub(crate) fn integrand_gradients_dual<I: Cost<D>>(
+    /// `out = (dm/deps)^T w` along the tangents `dx` of `x` and `dp` of the parameters.
+    fn mass_transposed_tangent(
         &mut self,
-        cost: &I,
         t: f64,
         x: &Vector<T>,
         dx: &Vector<T>,
         dp: &[f64],
-        (grads, gdots): (&mut [Vector<T>], &mut [Vector<T>]),
-    ) -> Result<()> {
-        let mut ones = x.duplicate();
-        for c0 in (0..grads.len()).step_by(D) {
-            let f = IntegrandFn {
-                cost,
-                t,
-                params: self.params,
-                dp: Some(dp),
-                c0,
-            };
-            let (jt, jdt) = self.dual_transposes(&f, x, dx)?;
-            for k in 0..D.min(grads.len() - c0) {
-                for (i, v) in ones.cpu_mut()?.iter_mut().enumerate() {
-                    *v = if i % D == k { T::one() } else { T::zero() };
-                }
-                jt.mult(&ones, &mut grads[c0 + k])?;
-                jdt.mult(&ones, &mut gdots[c0 + k])?;
-            }
-        }
-        Ok(())
-    }
+        w: &Vector<T>,
+        out: &mut Vector<T>,
+    ) -> Result<()>;
 
-    /// `mu[c][k] += w d/dp_k sum r_c` and `mu_dot[c][k] += w d/deps d/dp_k sum r_c` at `x`
-    /// along the tangent. Collective.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn integrand_param_dual<I: Cost<D>>(
+    /// The adjoint of the slope `k(x)` of `part` for the cotangents `w[c]`: `xbar[c] = J^T
+    /// w[c]` where `w[c]` is given, if `xbar` is, and `mu[c] += (dk/dp)^T w[c]` if `mu` is not
+    /// empty.
+    fn slope_adjoint(
+        &mut self,
+        t: f64,
+        part: Part,
+        x: &Vector<T>,
+        w: &[Option<&Vector<T>>],
+        xbar: Option<&mut [Vector<T>]>,
+        mu: &mut [Vec<f64>],
+    ) -> Result<()>;
+
+    /// [`slope_adjoint`](TimeProblem::slope_adjoint) and its derivative along the tangents
+    /// `dx` and `dp`, where `wd[c]` is the tangent of `w[c]` (zero if absent): `xbar.1[c] =
+    /// d/deps J^T w[c]` and `mu.1[c] += d/deps (dk/dp)^T w[c]`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn slope_adjoint_dual(
+        &mut self,
+        t: f64,
+        part: Part,
+        dp: &[f64],
+        x: &Vector<T>,
+        dx: &Vector<T>,
+        w: &[Option<&Vector<T>>],
+        wd: &[Option<&Vector<T>>],
+        xbar: Option<(&mut [Vector<T>], &mut [Vector<T>])>,
+        mu: Option<(&mut [Vec<f64>], &mut [Vec<f64>])>,
+    ) -> Result<()>;
+}
+
+/// Costs of the kind `I` on a [`TimeProblem`]: `J_c = phi_c(u(T), p) + ∫ r_c(t, u, p) dt`,
+/// where each discretization sums or integrates its own kind of cost over space. Public with
+/// the `unstable-problem` feature.
+///
+/// With `terminal`, the methods use `phi` in place of `r`.
+///
+/// # Errors
+///
+/// The methods return the errors of the costs' evaluations, which end the sweep.
+#[allow(clippy::missing_errors_doc)]
+pub trait TimeCost<T: RealScalar, I: ?Sized>: TimeProblem<T> {
+    /// The number of costs.
+    fn costs(&self, cost: &I) -> usize;
+
+    /// Whether the costs have integrands and terminal terms.
+    fn parts(&self, cost: &I) -> (bool, bool);
+
+    /// `value[c] += w r_c(t, x)`.
+    fn cost_add(
         &mut self,
         cost: &I,
+        terminal: bool,
+        t: f64,
+        x: &Vector<T>,
+        w: f64,
+        value: &mut [f64],
+    ) -> Result<()>;
+
+    /// `grads[c] = d r_c(t, x) / dx`.
+    fn cost_gradients(
+        &mut self,
+        cost: &I,
+        terminal: bool,
+        t: f64,
+        x: &Vector<T>,
+        grads: &mut [Vector<T>],
+    ) -> Result<()>;
+
+    /// `mu[c] += w d r_c(t, x) / dp`.
+    fn cost_param_add(
+        &mut self,
+        cost: &I,
+        terminal: bool,
+        t: f64,
+        x: &Vector<T>,
+        w: f64,
+        mu: &mut [Vec<f64>],
+    ) -> Result<()>;
+
+    /// The gradients and their derivatives along the tangents `dx` and `dp`.
+    #[allow(clippy::too_many_arguments)]
+    fn cost_gradients_dual(
+        &mut self,
+        cost: &I,
+        terminal: bool,
+        t: f64,
+        x: &Vector<T>,
+        dx: &Vector<T>,
+        dp: &[f64],
+        grads: (&mut [Vector<T>], &mut [Vector<T>]),
+    ) -> Result<()>;
+
+    /// `mu.0[c] += w d r_c / dp` and `mu.1[c] += w d/deps d r_c / dp` along the tangents.
+    #[allow(clippy::too_many_arguments)]
+    fn cost_param_dual(
+        &mut self,
+        cost: &I,
+        terminal: bool,
         t: f64,
         x: &Vector<T>,
         dx: &Vector<T>,
         dp: &[f64],
         w: f64,
         mu: (&mut [Vec<f64>], &mut [Vec<f64>]),
-    ) -> Result<()> {
-        let (np, nc) = (self.params.len(), cost.costs());
-        if np == 0 || mu.0.is_empty() {
-            return Ok(());
-        }
-        // Per parameter: the derivative of each cost and its tangent.
-        let sums = self.nested_param_pass(x, dx, dp, 2 * nc, |_, x, p, acc| {
-            with_buffer(nc, |r| {
-                cost.integrand(t, x, p, r);
-                for (c, v) in r.iter().enumerate() {
-                    let g = v.derivatives()[0];
-                    acc[2 * c] += g.value();
-                    acc[2 * c + 1] += g.derivatives()[0];
-                }
-            });
-        })?;
-        for c in 0..nc {
-            for k in 0..np {
-                mu.0[c][k] += w * sums[k * 2 * nc + 2 * c];
-                mu.1[c][k] += w * sums[k * 2 * nc + 2 * c + 1];
-            }
-        }
-        Ok(())
-    }
-
-    /// Solves the implicit stage `F(x) = b` for the kind with Newton's method, starting from `x`.
-    /// Collective.
-    pub(crate) fn solve_stage(
-        &mut self,
-        snes: &mut Snes<T>,
-        t: f64,
-        kind: Kind<'_, T>,
-        x: &mut Vector<T>,
-    ) -> Result<SnesInfo> {
-        let evaluations = Cell::new(self.evaluations);
-        let mut stage = Stage::<_, _, D> {
-            da: self.da,
-            f: self.point(t, kind),
-            local: RefCell::new(&mut self.local),
-            evaluations: &evaluations,
-            ad: &mut self.ad,
-            product: RefCell::new(&mut self.product),
-            jac: &mut self.jac,
-        };
-        let info = snes.solve(&mut stage, x);
-        self.evaluations = evaluations.get();
-        info
-    }
-}
-
-/// An implicit stage as a nonlinear problem.
-/// The stage fills the problem's own matrix, which the tangent and adjoint sweeps use too.
-struct Stage<'p, 'a, 'v, M, T: RealScalar, const D: usize> {
-    da: &'a Da,
-    f: PointFn<'a, 'v, M, T>,
-    local: RefCell<&'p mut Vec<T>>,
-    evaluations: &'p Cell<usize>,
-    ad: &'p mut AdJacobian<'a, T>,
-    product: RefCell<&'p mut AdProduct<'a, T>>,
-    jac: &'p mut CsrMat<T>,
-}
-
-impl<M: Model<D>, T: RealScalar, const D: usize> NonlinearProblem<T>
-    for Stage<'_, '_, '_, M, T, D>
-{
-    fn layout(&self) -> &Arc<Layout> {
-        self.da.layout()
-    }
-
-    fn residual(&self, x: &Vector<T>, out: &mut Vector<T>) -> Result<()> {
-        self.evaluations.set(self.evaluations.get() + 1);
-        self.da
-            .eval_points(&self.f, x, out, &mut self.local.borrow_mut())
-    }
-
-    fn matrix(&self) -> Option<&CsrMat<T>> {
-        Some(self.jac)
-    }
-
-    fn jacobian(&mut self, x: &Vector<T>) -> Result<()> {
-        self.ad.compute(&self.f, x, self.jac)
-    }
-
-    fn coloring(&self) -> Option<Vec<u32>> {
-        Some(self.da.coloring())
-    }
-
-    fn product(&self, x: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
-        self.product.borrow_mut().apply(&self.f, x, a, y)
-    }
+    ) -> Result<()>;
 }

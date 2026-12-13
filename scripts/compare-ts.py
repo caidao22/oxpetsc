@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares oxpetsc's time integration examples and their adjoints with PETSc's src/ts/tutorials.
 
-Usage: compare-ts.py (ex20adj|ex5adj|ex9adj)
+Usage: compare-ts.py (ex20adj|ex5adj|ex9adj|ex45)
 
 Needs PETSC_DIR and PETSC_ARCH. Builds the C example in target/petsc-ref, outside PETSC_DIR.
 Both runs print the forward steps (-ts_monitor) and the gradients. A configuration passes when
@@ -98,12 +98,49 @@ EX9ADJ = [
     "-ts_adapt_type none -ts_max_steps 300 | -ts_trajectory_memory_type cams "
     "-ts_trajectory_max_units_ram 6",
 ]
+# The heat equation on unstructured meshes (src/ts/tutorials/ex45.c). -dmts_check prints the
+# discretization error, the residual, and the Taylor test at the exact solution before and after
+# the run. Solvers whose iterations depend neither on the numbering nor on the partition run on
+# several processes; LU on one. Explicit runs lump the mass as C does; with the consistent mass,
+# C's explicit slopes leave out the Dirichlet values' time derivatives, which oxpetsc keeps, so
+# those run on trig_trig only, which has no Dirichlet conditions. trig_linear has no explicit
+# form in C, and P2 elements no lumped mass.
+MESHES = Path(__file__).resolve().parent.parent / "oxpetsc-dm" / "meshes"
+SOLS = ["quadratic_linear", "quadratic_trig", "trig_linear", "trig_trig"]
+IMPLICIT = "-dmts_check -ts_max_steps 5 -ts_time_step 0.1"
+EXPLICIT = "-explicit -ts_max_steps 10 -ts_time_step 1e-4 -ts_monitor_error"
+CG = "-ksp_type cg -pc_type jacobi"
+MASS_CG = "-lumped 0 -mass_ksp_type cg -mass_pc_type jacobi -mass_ksp_rtol 1e-12"
+
+
+def ex45_meshes(names, degrees):
+    return [f"-dm_plex_filename {MESHES}/{m}.msh -temp_petscspace_degree {k}"
+            for m in names for k in degrees]
+
+
+COARSE = ["square-4.1-ascii", "cube-4.1-ascii"]
+EX45_LU = [f"-sol_type {s} {IMPLICIT} -ts_type {t} -pc_type lu" for s in SOLS
+           for t in ["beuler", "cn"]]
+EX45_CG = [f"-sol_type {s} {IMPLICIT} -ts_type beuler {CG}" for s in SOLS] + [
+    f"-sol_type quadratic_trig {IMPLICIT} -ts_type cn {CG}"]
+EX45_EXP = [f"-sol_type {s} {EXPLICIT} -ts_type {t}" for s in
+            ["quadratic_linear", "quadratic_trig", "trig_trig"] for t in ["euler", "rk -ts_rk_type 4"]]
+EX45_MASS = [f"-sol_type trig_trig {EXPLICIT} -ts_type euler {MASS_CG}"]
+EX45 = [
+    (ex45_meshes(COARSE + ["square-fine", "cube-fine"], [1, 2]), EX45_LU, [1]),
+    (ex45_meshes(COARSE, [1, 2]), EX45_CG, [1, 2, 4]),
+    (ex45_meshes(COARSE, [1]), EX45_EXP, [1, 2, 4]),
+    (ex45_meshes(COARSE, [1, 2]), EX45_MASS, [1, 2, 4]),
+]
 EXAMPLES = {
     # Uniprocessor; C's default trajectory type writes files.
     "ex20adj": (EX20ADJ, [1], "-ts_trajectory_type memory"),
     "ex5adj": (EX5ADJ, [1, 2, 4], "-ts_trajectory_type memory -ts_adjoint_view_solution"),
     "ex9adj": (EX9ADJ, [1], "-ts_trajectory_type memory"),
+    "ex45": (EX45, None, "-snes_monitor -ksp_converged_reason"),
 }
+# Options for C only.
+C_DEFAULTS = {"ex45": "-dm_plex_boundary_label marker"}
 
 UNUSED = re.compile(r"WARNING! |There (is|are) \d+ unused|Option left: ")
 NUMBER = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?")
@@ -122,6 +159,9 @@ def parse(out):
             if int(m.group(1)) == len(steps):
                 steps.append(line)
         elif line:
+            # CG and GMRES report CONVERGED_ATOL when a breakdown makes the residual estimate
+            # exactly zero, which depends on roundoff when one step solves the system.
+            line = line.replace("CONVERGED_ATOL", "CONVERGED_RTOL")
             lines.append(NUMBER.sub("#", line))
             numbers.append([float(m.group(0)) for m in NUMBER.finditer(line)])
     return steps, lines, numbers
@@ -163,11 +203,16 @@ def main():
     failures = 0
     print(example)
     print(f"{'np':<3} {'options':<100} {'steps':>5} {'max rel diff':>12} result")
-    for np in procs:
-        for cfg in configs:
+    # Configurations are a list, or blocks of (meshes, configurations, processes).
+    blocks = [([""], configs, procs)] if procs else configs
+    c_default = C_DEFAULTS.get(example, "")
+    for np in sorted({n for _, _, ps in blocks for n in ps}):
+        cases = [f"{g} {c}".strip() for gs, cs, ps in blocks if np in ps for g in gs for c in cs]
+        for cfg in cases:
             common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
             options = f"{common_default} {common} -ts_monitor"
-            c_steps, c_lines, c_nums = parse(run(out / example, np, f"{options} {c_only}"))
+            c_steps, c_lines, c_nums = parse(run(out / example, np,
+                                                 f"{options} {c_only} {c_default}"))
             o_steps, o_lines, o_nums = parse(run(ox, np, f"{options} {ox_only}"))
             ok = c_lines == o_lines and len(c_steps) == len(o_steps)
             ok = ok and all(a == b or close(a, b) for a, b in zip(c_steps, o_steps))
@@ -180,7 +225,8 @@ def main():
                         worst = max(worst, d / max(abs(a), 1e-300))
                         ok = ok and d <= RTOL * abs(a) + ATOL * scale
             failures += not ok
-            label = " ".join(cfg.split())
+            label = re.sub(r"-dm_plex_filename \S*/|-4\.1-ascii|\.msh", "", " ".join(cfg.split()))
+            label = re.sub(r"-temp_petscspace_degree ", "P", label)
             print(f"{np:<3} {label:<100} {len(c_steps) - 1:>5} {worst:>12.2e} "
                   f"{'ok' if ok else 'MISMATCH'}")
     print(f"{failures} mismatches")

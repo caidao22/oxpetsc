@@ -41,7 +41,7 @@ published.
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (162), ex14 (90), ex78 (30), ex12 (156), ex17 (144), ex20adj (29), ex5adj (57), ex9adj (14)
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (162), ex14 (90), ex78 (30), ex12 (156), ex17 (144), ex20adj (29), ex5adj (57), ex9adj (14), ex45 (172)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 on the GPU (108) against C PETSc's CUDA build
 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19); C_OPTS adds options to the C runs only
 GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing; GPU_TIME=1 adds -log_view_gpu_time
@@ -101,4 +101,10 @@ selects the launcher.
 - M4 step 4 is done: Dirichlet conditions on some components (`dirichlet_components`) and
   natural boundary terms (`FeModel::boundary`, `natural`), design section 16, choices 12 and
   13. ex17 (elasticity) matches C PETSc in 144 configurations on 1, 2, and 4 processes.
-- Next in M4: TS ex45 with a TS problem trait (design section 16). GAMG is not planned.
+- M4 step 5 is done: TS takes problems through `TimeProblem` and `TimeCost` (public with the
+  `unstable-problem` feature), bound by `GridOde` (oxpetsc-ts) and `FeOde` (oxpetsc-fe, with
+  `FeTimeModel` and `FeCost`; design section 16, choices 14 and 15). FE adjoints, tangents,
+  and Hessian products match central differences. ex45 (heat equation) matches C PETSc in 172
+  configurations on 1, 2, and 4 processes.
+- With ex45, M4's criteria in the roadmap (design section 13) are met; M5 is to be planned.
+  GAMG is not planned.

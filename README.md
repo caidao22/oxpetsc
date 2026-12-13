@@ -123,6 +123,9 @@ and requires the same iteration counts and matching error or function norms.
 | [`ex20adj`](oxpetsc/examples/ex20adj.rs) | van der Pol, sensitivities | 29 | time steps, including adaptive RK and ARKIMEX; gradients for the initial state and `mu`, with every checkpoint schedule |
 | [`ex5adj`](oxpetsc/examples/ex5adj.rs) | Gray-Scott on a periodic 2-D grid | 57 | time steps, including adaptive DIRK and BDF; the gradient for the initial state at every grid point |
 | [`ex9adj`](oxpetsc/examples/ex9adj.rs) | generator swing equation with a fault | 14 | an integral cost and its gradients for the initial state and a parameter |
+| [`ex12`](oxpetsc/examples/ex12.rs) | Poisson on unstructured meshes, P1 and P2 | 156 | Newton and linear steps; error and residual at the exact solution |
+| [`ex17`](oxpetsc/examples/ex17.rs) | linear elasticity on unstructured meshes | 144 | linear steps; error, residual, and Taylor test at the exact solution |
+| [`ex45`](oxpetsc/examples/ex45.rs) | heat equation on unstructured meshes | 172 | time steps with implicit and explicit methods, lumped and consistent mass; errors at each step |
 
 ## Quick start
 
@@ -234,7 +237,7 @@ User-visible changes are in [`CHANGELOG.md`](CHANGELOG.md).
 ```sh
 make check                                      # formatting, lints, docs, and tests, with and without MPI
 make check-cuda                                 # tests that need a CUDA GPU
-make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, and the TS examples against C PETSc
+make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, ex45, and the TS adjoint examples against C PETSc
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2 on the GPU against C PETSc's CUDA build
 python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj; GPU=1)
 python3 scripts/readme_figures.py               # the figures in this README, from the bench logs
@@ -255,7 +258,7 @@ shift with unrelated code changes. A program that uses oxpetsc can set the same 
 | `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation, unstructured meshes from Gmsh and their distribution |
 | `oxpetsc-snes` | Newton's method and line searches, the `NonlinearProblem` trait |
 | `oxpetsc-ts` | time integrators, models, discrete adjoints, checkpoints |
-| `oxpetsc-fe` | quadrature, P1 and P2 Lagrange spaces, finite element models with AD Jacobians |
+| `oxpetsc-fe` | quadrature, P1 and P2 Lagrange spaces, finite element models with AD Jacobians, time-dependent models with adjoints |
 | `oxpetsc-mpitest` | programs that check oxpetsc under `mpiexec`, and the tests that run them |
 
 ## History

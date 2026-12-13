@@ -2,7 +2,7 @@
 
 use crate::model::Part;
 use crate::tableau::{ArkTableau, DirkTableau, RkTableau};
-use crate::tape::{Eval, Method, Slot, Step, StepContext};
+use crate::tape::{Method, Slot, Step, StepContext};
 use oxpetsc_core::{RealScalar, Result, bail};
 use std::sync::Arc;
 
@@ -39,7 +39,7 @@ impl<T: RealScalar> Method<T> for Dirk {
             if aii == 0.0 {
                 // The explicit first stage: the slope at u.
                 y.push(z);
-                k.push(cx.eval(ti, z, Eval::Explicit)?);
+                k.push(cx.slope(ti, z, Part::Full)?);
             } else {
                 // m(Y) (Y - Z) / (a_ii h) - f(Y) = 0, and the slope (Y - Z) / (a_ii h).
                 let shift = (1.0 / aii) / h;
@@ -104,7 +104,7 @@ impl<T: RealScalar> Method<T> for Rk {
             let mut terms = vec![(1.0, u)];
             terms.extend((0..i).map(|j| (h * tab.a[i * s + j], k[j])));
             y.push(cx.lin(&terms)?);
-            k.push(cx.eval(t + h * tab.c[i], y[i], Eval::Explicit)?);
+            k.push(cx.slope(t + h * tab.c[i], y[i], Part::Full)?);
         }
         let mut terms = vec![(1.0, u)];
         terms.extend((0..s).map(|j| (h * tab.b[j], k[j])));
@@ -127,8 +127,9 @@ impl<T: RealScalar> Method<T> for Rk {
     }
 }
 
-/// An additive Runge-Kutta method from a tableau pair (PETSc's `TSARKIMEX` for an ODE with
-/// unit mass): the stiff term implicit, the nonstiff term explicit.
+/// An additive Runge-Kutta method from a tableau pair (PETSc's `TSARKIMEX`, which needs unit
+/// mass): the stiff term implicit, the nonstiff term explicit. Slopes include the mass, so any
+/// nonzero mass works.
 #[derive(Clone, Debug)]
 pub(crate) struct Arkimex {
     pub(crate) tab: Arc<ArkTableau>,
@@ -166,7 +167,7 @@ impl<T: RealScalar> Method<T> for Arkimex {
                     );
                 }
                 y.push(z);
-                fi.push(cx.eval(ti, z, Eval::Terms(Part::Stiff))?);
+                fi.push(cx.slope(ti, z, Part::Stiff)?);
             } else {
                 // PETSc's shift scoeff / h, with scoeff = 1 / at_ii.
                 let shift = (1.0 / att) / h;
@@ -177,7 +178,7 @@ impl<T: RealScalar> Method<T> for Arkimex {
                 y.push(yi);
                 fi.push(cx.lin(&[(-shift, z), (shift, yi)])?);
             }
-            fe.push(cx.eval(t + h * tab.c[i], y[i], Eval::Terms(Part::Nonstiff))?);
+            fe.push(cx.slope(t + h * tab.c[i], y[i], Part::Nonstiff)?);
         }
         let mut terms = vec![(1.0, u)];
         terms.extend((0..s).map(|j| (h * tab.bt[j], fi[j])));

@@ -2,19 +2,20 @@
 
 use crate::checkpoint::{Cams, Kind as CpKind, Revolve, Schedule, StoreAll};
 use crate::methods::{Arkimex, Bdf, BdfStart, Dirk, Rk};
-use crate::model::{Cost, Model, Part, TerminalOf};
-use crate::problem::{Kind, Problem, Tan};
+use crate::model::Part;
+use crate::problem::{Fun, Stage, Tangent, TimeCost, TimeProblem};
 use crate::tableau;
-use crate::tape::{Eval, Method, Op, Ops, StepContext, Tape, Window, take};
+use crate::tape::{Method, Op, Ops, StepContext, Tape, Window, take};
 use oxpetsc_core::{Comm, Options, RealScalar, ReduceOp, Result, bail, cfmt, ensure, log_event};
 use oxpetsc_dm::{Da, DaBuilder};
-use oxpetsc_mat::CsrMat;
 use oxpetsc_snes::Snes;
 use oxpetsc_vec::Vector;
 
 /// The integrator families (`-ts_type`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TsType {
+    /// Forward Euler, the RK tableau `1fe`.
+    Euler,
     /// Backward Euler, the DIRK tableau `beuler`.
     Beuler,
     /// Crank-Nicolson, the DIRK tableau `cn`.
@@ -30,6 +31,7 @@ pub enum TsType {
 }
 
 oxpetsc_core::option_choices!(TsType {
+    "euler" => TsType::Euler,
     "beuler" => TsType::Beuler,
     "cn" => TsType::Cn,
     "dirk" => TsType::Dirk,
@@ -245,10 +247,12 @@ impl Config {
     }
 }
 
-/// A time stepper for models given point by point on a grid (PETSc's `TS`), with discrete
-/// adjoints from a record of each step's vector operations (design decision 10).
+/// A time stepper (PETSc's `TS`) with discrete adjoints from a record of each step's vector
+/// operations (design decision 10).
 ///
-/// [`Ts::solve`] integrates a [`Model`] from an initial state. [`Ts::solve_recorded`] also keeps
+/// [`Ts::solve`] integrates a problem, such as a [`Model`](crate::Model) on a grid bound by a
+/// [`GridOde`](crate::GridOde) or a finite element model bound by oxpetsc-fe's `FeOde`, from an
+/// initial state. [`Ts::solve_recorded`] also keeps
 /// what its adjoint needs, and [`Recording::adjoint`] then computes gradients of functions of the
 /// final state with respect to the initial state and the parameters.
 ///
@@ -263,7 +267,7 @@ impl Config {
 /// ```
 /// use oxpetsc_core::{Comm, Scalar};
 /// use oxpetsc_dm::Patch;
-/// use oxpetsc_ts::{Model, Params, Terms, Ts, TsType};
+/// use oxpetsc_ts::{GridOde, Model, Params, Terms, Ts, TsType};
 ///
 /// struct Decay;
 /// impl Model<1> for Decay {
@@ -279,7 +283,8 @@ impl Config {
 /// u.set(1.0);
 /// let mut ts = Ts::<f64>::new(&comm);
 /// ts.set_type(TsType::Cn).set_time_step(0.01).set_max_time(1.0);
-/// let mut rec = ts.solve_recorded(&da, &Decay, &[2.0], &mut u)?;
+/// let mut ode = GridOde::new(&da, &Decay, &[2.0])?;
+/// let mut rec = ts.solve_recorded(&mut ode, &mut u)?;
 /// let mut lambda = vec![da.global_vector::<f64>()];
 /// lambda[0].set(1.0);
 /// let mut mu = vec![vec![0.0]];
@@ -415,6 +420,11 @@ impl<T: RealScalar> Ts<T> {
         self
     }
 
+    /// The (initial) step size.
+    pub fn time_step(&self) -> f64 {
+        self.cfg.dt
+    }
+
     /// Sets the final time.
     pub fn set_max_time(&mut self, t: f64) -> &mut Self {
         self.cfg.max_time = t;
@@ -546,6 +556,9 @@ impl<T: RealScalar> Ts<T> {
             }))
         };
         self.method = Some(match c.ts_type {
+            TsType::Euler => Box::new(Rk {
+                tab: tableau::rk("1fe")?,
+            }),
             TsType::Beuler => dirk("beuler")?,
             TsType::Cn => dirk("cn")?,
             TsType::Dirk => dirk(&self.dirk_type)?,
@@ -604,24 +617,20 @@ impl<T: RealScalar> Ts<T> {
         Ok(cfg)
     }
 
-    fn start<'a, M: Model<D>, const D: usize>(
+    fn start<'a, P: TimeProblem<T>>(
         &'a mut self,
-        da: &'a Da,
-        model: &'a M,
-        params: &'a [f64],
+        problem: &'a mut P,
         u: &Vector<T>,
-    ) -> Result<(Run<'a, T, M, D>, Config)> {
+    ) -> Result<(Run<'a, T, P>, Config)> {
         ensure!(
-            da.dof() == D && u.layout().same(da.layout()),
+            u.layout().same(problem.layout()),
             Incompatible,
-            "the model has {D} values per point and the state needs the grid's layout; the grid \
-             has {}",
-            da.dof()
+            "the state does not have the problem's layout"
         );
         self.setup()?;
         let cfg = self.resolved()?;
-        let mut run = Run {
-            problem: Problem::new(da, model, params)?,
+        let run = Run {
+            problem,
             snes: &mut self.snes,
             method: self.method.as_deref_mut().expect("set up"),
             pool: Vec::new(),
@@ -629,31 +638,49 @@ impl<T: RealScalar> Ts<T> {
             stats: TsInfo::default(),
         };
         if cfg.ts_type == TsType::Arkimex && !self.custom {
-            run.check_unit_mass(cfg.t0, u)?;
+            ensure!(
+                !run.problem.has_algebraic(cfg.t0, u)?,
+                Unsupported,
+                "ARKIMEX needs a nonzero mass; use dirk, beuler, cn, or bdf for algebraic equations"
+            );
         }
         Ok((run, cfg))
     }
 
-    /// Integrates `model` with `params` from the state `u` at the initial time, leaving the final
-    /// state in `u`. Collective.
+    /// Integrates `problem`, such as a [`GridOde`](crate::GridOde), from the state `u` at the
+    /// initial time, leaving the final state in `u`. Collective.
     ///
     /// # Errors
     ///
-    /// - `Incompatible` if `u` and the grid do not match the model.
+    /// - `Incompatible` if `u` does not have the problem's layout.
+    /// - `Unsupported` for ARKIMEX with algebraic equations.
     /// - `Unsupported` for adaptive steps without an embedded method.
     /// - `NotConverged` if a stage solve fails more often than `-ts_max_snes_failures` allows or
     ///   a step is rejected more often than `-ts_max_reject` allows.
     /// - Errors of the solvers.
-    pub fn solve<M: Model<D>, const D: usize>(
+    pub fn solve<P: TimeProblem<T>>(
         &mut self,
-        da: &Da,
-        model: &M,
-        params: &[f64],
+        problem: &mut P,
         u: &mut Vector<T>,
     ) -> Result<TsInfo> {
+        self.solve_monitored(problem, u, |_, _, _, _| Ok(()))
+    }
+
+    /// Integrates as [`Ts::solve`] and calls `monitor(problem, step, t, u)` before each step
+    /// and after the last, as PETSc's `TSMonitorSet`. Collective.
+    ///
+    /// # Errors
+    ///
+    /// As [`Ts::solve`], and errors of the monitor.
+    pub fn solve_monitored<P: TimeProblem<T>>(
+        &mut self,
+        problem: &mut P,
+        u: &mut Vector<T>,
+        mut monitor: impl FnMut(&mut P, usize, f64, &Vector<T>) -> Result<()>,
+    ) -> Result<TsInfo> {
         let rank0 = self.comm.rank() == 0;
-        let (mut run, cfg) = self.start(da, model, params, u)?;
-        run.forward(&cfg, rank0, u, None)
+        let (mut run, cfg) = self.start(problem, u)?;
+        run.forward(&cfg, rank0, u, None, &mut monitor)
     }
 
     /// Integrates as [`Ts::solve`] and keeps what the adjoint needs, under the memory limit of
@@ -662,15 +689,13 @@ impl<T: RealScalar> Ts<T> {
     /// # Errors
     ///
     /// As [`Ts::solve`], and `Unsupported` for a memory limit with adaptive steps.
-    pub fn solve_recorded<'a, M: Model<D>, const D: usize>(
+    pub fn solve_recorded<'a, P: TimeProblem<T>>(
         &'a mut self,
-        da: &'a Da,
-        model: &'a M,
-        params: &'a [f64],
+        problem: &'a mut P,
         u: &mut Vector<T>,
-    ) -> Result<Recording<'a, T, M, D>> {
+    ) -> Result<Recording<'a, T, P>> {
         let rank0 = self.comm.rank() == 0;
-        let (mut run, cfg) = self.start(da, model, params, u)?;
+        let (mut run, cfg) = self.start(problem, u)?;
         let kind = if cfg.solution_only {
             CpKind::State
         } else {
@@ -735,7 +760,7 @@ impl<T: RealScalar> Ts<T> {
             u: u0,
             past: Vec::new(),
         };
-        let info = run.forward(&cfg, rank0, u, Some(&mut rec))?;
+        let info = run.forward(&cfg, rank0, u, Some(&mut rec), &mut |_, _, _, _| Ok(()))?;
         if let Some((sched, f)) = rec.cams.take() {
             schedule = sched;
             free = f;
@@ -844,9 +869,9 @@ type Attempt<T> = (Tape<T>, Option<f64>, usize);
 /// The tangents of a window's states, in a second-order sweep.
 type WindowTangents<T> = Option<Vec<Vector<T>>>;
 
-/// The model, solvers, and integrator of a run.
-struct Run<'a, T: RealScalar, M, const D: usize> {
-    problem: Problem<'a, T, M, D>,
+/// The problem, solvers, and integrator of a run.
+struct Run<'a, T: RealScalar, P> {
+    problem: &'a mut P,
     snes: &'a mut Snes<T>,
     method: &'a mut dyn Method<T>,
     pool: Vec<Vector<T>>,
@@ -854,17 +879,20 @@ struct Run<'a, T: RealScalar, M, const D: usize> {
     stats: TsInfo,
 }
 
-/// The model and solvers as [`Ops`] for one step.
-struct StepOps<'p, 'a, T: RealScalar, M, const D: usize> {
-    problem: &'p mut Problem<'a, T, M, D>,
+/// A monitor of [`Ts::solve_monitored`]: the problem, the step, the time, and the state.
+type Monitor<'m, T, P> = dyn FnMut(&mut P, usize, f64, &Vector<T>) -> Result<()> + 'm;
+
+/// The problem and solvers as [`Ops`] for one step.
+struct StepOps<'p, T: RealScalar, P> {
+    problem: &'p mut P,
     snes: &'p mut Snes<T>,
     tol: (f64, f64),
     stats: &'p mut TsInfo,
 }
 
-impl<T: RealScalar, M: Model<D>, const D: usize> Ops<T> for StepOps<'_, '_, T, M, D> {
-    fn eval(&mut self, t: f64, eval: Eval, x: &Vector<T>, out: &mut Vector<T>) -> Result<()> {
-        self.problem.eval(t, eval_kind(eval), x, out)
+impl<T: RealScalar, P: TimeProblem<T>> Ops<T> for StepOps<'_, T, P> {
+    fn slope(&mut self, t: f64, part: Part, x: &Vector<T>, out: &mut Vector<T>) -> Result<()> {
+        self.problem.eval(t, Fun::Slope(part), x, out)
     }
 
     fn newton(
@@ -875,8 +903,12 @@ impl<T: RealScalar, M: Model<D>, const D: usize> Ops<T> for StepOps<'_, '_, T, M
         z: &Vector<T>,
         x: &mut Vector<T>,
     ) -> Result<bool> {
-        let kind = Kind::Stage(part, shift, z.cpu()?);
-        let info = self.problem.solve_stage(self.snes, t, kind, x)?;
+        let stage = Stage {
+            part,
+            shift,
+            z: z.cpu()?,
+        };
+        let info = self.problem.solve_stage(self.snes, t, stage, x)?;
         self.stats.nonlinear_iterations += info.iterations;
         self.stats.linear_iterations += info.linear_iterations;
         Ok(info.reason.converged())
@@ -898,14 +930,7 @@ impl<T: RealScalar, M: Model<D>, const D: usize> Ops<T> for StepOps<'_, '_, T, M
     }
 }
 
-fn eval_kind<'v, T>(eval: Eval) -> Kind<'v, T> {
-    match eval {
-        Eval::Terms(p) => Kind::Rhs(p),
-        Eval::Explicit => Kind::Explicit,
-    }
-}
-
-impl<'a, T: RealScalar, M: Model<D>, const D: usize> Run<'a, T, M, D> {
+impl<'a, T: RealScalar, P: TimeProblem<T>> Run<'a, T, P> {
     /// One attempt at a step: its record and error estimate, or `None` if a stage solve failed.
     fn attempt(
         &mut self,
@@ -917,7 +942,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Run<'a, T, M, D> {
     ) -> Result<Option<Attempt<T>>> {
         let _e = log_event!("TSStep");
         let mut ops = StepOps {
-            problem: &mut self.problem,
+            problem: &mut *self.problem,
             snes: &mut *self.snes,
             tol: self.tol,
             stats: &mut self.stats,
@@ -946,20 +971,6 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Run<'a, T, M, D> {
         }
     }
 
-    /// ARKIMEX needs unit mass, as PETSc's checks in debug builds.
-    fn check_unit_mass(&mut self, t: f64, u: &Vector<T>) -> Result<()> {
-        let mut m = u.duplicate();
-        self.problem.eval(t, Kind::Mass, u, &mut m)?;
-        let mut bad = [m.cpu()?.iter().filter(|&&v| v != T::one()).count() as f64];
-        u.comm().all_reduce_in_place(&mut bad, ReduceOp::Sum)?;
-        ensure!(
-            bad[0] == 0.0,
-            Unsupported,
-            "ARKIMEX needs unit mass; use dirk, beuler, or cn for a model with mass"
-        );
-        Ok(())
-    }
-
     /// The time loop of PETSc's `TSSolve()`.
     fn forward(
         &mut self,
@@ -967,6 +978,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Run<'a, T, M, D> {
         rank0: bool,
         u: &mut Vector<T>,
         mut rec: Option<&mut RecState<T>>,
+        user: &mut Monitor<'_, T, P>,
     ) -> Result<TsInfo> {
         let adaptive = cfg.adapt.kind == Some(AdaptType::Basic);
         let mut t = cfg.t0;
@@ -990,6 +1002,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Run<'a, T, M, D> {
         let mut reason = cfg.done(steps, t);
         while reason.is_none() {
             monitor(steps, t, dt);
+            user(self.problem, steps, t, &w.u)?;
             let mut last_accepted = true;
             let mut rejections = 0;
             let (tape, next) = loop {
@@ -1046,6 +1059,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Run<'a, T, M, D> {
             reason = cfg.done(steps, t);
         }
         monitor(steps, t, dt);
+        user(self.problem, steps, t, &w.u)?;
         u.copy_from(&w.u)?;
         w.recycle(&mut self.pool);
         if let Some(rec) = rec {
@@ -1104,7 +1118,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Run<'a, T, M, D> {
         info: &mut AdjointInfo,
     ) -> Result<Vec<Option<Vector<T>>>> {
         let pool = &mut self.pool;
-        let problem = &mut self.problem;
+        let problem = &mut *self.problem;
         let du = &dw[0];
         let mut tg: Vec<Option<Vector<T>>> = (0..tape.slots.len()).map(|_| None).collect();
         for (k, d) in dw.iter().enumerate().take(tape.inputs) {
@@ -1129,11 +1143,12 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Run<'a, T, M, D> {
                     out,
                     t,
                     input,
-                    eval,
+                    part,
                 } => {
-                    let tan = Tan { dp, dz: None };
+                    let tan = Tangent { dp, dz: None };
                     let x = tape.value(*input);
-                    problem.tangent_eval(*t, eval_kind(*eval), tan, x, get(&tg, *input), &mut y)?;
+                    let f = Fun::Slope(*part);
+                    problem.tangent_eval(*t, f, tan, x, get(&tg, *input), &mut y)?;
                     *out
                 }
                 Op::Newton {
@@ -1145,16 +1160,20 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Run<'a, T, M, D> {
                 } => {
                     // G(x, z, p) = 0 gives G_x xdot = -(G_z zdot + G_p pdot).
                     let x = tape.value(*out);
-                    let kind = Kind::Stage(*part, *shift, tape.value(*z).cpu()?);
-                    let tan = Tan {
+                    let stage = Stage {
+                        part: *part,
+                        shift: *shift,
+                        z: tape.value(*z).cpu()?,
+                    };
+                    let tan = Tangent {
                         dp,
                         dz: Some(get(&tg, *z).cpu()?),
                     };
                     let mut rhs = take(pool, du);
                     y.set(T::zero());
-                    problem.tangent_eval(*t, kind, tan, x, &y, &mut rhs)?;
+                    problem.tangent_eval(*t, Fun::Stage(stage), tan, x, &y, &mut rhs)?;
                     rhs.scale(-T::one());
-                    let j = problem.jacobian(*t, kind, x)?;
+                    let j = problem.jacobian(*t, stage, x)?;
                     let solve = self.snes.ksp_mut().solve(j, &rhs, &mut y)?;
                     pool.push(rhs);
                     info.tangent_solves += 1;
@@ -1193,10 +1212,10 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Run<'a, T, M, D> {
 }
 
 /// The adjoint variables and costs of one adjoint run.
-struct Adj<'x, T: RealScalar, I> {
+struct Adj<'x, T: RealScalar, P> {
     lambda: &'x mut [Vector<T>],
     mu: &'x mut [Vec<f64>],
-    cost: Option<&'x I>,
+    cost: Option<&'x dyn CostNodes<T, P>>,
     value: &'x mut [f64],
     second: Option<HessianProduct<'x, T>>,
     // The adjoints of the past states of a multistep method, per cost, and their tangents.
@@ -1204,22 +1223,53 @@ struct Adj<'x, T: RealScalar, I> {
     past_dot: Vec<Vec<Option<Vector<T>>>>,
 }
 
-/// No cost beyond the linear terminal terms of `lambda`.
-struct NoCost;
+/// A cost of some kind on the problem `P`, without its type.
+trait CostNodes<T: RealScalar, P> {
+    fn costs(&self, problem: &P) -> usize;
+    fn parts(&self, problem: &P) -> (bool, bool);
+    #[allow(clippy::too_many_arguments)]
+    fn node(
+        &self,
+        problem: &mut P,
+        terminal: bool,
+        sums: &mut Sums<'_, T>,
+        node: (f64, f64, usize),
+        x: &Vector<T>,
+        dx: Option<(&Vector<T>, &[f64])>,
+        live: bool,
+    ) -> Result<()>;
+}
 
-impl<const D: usize> Cost<D> for NoCost {
-    const INTEGRAND: bool = false;
-    const TERMINAL: bool = false;
+/// A cost `I` that the problem knows.
+struct WithCost<'x, I: ?Sized>(&'x I);
 
-    fn costs(&self) -> usize {
-        0
+impl<T: RealScalar, P: TimeCost<T, I>, I: ?Sized> CostNodes<T, P> for WithCost<'_, I> {
+    fn costs(&self, problem: &P) -> usize {
+        problem.costs(self.0)
+    }
+
+    fn parts(&self, problem: &P) -> (bool, bool) {
+        problem.parts(self.0)
+    }
+
+    fn node(
+        &self,
+        problem: &mut P,
+        terminal: bool,
+        sums: &mut Sums<'_, T>,
+        node: (f64, f64, usize),
+        x: &Vector<T>,
+        dx: Option<(&Vector<T>, &[f64])>,
+        live: bool,
+    ) -> Result<()> {
+        cost_node(problem, self.0, terminal, sums, node, x, dx, live)
     }
 }
 
 /// A direction `(du0, dp)` for Hessian-vector products of the costs with respect to the initial
 /// state and the parameters, and where the products go.
 ///
-/// A [`Cost`] may be nonlinear in the state and the parameters, and its second derivatives come
+/// A [`Cost`](crate::Cost) may be nonlinear in the state and the parameters, and its second derivatives come
 /// from dual numbers. The terminal terms that `lambda` and `mu` give on entry are linear; for a
 /// terminal cost that is not given point by point, `hu` and `hp` hold its second-order terms on
 /// entry, `d/deps dphi/du` and `d/deps dphi/dp` along the direction, with `du(T)` from
@@ -1238,8 +1288,8 @@ pub struct HessianProduct<'x, T: RealScalar> {
 }
 
 /// A recorded run, ready for any number of adjoints and Hessian-vector products.
-pub struct Recording<'a, T: RealScalar, M, const D: usize> {
-    run: Run<'a, T, M, D>,
+pub struct Recording<'a, T: RealScalar, P> {
+    run: Run<'a, T, P>,
     cfg: Config,
     rec: RecState<T>,
     schedule: Box<dyn Schedule>,
@@ -1254,7 +1304,7 @@ pub struct Recording<'a, T: RealScalar, M, const D: usize> {
     tan: Vec<Option<Vec<Vector<T>>>>,
 }
 
-impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
+impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
     /// The statistics of the forward run.
     pub fn info(&self) -> &TsInfo {
         &self.info
@@ -1268,7 +1318,8 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
     ///
     /// # Errors
     ///
-    /// - `Incompatible` if a vector does not have the grid's layout or `mu` has the wrong sizes.
+    /// - `Incompatible` if a vector does not have the problem's layout or `mu` has the wrong
+    ///   sizes.
     /// - `NotConverged` if a transposed solve or a replayed step fails.
     /// - Errors of the solvers.
     pub fn adjoint(
@@ -1279,7 +1330,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
         self.run_adjoint(Adj {
             lambda,
             mu,
-            cost: None::<&NoCost>,
+            cost: None,
             value: &mut [],
             second: None,
             past: Vec::new(),
@@ -1288,7 +1339,8 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
     }
 
     /// The discrete adjoint of the recorded run for the costs `J_c` of `cost`, terminal terms and
-    /// integrals, with the integrals by the method's quadrature over its stages. On entry
+    /// integrals, with the integrals by the method's quadrature over its stages. The kind of
+    /// cost is the problem's: a [`Cost`](crate::Cost) for a [`GridOde`](crate::GridOde). On entry
     /// `lambda[c]` and `mu[c]` hold the derivatives of further terminal terms that are linear, or
     /// zero; on return, the derivatives of `J_c` and those terms with respect to the initial
     /// state and the parameters. `value[c]` gains `J_c`. Collective.
@@ -1297,17 +1349,20 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
     ///
     /// - `Incompatible` if `cost`, `lambda`, and `value` differ in the number of costs.
     /// - The errors of [`Recording::adjoint`].
-    pub fn adjoint_with_cost<I: Cost<D>>(
+    pub fn adjoint_with_cost<I: ?Sized>(
         &mut self,
         cost: &I,
         lambda: &mut [Vector<T>],
         mu: &mut [Vec<f64>],
         value: &mut [f64],
-    ) -> Result<AdjointInfo> {
+    ) -> Result<AdjointInfo>
+    where
+        P: TimeCost<T, I>,
+    {
         self.run_adjoint(Adj {
             lambda,
             mu,
-            cost: Some(cost),
+            cost: Some(&WithCost(cost)),
             value,
             second: None,
             past: Vec::new(),
@@ -1321,8 +1376,8 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
     ///
     /// # Errors
     ///
-    /// - `Incompatible` if `du0` or `du` does not have the grid's layout or `dp` has the wrong
-    ///   size.
+    /// - `Incompatible` if `du0` or `du` does not have the problem's layout or `dp` has the
+    ///   wrong size.
     /// - `NotConverged` if a tangent solve or a replayed step fails.
     pub fn tangent(
         &mut self,
@@ -1330,12 +1385,12 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
         dp: &[f64],
         du: &mut Vector<T>,
     ) -> Result<AdjointInfo> {
-        let layout = self.run.problem.da.layout();
-        let np = self.run.problem.params.len();
+        let layout = self.run.problem.layout();
+        let np = self.run.problem.num_params();
         ensure!(
             du0.layout().same(layout) && du.layout().same(layout) && dp.len() == np,
             Incompatible,
-            "a tangent needs vectors with the grid's layout and {np} parameter values"
+            "a tangent needs vectors with the problem's layout and {np} parameter values"
         );
         let mut info = AdjointInfo::default();
         let n = self.rec.dts.len();
@@ -1365,7 +1420,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
         self.run_adjoint(Adj {
             lambda,
             mu,
-            cost: None::<&NoCost>,
+            cost: None,
             value: &mut [],
             second: Some(hv),
             past: Vec::new(),
@@ -1379,18 +1434,21 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
     /// # Errors
     ///
     /// The errors of [`Recording::hessian_product`] and [`Recording::adjoint_with_cost`].
-    pub fn hessian_product_with_cost<I: Cost<D>>(
+    pub fn hessian_product_with_cost<I: ?Sized>(
         &mut self,
         cost: &I,
         lambda: &mut [Vector<T>],
         mu: &mut [Vec<f64>],
         value: &mut [f64],
         hv: HessianProduct<'_, T>,
-    ) -> Result<AdjointInfo> {
+    ) -> Result<AdjointInfo>
+    where
+        P: TimeCost<T, I>,
+    {
         self.run_adjoint(Adj {
             lambda,
             mu,
-            cost: Some(cost),
+            cost: Some(&WithCost(cost)),
             value,
             second: Some(hv),
             past: Vec::new(),
@@ -1398,14 +1456,14 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
         })
     }
 
-    fn run_adjoint<I: Cost<D>>(&mut self, mut adj: Adj<'_, T, I>) -> Result<AdjointInfo> {
-        let np = self.run.problem.params.len();
-        let layout = self.run.problem.da.layout().clone();
+    fn run_adjoint(&mut self, mut adj: Adj<'_, T, P>) -> Result<AdjointInfo> {
+        let np = self.run.problem.num_params();
+        let layout = self.run.problem.layout().clone();
         let nc = adj.lambda.len();
         ensure!(
             adj.lambda.iter().all(|l| l.layout().same(&layout)),
             Incompatible,
-            "the adjoint variables need the grid's layout"
+            "the adjoint variables need the problem's layout"
         );
         ensure!(
             adj.mu.is_empty() || (adj.mu.len() == nc && adj.mu.iter().all(|m| m.len() == np)),
@@ -1413,11 +1471,11 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
             "mu needs one vector of {np} values per adjoint variable, or none"
         );
         if let Some(cost) = adj.cost {
+            let costs = cost.costs(self.run.problem);
             ensure!(
-                cost.costs() == nc && adj.value.len() == nc,
+                costs == nc && adj.value.len() == nc,
                 Incompatible,
-                "{} costs need as many adjoint variables and values, not {nc} and {}",
-                cost.costs(),
+                "{costs} costs need as many adjoint variables and values, not {nc} and {}",
                 adj.value.len()
             );
         }
@@ -1430,8 +1488,8 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
                     && (hv.hp.is_empty()
                         || (hv.hp.len() == nc && hv.hp.iter().all(|h| h.len() == np))),
                 Incompatible,
-                "a Hessian product needs a direction with the grid's layout and {np} parameter \
-                 values, and one product per cost"
+                "a Hessian product needs a direction with the problem's layout and {np} \
+                 parameter values, and one product per cost"
             );
         }
         let mut info = AdjointInfo::default();
@@ -1586,12 +1644,12 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
     /// The adjoint of steps `a..b` with `free` checkpoints to spare. The schedule's checkpoints
     /// along the right edge come first, then each segment left of one, so the recursion's depth
     /// is that of the left segments, not the number of steps.
-    fn reverse<I: Cost<D>>(
+    fn reverse(
         &mut self,
         a: usize,
         b: usize,
         free: usize,
-        adj: &mut Adj<'_, T, I>,
+        adj: &mut Adj<'_, T, P>,
         info: &mut AdjointInfo,
     ) -> Result<()> {
         let second = adj.second.as_ref().map(|h| h.dp);
@@ -1637,11 +1695,11 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
     }
 
     /// The adjoint of steps `a..b`, each from its record or computed again from a checkpoint.
-    fn reverse_steps<I: Cost<D>>(
+    fn reverse_steps(
         &mut self,
         a: usize,
         b: usize,
-        adj: &mut Adj<'_, T, I>,
+        adj: &mut Adj<'_, T, P>,
         info: &mut AdjointInfo,
     ) -> Result<()> {
         let second = adj.second.as_ref().map(|h| h.dp);
@@ -1764,12 +1822,12 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
     /// The adjoint of one step, from its record: `lambda` from the end of the step to its start.
     /// With the slots' tangents `tg`, also the tangents of the adjoint variables (forward over
     /// reverse): each transposed product `J^T w` gains `J^T wdot + Jdot^T w`.
-    fn adjoint_step<I: Cost<D>>(
+    fn adjoint_step(
         &mut self,
         tape: &Tape<T>,
         tg: Option<&[Option<Vector<T>>]>,
         end: Option<f64>,
-        adj: &mut Adj<'_, T, I>,
+        adj: &mut Adj<'_, T, P>,
         info: &mut AdjointInfo,
     ) -> Result<()> {
         let _e = log_event!("TSAdjointStep");
@@ -1782,7 +1840,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
             past,
             past_dot,
         } = adj;
-        let np = self.run.problem.params.len();
+        let np = self.run.problem.num_params();
         let nc = lambda.len();
         let ns = tape.slots.len();
         let live = tape.live();
@@ -1839,7 +1897,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
         };
         let has_params = !mu.is_empty() && np > 0;
         let tan_of = |s: usize| tg[s].as_ref().expect("every slot has a tangent");
-        let problem = &mut self.run.problem;
+        let problem = &mut *self.run.problem;
         let snes = &mut *self.run.snes;
         // The costs' integrands at the quadrature nodes, and their terminal terms at the end.
         if let Some(cost) = *cost {
@@ -1853,23 +1911,16 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
                 pool: &mut *pool,
             };
             let dx = |s: usize| second.then(|| (tan_of(s), dp));
-            if I::INTEGRAND {
+            let (integrand, terminal) = cost.parts(problem);
+            if integrand {
                 for &(w, t, s) in &tape.quadrature {
                     let x = tape.value(s);
-                    cost_node(problem, cost, &mut sums, (w, t, s), x, dx(s), live[s])?;
+                    cost.node(problem, false, &mut sums, (w, t, s), x, dx(s), live[s])?;
                 }
             }
-            if let (Some(t), true) = (end, I::TERMINAL) {
+            if let (Some(t), true) = (end, terminal) {
                 let (s, x) = (tape.output, tape.output());
-                cost_node(
-                    problem,
-                    &TerminalOf(cost),
-                    &mut sums,
-                    (1.0, t, s),
-                    x,
-                    dx(s),
-                    true,
-                )?;
+                cost.node(problem, true, &mut sums, (1.0, t, s), x, dx(s), true)?;
             }
         }
         for op in tape.ops.iter().rev() {
@@ -1901,69 +1952,46 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
                         }
                     }
                 }
-                Op::Eval { t, input, eval, .. } => {
-                    let kind = eval_kind(*eval);
+                Op::Eval { t, input, part, .. } => {
                     let x = tape.value(*input);
-                    let tan = Tan { dp, dz: None };
-                    if live[*input] {
-                        match bard.as_mut() {
-                            None => {
-                                let jt = problem.transposed_jacobian(*t, kind, x)?;
-                                for (c, w) in wo.iter().enumerate() {
-                                    if let Some(w) = w {
-                                        add_product(&mut bar[c][*input], jt, w, pool)?;
-                                    }
-                                }
-                            }
-                            Some(bard) => {
-                                let (jt, jdt) = problem.dual_transposed_jacobians(
-                                    *t,
-                                    kind,
-                                    tan,
-                                    x,
-                                    tan_of(*input),
-                                )?;
-                                for (c, w) in wo.iter().enumerate() {
-                                    let Some(w) = w else { continue };
-                                    add_product(&mut bar[c][*input], jt, w, pool)?;
-                                    add_product(&mut bard[c][*input], jdt, w, pool)?;
-                                    if let Some(wd) = wdot(c) {
-                                        add_product(&mut bard[c][*input], jt, wd, pool)?;
-                                    }
-                                }
+                    let w: Vec<Option<&Vector<T>>> = wo.iter().map(Option::as_ref).collect();
+                    let live_in = live[*input];
+                    let fresh = |pool: &mut Vec<Vector<T>>| -> Vec<Vector<T>> {
+                        match live_in {
+                            true => (0..nc).map(|_| take(pool, x)).collect(),
+                            false => Vec::new(),
+                        }
+                    };
+                    let mut xb = fresh(pool);
+                    let mut xbd = Vec::new();
+                    match bard.as_mut() {
+                        None => {
+                            let mu: &mut [Vec<f64>] = if has_params { mu } else { &mut [] };
+                            let out = live_in.then_some(&mut xb[..]);
+                            problem.slope_adjoint(*t, *part, x, &w, out, mu)?;
+                        }
+                        Some(_) => {
+                            xbd = fresh(pool);
+                            let wd: Vec<Option<&Vector<T>>> = (0..nc).map(wdot).collect();
+                            let out = live_in.then_some((&mut xb[..], &mut xbd[..]));
+                            let sums = match (has_params, hp.as_deref_mut()) {
+                                (true, Some(hp)) => Some((&mut *mu, hp)),
+                                _ => None,
+                            };
+                            let dx = tan_of(*input);
+                            problem.slope_adjoint_dual(*t, *part, dp, x, dx, &w, &wd, out, sums)?;
+                        }
+                    }
+                    if live_in {
+                        for c in (0..nc).filter(|&c| w[c].is_some()) {
+                            accumulate(&mut bar[c][*input], 1.0, &xb[c], pool)?;
+                            if let Some(b) = bard.as_mut() {
+                                accumulate(&mut b[c][*input], 1.0, &xbd[c], pool)?;
                             }
                         }
                     }
-                    if has_params {
-                        for (c, w) in wo.iter().enumerate() {
-                            let Some(w) = w else { continue };
-                            match hp.as_deref_mut() {
-                                None => {
-                                    problem.param_product_add(*t, kind, x, 1.0, w, &mut mu[c])?
-                                }
-                                Some(hp) => {
-                                    let zero;
-                                    let wd = match wdot(c) {
-                                        Some(v) => v,
-                                        None => {
-                                            zero = zeros_like(w, pool);
-                                            &zero
-                                        }
-                                    };
-                                    problem.param_products_dual(
-                                        *t,
-                                        kind,
-                                        tan,
-                                        x,
-                                        tan_of(*input),
-                                        1.0,
-                                        (w, wd),
-                                        (&mut mu[c], &mut hp[c]),
-                                    )?;
-                                }
-                            }
-                        }
-                    }
+                    pool.extend(xb);
+                    pool.extend(xbd);
                 }
                 Op::Newton {
                     out,
@@ -1973,51 +2001,32 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
                     part,
                 } => {
                     let x = tape.value(*out);
-                    let kind = Kind::Stage(*part, *shift, tape.value(*z).cpu()?);
+                    let stage = Stage {
+                        part: *part,
+                        shift: *shift,
+                        z: tape.value(*z).cpu()?,
+                    };
                     let tan = match bard {
-                        Some(_) => Tan {
+                        Some(_) => Tangent {
                             dp,
                             dz: Some(tan_of(*z).cpu()?),
                         },
-                        None => Tan { dp, dz: None },
+                        None => Tangent { dp, dz: None },
                     };
-                    // The mass, and with tangents its derivative along them.
-                    let mut mass = None;
-                    if live[*z] {
-                        let mut m = take(pool, x);
-                        problem.eval(*t, Kind::Mass, x, &mut m)?;
-                        let mdot = match bard {
-                            Some(_) => {
-                                let mut md = take(pool, x);
-                                let notz = Tan { dp, dz: None };
-                                problem.tangent_eval(
-                                    *t,
-                                    Kind::Mass,
-                                    notz,
-                                    x,
-                                    tan_of(*out),
-                                    &mut md,
-                                )?;
-                                Some(md)
-                            }
-                            None => None,
-                        };
-                        mass = Some((m, mdot));
-                    }
                     // The implicit function theorem: (dG/dx)^T w = xbar, and its tangent
                     // (dG/dx)^T wdot = xbar_dot - (dG/dx)_dot^T w.
                     let (jt, jdt) = match bard {
                         Some(_) => {
                             let (jt, jdt) = problem.dual_transposed_jacobians(
                                 *t,
-                                kind,
+                                stage,
                                 tan,
                                 x,
                                 tan_of(*out),
                             )?;
                             (jt, Some(jdt))
                         }
-                        None => (problem.transposed_jacobian(*t, kind, x)?, None),
+                        None => (problem.transposed_jacobian(*t, stage, x)?, None),
                     };
                     let mut solve = |b: &Vector<T>, pool: &mut Vec<Vector<T>>| {
                         let mut w = take(pool, b);
@@ -2057,24 +2066,25 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
                     }
                     for (c, ww) in ws.iter().enumerate() {
                         let Some((w, wd)) = ww else { continue };
-                        if let Some((m, mdot)) = &mass {
+                        if live[*z] {
+                            // zbar += shift m^T w, and its tangent shift (m^T wdot + mdot^T w).
                             let mut y = take(pool, w);
-                            y.pointwise_mult(m, w)?;
+                            problem.mass_transposed(*t, x, w, &mut y)?;
                             accumulate(&mut bar[c][*z], *shift, &y, pool)?;
-                            if let (Some(b), Some(wd), Some(md)) = (bard.as_mut(), wd, mdot) {
-                                // zbar_dot += shift (m wdot + mdot w).
-                                y.pointwise_mult(m, wd)?;
+                            if let (Some(b), Some(wd)) = (bard.as_mut(), wd) {
+                                problem.mass_transposed(*t, x, wd, &mut y)?;
                                 accumulate(&mut b[c][*z], *shift, &y, pool)?;
-                                y.pointwise_mult(md, w)?;
+                                let dx = tan_of(*out);
+                                problem.mass_transposed_tangent(*t, x, dx, dp, w, &mut y)?;
                                 accumulate(&mut b[c][*z], *shift, &y, pool)?;
                             }
                             pool.push(y);
                         }
                         if has_params {
                             match (hp.as_deref_mut(), wd) {
-                                (Some(hp), Some(wd)) => problem.param_products_dual(
+                                (Some(hp), Some(wd)) => problem.stage_param_dual(
                                     *t,
-                                    kind,
+                                    stage,
                                     tan,
                                     x,
                                     tan_of(*out),
@@ -2082,17 +2092,13 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Recording<'a, T, M, D> {
                                     (w, wd),
                                     (&mut mu[c], &mut hp[c]),
                                 )?,
-                                _ => problem.param_product_add(*t, kind, x, -1.0, w, &mut mu[c])?,
+                                _ => problem.stage_param_add(*t, stage, x, -1.0, w, &mut mu[c])?,
                             }
                         }
                     }
                     for (w, wd) in ws.into_iter().flatten() {
                         pool.push(w);
                         pool.extend(wd);
-                    }
-                    if let Some((m, md)) = mass {
-                        pool.push(m);
-                        pool.extend(md);
                     }
                 }
             }
@@ -2149,20 +2155,6 @@ fn accumulate<T: RealScalar>(
     }
 }
 
-/// `y += a x` for a matrix `a`, with `y` created if absent.
-fn add_product<T: RealScalar>(
-    y: &mut Option<Vector<T>>,
-    a: &CsrMat<T>,
-    x: &Vector<T>,
-    pool: &mut Vec<Vector<T>>,
-) -> Result<()> {
-    let mut ax = take(pool, x);
-    a.mult(x, &mut ax)?;
-    accumulate(y, 1.0, &ax, pool)?;
-    pool.push(ax);
-    Ok(())
-}
-
 /// The sums a cost adds to at its nodes.
 struct Sums<'s, T: RealScalar> {
     bar: &'s mut [Vec<Option<Vector<T>>>],
@@ -2173,12 +2165,15 @@ struct Sums<'s, T: RealScalar> {
     pool: &'s mut Vec<Vector<T>>,
 }
 
-/// Adds `w` times the integrands of `cost` at time `t` and the value `x` of slot `s`: to the
-/// costs' values, to the slot's adjoint if `live`, and to the parameter derivatives; with the
-/// tangents `dx` of the slot and of the parameters, also to the second-order sums.
-fn cost_node<T: RealScalar, M: Model<D>, C: Cost<D>, const D: usize>(
-    problem: &mut Problem<'_, T, M, D>,
-    cost: &C,
+/// Adds `w` times the integrands of `cost` (its terminal terms with `terminal`) at time `t` and
+/// the value `x` of slot `s`: to the costs' values, to the slot's adjoint if `live`, and to the
+/// parameter derivatives; with the tangents `dx` of the slot and of the parameters, also to the
+/// second-order sums.
+#[allow(clippy::too_many_arguments)]
+fn cost_node<T: RealScalar, P: TimeCost<T, I>, I: ?Sized>(
+    problem: &mut P,
+    cost: &I,
+    terminal: bool,
     sums: &mut Sums<'_, T>,
     (w, t, s): (f64, f64, usize),
     x: &Vector<T>,
@@ -2187,14 +2182,14 @@ fn cost_node<T: RealScalar, M: Model<D>, C: Cost<D>, const D: usize>(
 ) -> Result<()> {
     let nc = sums.bar.len();
     let pool = &mut *sums.pool;
-    let has_params = !sums.mu.is_empty() && !problem.params.is_empty();
-    problem.integral_add(cost, t, x, w, sums.value)?;
+    let has_params = !sums.mu.is_empty() && problem.num_params() > 0;
+    problem.cost_add(cost, terminal, t, x, w, sums.value)?;
     let mut g: Vec<Vector<T>> = (0..nc).map(|_| take(pool, x)).collect();
     match (dx, sums.bard.as_deref_mut()) {
         (Some((dx, dp)), Some(bard)) => {
             if live {
                 let mut gd: Vec<Vector<T>> = (0..nc).map(|_| take(pool, x)).collect();
-                problem.integrand_gradients_dual(cost, t, x, dx, dp, (&mut g, &mut gd))?;
+                problem.cost_gradients_dual(cost, terminal, t, x, dx, dp, (&mut g, &mut gd))?;
                 for c in 0..nc {
                     accumulate(&mut sums.bar[c][s], w, &g[c], pool)?;
                     accumulate(&mut bard[c][s], w, &gd[c], pool)?;
@@ -2203,28 +2198,22 @@ fn cost_node<T: RealScalar, M: Model<D>, C: Cost<D>, const D: usize>(
             }
             if has_params {
                 let hp = sums.hp.as_deref_mut().expect("second order");
-                problem.integrand_param_dual(cost, t, x, dx, dp, w, (&mut *sums.mu, hp))?;
+                let mu = (&mut *sums.mu, hp);
+                problem.cost_param_dual(cost, terminal, t, x, dx, dp, w, mu)?;
             }
         }
         _ => {
             if live {
-                problem.integrand_gradients(cost, t, x, &mut g)?;
+                problem.cost_gradients(cost, terminal, t, x, &mut g)?;
                 for (c, g) in g.iter().enumerate() {
                     accumulate(&mut sums.bar[c][s], w, g, pool)?;
                 }
             }
             if has_params {
-                problem.integrand_param_add(cost, t, x, w, sums.mu)?;
+                problem.cost_param_add(cost, terminal, t, x, w, sums.mu)?;
             }
         }
     }
     pool.extend(g);
     Ok(())
-}
-
-/// A zero vector with the layout of `like`.
-fn zeros_like<T: RealScalar>(like: &Vector<T>, pool: &mut Vec<Vector<T>>) -> Vector<T> {
-    let mut v = take(pool, like);
-    v.set(T::zero());
-    v
 }

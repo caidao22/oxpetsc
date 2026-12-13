@@ -20,6 +20,9 @@ mpi = [
 # The step interface for new families of integrators. It may change until a multistep family
 # has used it.
 unstable-method = []
+# The problem trait that discretizations bind their models to. It may change until the mesh
+# binding has settled it.
+unstable-problem = []
 
 [dependencies]
 oxpetsc-core.workspace = true

@@ -148,7 +148,10 @@ fn fe_check() {
     for run in &runs[1..] {
         let close = run.iter().zip(&runs[0]);
         assert!(
-            run.len() == runs[0].len() && close.into_iter().all(|(a, b)| (a - b).abs() <= 1e-9 * b),
+            run.len() == runs[0].len()
+                && close
+                    .into_iter()
+                    .all(|(a, b)| (a - b).abs() <= 1e-9 * b.abs()),
             "{runs:?}"
         );
     }

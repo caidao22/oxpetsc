@@ -1,11 +1,13 @@
 //! Checks finite elements on a distributed mesh: AD Jacobians against AD products and colored
 //! finite differences, and a solve, with constraints on the whole boundary or on some components
-//! and boundary terms. Prints norms that must not depend on the number of
-//! processes. Run it with any number of processes.
+//! and boundary terms; and time steps with their gradients, Hessian products, and tangents,
+//! with the gradients against central differences. Prints norms that must not depend on the
+//! number of processes. Run it with any number of processes.
 
 use oxpetsc::{
-    Env, FacetPoint, FdColoring, FeModel, FeResidual, Integrands, Mesh, NonlinearProblem, NormType,
-    QuadPoint, Result, Scalar, Snes, SpaceBuilder,
+    Env, FacetPoint, FdColoring, FeCost, FeModel, FeOde, FeResidual, FeTerms, FeTimeModel,
+    HessianProduct, Integrands, Mesh, NonlinearProblem, NormType, Options, Params, QuadPoint,
+    Result, Scalar, Snes, Space, SpaceBuilder, Ts, Vector,
 };
 
 /// `C` coupled components: f0 = u_c^3 + u_0 u_c + sin(x . 1), f1 = (1 + u_c^2) grad u_c +
@@ -97,6 +99,157 @@ fn check<const C: usize, const D: usize>(
     ])
 }
 
+/// A Brusselator with diffusion, `p = [a, b]`: nonlinear mass, diffusion, reaction, boundary
+/// terms, and Dirichlet values that move with time and `a`.
+struct Bruss;
+impl FeTimeModel<2, 2> for Bruss {
+    fn eval<S: Scalar>(
+        &self,
+        _t: f64,
+        q: &QuadPoint<S, 2, 2>,
+        p: &Params<S>,
+        eq: &mut FeTerms<S, 2, 2>,
+    ) {
+        let c = S::from_f64;
+        let [u, v] = q.u;
+        let (a, b) = (p.global(0), p.global(1));
+        let k0 = c(0.05) * (S::one() + u * u);
+        eq.stiff.f1 = [q.grad[0].map(|g| -k0 * g), q.grad[1].map(|g| -c(0.05) * g)];
+        eq.nonstiff.f0 = [a - (b + S::one()) * u + u * u * v, b * u - u * u * v];
+        eq.mass = [S::one() + c(0.5) * u * u, c(2.0)];
+    }
+    fn dirichlet<S: Scalar>(&self, _: &str, t: S, x: &[S; 2], p: &Params<S>) -> [S; 2] {
+        let c = S::from_f64;
+        [
+            S::one() + c(0.1) * p.global(0) * t + c(0.1) * x[1],
+            c(3.0) + t.sin(),
+        ]
+    }
+    fn boundary<S: Scalar>(
+        &self,
+        _: &str,
+        _t: f64,
+        f: &FacetPoint<S, 2, 2>,
+        p: &Params<S>,
+        eq: &mut FeTerms<S, 2, 2>,
+    ) {
+        let c = S::from_f64;
+        eq.stiff.f0 = [-c(0.1) * (f.u[0] * f.u[1] - p.global(1)), S::zero()];
+    }
+}
+
+/// `∫ b u^2 dx` at the end and `∫∫ u v + a v^2 / 100 dx dt`.
+struct Objective;
+impl FeCost<2, 2> for Objective {
+    fn costs(&self) -> usize {
+        1
+    }
+    fn integrand<S: Scalar>(&self, _t: f64, q: &QuadPoint<S, 2, 2>, p: &Params<S>, r: &mut [S]) {
+        let [u, v] = q.u;
+        r[0] = u * v + S::from_f64(0.01) * p.global(0) * v * v;
+    }
+    fn terminal<S: Scalar>(&self, _t: f64, q: &QuadPoint<S, 2, 2>, p: &Params<S>, phi: &mut [S]) {
+        phi[0] = p.global(1) * q.u[0] * q.u[0];
+    }
+}
+
+/// The cost and, with a direction `(du, dp)`, the gradient along it, `mu`, the Hessian
+/// product, and the tangent's norm.
+fn ts_run(
+    space: &Space<'_>,
+    options: &Options,
+    u0: &Vector<f64>,
+    p: &[f64],
+    dir: Option<(&Vector<f64>, &[f64])>,
+) -> Result<Vec<f64>> {
+    let mut ts = Ts::<f64>::new(space.layout().comm());
+    ts.set_from_options(options)?;
+    let mut ode = FeOde::new(space, &Bruss, p)?;
+    ode.set_from_options(options)?;
+    ode.lump_mass(options.read("lumped", false, "lump the mass")?);
+    let mut u = u0.clone();
+    let mut rec = ts.solve_recorded(&mut ode, &mut u)?;
+    let (mut lambda, mut mu, mut j) = ([u0.duplicate()], vec![vec![0.0; 2]], [0.0]);
+    let Some((du0, dp)) = dir else {
+        rec.adjoint_with_cost(&Objective, &mut lambda, &mut mu, &mut j)?;
+        return Ok(vec![j[0]]);
+    };
+    let (mut hu, mut hp) = ([u0.duplicate()], vec![vec![0.0; 2]]);
+    let hv = HessianProduct {
+        du0,
+        dp,
+        hu: &mut hu,
+        hp: &mut hp,
+    };
+    rec.hessian_product_with_cost(&Objective, &mut lambda, &mut mu, &mut j, hv)?;
+    let mut du = u0.duplicate();
+    rec.tangent(du0, dp, &mut du)?;
+    let g = lambda[0].dot(du0)? + mu[0][0] * dp[0] + mu[0][1] * dp[1];
+    Ok(vec![
+        j[0],
+        g,
+        mu[0][0],
+        mu[0][1],
+        hu[0].norm(NormType::Two)?,
+        hp[0][0],
+        hp[0][1],
+        du.norm(NormType::Two)?,
+    ])
+}
+
+/// Time steps of implicit, IMEX, and explicit methods on the box with constraints on one side
+/// and boundary terms on another: the values of [`ts_run`], with the gradient against central
+/// differences.
+fn ts_check(mesh: &Mesh) -> Result<Vec<f64>> {
+    let space = SpaceBuilder::new(mesh)
+        .components(2)
+        .dirichlet("left")
+        .natural("right")
+        .build()?;
+    let wave = |s: f64, a: f64| {
+        move |x: &[f64]| {
+            vec![
+                1.0 + a * (s * x[0] + x[1]).sin(),
+                3.0 + a * (s * x[1]).cos(),
+            ]
+        }
+    };
+    let (mut u0, mut du) = (space.global_vector(), space.global_vector());
+    space.interpolate(wave(3.0, 0.5), &mut u0)?;
+    space.interpolate(wave(5.0, 0.1), &mut du)?;
+    let (p0, dp) = ([1.0, 3.0], [0.3, -0.2]);
+    let mut out = Vec::new();
+    for opts in [
+        "-ts_type beuler",
+        "-ts_type arkimex -ts_arkimex_type 2e",
+        "-ts_type rk -ts_rk_type 4 -ts_time_step 0.005 -lumped",
+        "-ts_type rk -ts_rk_type 4 -ts_time_step 0.005",
+    ] {
+        let options = Options::new();
+        options.parse_str(&format!(
+            "-ts_time_step 0.02 -ts_max_time 0.1 -ts_adapt_type none -snes_rtol 1e-13 \
+             -snes_atol 1e-14 -ksp_rtol 1e-14 -pc_type jacobi -mass_ksp_type cg \
+             -mass_pc_type jacobi -mass_ksp_rtol 1e-14 {opts}"
+        ));
+        let values = ts_run(&space, &options, &u0, &p0, Some((&du, &dp)))?;
+        let h = 1e-5;
+        let shifted = |s: f64| -> Result<f64> {
+            let mut u = u0.clone();
+            u.axpy(s * h, &du)?;
+            let p = [p0[0] + s * h * dp[0], p0[1] + s * h * dp[1]];
+            Ok(ts_run(&space, &options, &u, &p, None)?[0])
+        };
+        let fd = (shifted(1.0)? - shifted(-1.0)?) / (2.0 * h);
+        assert!(
+            (fd - values[1]).abs() < 1e-7 * fd.abs().max(1.0),
+            "{opts}: gradient {} fd {fd}",
+            values[1]
+        );
+        out.extend(values);
+    }
+    Ok(out)
+}
+
 fn main() -> Result<()> {
     let env = Env::init()?;
     let world = env.world();
@@ -112,6 +265,7 @@ fn main() -> Result<()> {
         norms.extend(check::<3, 3>(&cube, degree, false)?);
         norms.extend(check::<2, 2>(&sides, degree, true)?);
     }
+    norms.extend(ts_check(&sides)?);
     if world.rank() == 0 {
         let norms: Vec<String> = norms.iter().map(|n| format!("{n:.15e}")).collect();
         println!(

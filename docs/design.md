@@ -479,6 +479,25 @@ G1 and G2 come before M3.
   its traction term and holds only with its box mesh's labels, which a Gmsh file cannot give
   C, so oxpetsc's axial problem is checked against the true uniaxial state instead.
   `make compare` has 844 configurations.
+- Step 5: TS takes problems through `TimeProblem` and `TimeCost` (decision 13). `GridOde`
+  binds a grid `Model` and gives the M3 results bit for bit. Integrators ask for the slope
+  `m^{-1} terms(x)` of a part in place of the terms, so ARKIMEX needs only that no equation is
+  algebraic, not a unit mass. `FeOde` binds an `FeTimeModel` (choice 14) to a space: stages
+  solve `M(x) shift (x - z) - F(x) = 0` with the consistent mass and AD Jacobians in
+  `C (2 + D)` lanes (value, gradient, rate); explicit slopes solve with the mass (its own
+  KSP, prefix `mass_`) or divide by its row sums (`lump_mass`). The Dirichlet values' time
+  derivatives come from AD over `t` and enter with the stiff part (choice 15). Adjoints,
+  tangents, and Hessian products with `FeCost` integrals match central differences for BE,
+  CN, RK, ARKIMEX, and BDF, consistent and lumped, in the unit tests and in `fe-check` on 1 to
+  4 processes. `Ts::solve_monitored` calls a monitor with the problem at each step, and
+  `-ts_type euler` is forward Euler.
+- `ex45.rs` ports TS ex45 (heat equation) with its four solutions, `-dmts_check`,
+  `-ts_monitor_error`, and `-explicit` with the lumped or consistent mass. It matches C in 172
+  configurations: BE and CN with LU on one process on coarse and fine meshes, CG with Jacobi
+  on 1, 2, and 4 processes, and forward Euler and RK4 with the lumped mass. C's explicit
+  slopes with the consistent mass leave out the Dirichlet values' time derivatives, so their
+  error grows near the boundary; oxpetsc keeps them, and that case is compared only without
+  Dirichlet conditions. `make compare` has 1016 configurations.
 
 ## 14. Decisions
 
@@ -585,16 +604,21 @@ G1 and G2 come before M3.
     Section 16 gives the design.
 13. **Decided: solvers take problems through traits; discretizations bind models to them.**
     Each solver states what it needs as a trait over vectors and matrices: `NonlinearProblem`
-    for SNES (the residual, and a Jacobian matrix, a coloring, or products), and for TS, in M4
-    step 5, the methods its integrators and adjoints call. Each discretization binds its own
-    kind of model: `GridResidual` in oxpetsc-dm and `FeResidual` in oxpetsc-fe. The problem owns
+    for SNES (the residual, and a Jacobian matrix, a coloring, or products), and for TS
+    `TimeProblem` and `TimeCost` (M4 step 5): evaluations and stage solves, and the derivatives
+    their tangents and adjoints take. Each discretization binds its own kind of model:
+    `GridResidual` in oxpetsc-dm and `FeResidual` in oxpetsc-fe for SNES, `GridOde` in
+    oxpetsc-ts and `FeOde` in oxpetsc-fe for TS. The problem owns
     its Jacobian matrix, so callers such as TS share it with the solver. A
     solver has one entry (`Snes::solve`), so a new discretization adds a binding and no solver
     methods, users can bring their own discretization, and solver crates do not depend on
     discretizations. The alternatives were a method per discretization (`solve_grid`,
     `solve_fe`), which multiplies with solvers and their variants, and closures written by each
     user. The SNES trait is open, since `Snes::solve` already took any residual and Jacobian;
-    the TS trait is sealed until the mesh binding has tested it. A solver-owned copy of the
+    the TS traits are public only with the `unstable-problem` feature (which oxpetsc-fe turns
+    on) until more bindings have tested them. oxpetsc-ts is an exception to the crate rule: it
+    keeps `Model`, `Cost`, and `GridOde` and depends on oxpetsc-dm, which avoided moving about
+    1,000 lines and the M3 imports; moving them to oxpetsc-dm was the alternative. A solver-owned copy of the
     matrix (twice the memory) and a matrix passed by the caller, as in PETSc's
     `SNESSetJacobian`, were the alternatives to the problem owning it. The binding types are
     named for the function they give, `GridResidual` and `FeResidual`, not as kinds of problem.
@@ -845,7 +869,8 @@ several GPUs, since this one has one.
 
 ## 16. Unstructured meshes
 
-The direction was chosen on 2026-12-11 and the choices below on 2026-12-12 (decision 12).
+The direction was chosen on 2026-12-11 and the choices below on 2026-12-12, choices 14 and 15
+on 2026-12-13 (decision 12).
 
 **Direction.** Meshes come from outside: Gmsh files, or plain arrays of cell types,
 connectivity, coordinates, and boundary labels. oxpetsc owns everything after that:
@@ -928,3 +953,14 @@ differences, as the Hessian products are.
     facet point's normal, on groups the space names: models without boundary terms do not
     change, AD gives Jacobians of Robin and nonlinear flux terms, and parameters stay in one
     model. A separate boundary trait was the alternative.
+14. *Time-dependent models.* A second trait, `FeTimeModel`, fills stiff and nonstiff
+    integrands (`f0` and `f1` each) and a mass coefficient per component at `(t, p)`, so
+    `M(u) u' = stiff + nonstiff` as with grid `Model`s: one model runs explicit, implicit, and
+    IMEX methods, parameters give adjoint gradients, and `FeCost` gives integral costs. The
+    alternatives were PETSc's implicit form, `f0(u, u_t, ∇u)` in `FeModel`, which needs a
+    separate right-hand side for explicit and IMEX methods and has no parameters, and `FeModel`
+    as the operator of `M u' + R(t, u) = 0`, which has no stiff and nonstiff split.
+15. *Dirichlet values in time.* `FeTimeModel::dirichlet` takes `t` as a `Scalar`, so a dual
+    number gives the values' time derivatives, which C asks for as a second function. Their
+    coupling `M_fc g'` enters the consistent mass term with the stiff part, as in C's implicit
+    form; the lumped mass is diagonal and leaves it out, as C does.

@@ -13,7 +13,9 @@
 //!   ex9adj -ts_adapt_type none -ts_type cn
 
 use oxpetsc::cfmt::{fmt_g, fmt_g_point};
-use oxpetsc::{Cost, Env, Model, Params, Patch, RealScalar, Result, Scalar, Terms, Ts, bail};
+use oxpetsc::{
+    Cost, Env, GridOde, Model, Params, Patch, RealScalar, Result, Scalar, Terms, Ts, bail,
+};
 
 /// The swing equation with `Pm` as parameter 0.
 struct Swing {
@@ -125,7 +127,8 @@ fn main() -> Result<()> {
     u.as_mut_slice()
         .copy_from_slice(&[u0[0] + du[0], u0[1] + du[1]]);
     let params = [pm];
-    let mut rec = ts.solve_recorded(&da, &model, &params, &mut u)?;
+    let mut ode = GridOde::new(&da, &model, &params)?;
+    let mut rec = ts.solve_recorded(&mut ode, &mut u)?;
     view(u.as_slice());
 
     let mut lambda = [da.global_vector::<f64>()];

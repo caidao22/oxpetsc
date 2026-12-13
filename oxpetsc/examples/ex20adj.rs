@@ -12,7 +12,7 @@
 //!   ex20adj -ts_type cn -ts_time_step 0.001 -mu 100000 -ts_max_steps 15
 
 use oxpetsc::cfmt::fmt_g_point;
-use oxpetsc::{Env, Model, Params, Patch, Result, Scalar, Terms, Ts, TsType, bail};
+use oxpetsc::{Env, GridOde, Model, Params, Patch, Result, Scalar, Terms, Ts, TsType, bail};
 
 /// The van der Pol oscillator with `mu` as parameter 0.
 struct VanDerPol;
@@ -63,7 +63,8 @@ fn main() -> Result<()> {
         -2.0 / 3.0 + 10.0 / (81.0 * mu) - 292.0 / (2187.0 * mu * mu),
     ]);
     let params = [mu];
-    let mut rec = ts.solve_recorded(&da, &VanDerPol, &params, &mut u)?;
+    let mut ode = GridOde::new(&da, &VanDerPol, &params)?;
+    let mut rec = ts.solve_recorded(&mut ode, &mut u)?;
 
     let mut lambda = [da.global_vector::<f64>(), da.global_vector::<f64>()];
     lambda[0].as_mut_slice().copy_from_slice(&[1.0, 0.0]);

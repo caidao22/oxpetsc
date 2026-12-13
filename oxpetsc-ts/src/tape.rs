@@ -9,15 +9,6 @@ use oxpetsc_vec::Vector;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot(pub(crate) usize);
 
-/// A function of one state that a step evaluates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Eval {
-    /// The selected terms, without the mass.
-    Terms(Part),
-    /// The slope `(stiff + nonstiff) / m`, zero where `m = 0`.
-    Explicit,
-}
-
 /// One recorded operation.
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
@@ -26,12 +17,12 @@ pub(crate) enum Op {
         out: usize,
         terms: Vec<(f64, usize)>,
     },
-    /// `out = f(t, input)`.
+    /// `out = m^{-1} terms(t, input)` of the selected terms.
     Eval {
         out: usize,
         t: f64,
         input: usize,
-        eval: Eval,
+        part: Part,
     },
     /// `out` solves `m(x) shift (x - z) - terms(t, x) = 0`.
     Newton {
@@ -145,8 +136,8 @@ impl<T: RealScalar> Tape<T> {
 
 /// What the model and solvers do for a step, without their types.
 pub(crate) trait Ops<T: RealScalar> {
-    /// `out = f(t, x)`.
-    fn eval(&mut self, t: f64, eval: Eval, x: &Vector<T>, out: &mut Vector<T>) -> Result<()>;
+    /// `out = m^{-1} terms(t, x)` of the selected terms.
+    fn slope(&mut self, t: f64, part: Part, x: &Vector<T>, out: &mut Vector<T>) -> Result<()>;
     /// Solves the stage equation starting from `x`; false if Newton's method fails.
     fn newton(
         &mut self,
@@ -263,22 +254,23 @@ impl<'c, T: RealScalar> StepContext<'c, T> {
         Ok(Slot(out))
     }
 
-    /// Evaluates `f(t, x)`.
+    /// Evaluates the slope `m^{-1} terms(t, x)` of the selected terms, zero for algebraic
+    /// components.
     ///
     /// # Errors
     ///
     /// Errors of the model evaluation.
-    pub fn eval(&mut self, t: f64, x: Slot, eval: Eval) -> Result<Slot> {
+    pub fn slope(&mut self, t: f64, x: Slot, part: Part) -> Result<Slot> {
         let out = self.push();
         let (head, rest) = self.tape.slots.split_at_mut(out);
         let y = rest[0].as_mut().expect("just pushed");
         self.ops
-            .eval(t, eval, head[x.0].as_ref().expect("kept"), y)?;
+            .slope(t, part, head[x.0].as_ref().expect("kept"), y)?;
         self.tape.ops.push(Op::Eval {
             out,
             t,
             input: x.0,
-            eval,
+            part,
         });
         Ok(Slot(out))
     }

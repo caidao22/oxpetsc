@@ -5,15 +5,22 @@
 //! groups with natural boundary terms. A [`FeModel`] gives PETSc's `f0` and `f1` at quadrature
 //! points and boundary facets, written once over the scalar type, and a [`FeResidual`]
 //! binds it to a space for [`Snes::solve`](oxpetsc_snes::Snes::solve), with Jacobians and
-//! Jacobian-vector products by automatic differentiation.
+//! Jacobian-vector products by automatic differentiation. A [`FeTimeModel`] gives
+//! `M(u) u' = stiff + nonstiff` in the same form, and a [`FeOde`] binds it to a space for
+//! [`Ts`](oxpetsc_ts::Ts), with adjoints, tangents, and Hessian products for [`FeCost`]s.
 
+mod cell;
 mod element;
 mod model;
+mod ode;
 mod quadrature;
 mod residual;
 mod space;
+#[cfg(test)]
+mod testmesh;
 
-pub use model::{FacetPoint, FeModel, Integrands, QuadPoint};
+pub use model::{FacetPoint, FeCost, FeModel, FeTerms, FeTimeModel, Integrands, QuadPoint};
+pub use ode::FeOde;
 pub use quadrature::Quadrature;
 pub use residual::FeResidual;
 pub use space::{BOUNDARY, Space, SpaceBuilder};

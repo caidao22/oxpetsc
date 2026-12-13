@@ -183,9 +183,19 @@ impl<'a, S: Scalar> Params<'a, S> {
 
     /// The same parameters with tangents `dp` in the innermost dual number, for second
     /// derivatives.
-    pub(crate) fn with_tangent(mut self, dp: &'a [f64]) -> Self {
+    pub fn with_tangent(mut self, dp: &'a [f64]) -> Self {
         self.tangent = Some(dp);
         self
+    }
+
+    /// The same parameters in a wider scalar type, with the seed mapped by `f`, such as
+    /// `Dual::constant` for a derivative in a further variable.
+    pub fn lift<U: Scalar>(&self, f: impl Fn(S) -> U) -> Params<'a, U> {
+        Params {
+            values: self.values,
+            seed: self.seed.map(|(k, v)| (k, f(v))),
+            tangent: self.tangent,
+        }
     }
 
     /// Replicated parameter `i`. Panics if there is no such parameter.

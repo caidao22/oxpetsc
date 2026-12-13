@@ -15,8 +15,8 @@
 
 use oxpetsc::cfmt::fmt_g_point;
 use oxpetsc::{
-    Boundary, Da, DaBuilder, Env, GlobalIndex, Model, Params, Patch, ReduceOp, Result, Scalar,
-    Stencil, Terms, Ts, TsType, Vector,
+    Boundary, Da, DaBuilder, Env, GlobalIndex, GridOde, Model, Params, Patch, ReduceOp, Result,
+    Scalar, Stencil, Terms, Ts, TsType, Vector,
 };
 use std::f64::consts::PI;
 
@@ -141,10 +141,11 @@ fn main() -> Result<()> {
     let mut u = da.global_vector::<f64>();
     initial_conditions(&da, &mut u)?;
     if forward_only {
-        ts.solve(&da, &model, &[], &mut u)?;
+        ts.solve(&mut GridOde::new(&da, &model, &[])?, &mut u)?;
         return env.finalize();
     }
-    let mut rec = ts.solve_recorded(&da, &model, &[], &mut u)?;
+    let mut ode = GridOde::new(&da, &model, &[])?;
+    let mut rec = ts.solve_recorded(&mut ode, &mut u)?;
     let mut lambda = [da.global_vector::<f64>()];
     let center = |m: GlobalIndex| (0.5 * (m - 1) as f64) as GlobalIndex;
     let (ic, jc) = (center(da.mx()), center(da.my()));

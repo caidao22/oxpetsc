@@ -1,16 +1,13 @@
 //! A finite element model on a space, bound to the nonlinear solver.
 
-use crate::space::Facet;
-use crate::{FacetPoint, FeModel, Integrands, QuadPoint, Space};
+use crate::cell::{self, Point};
+use crate::{FeModel, Integrands, QuadPoint, Space};
 use oxpetsc_core::{Dual, LocalIndex, RealScalar, Result, Scalar, bail, ensure, log_event};
-use oxpetsc_mat::{CsrMat, MatBuilder};
+use oxpetsc_mat::CsrMat;
 use oxpetsc_snes::NonlinearProblem;
 use oxpetsc_vec::{Layout, Vector};
 use std::cell::RefCell;
 use std::sync::Arc;
-
-/// The most nodes of a cell: a P2 tetrahedron.
-const MAX_NODES: usize = 10;
 
 /// `F(u) = 0` for a [`FeModel`] on a [`Space`], with every derivative by automatic
 /// differentiation at the quadrature points: the Jacobian matrix, assembled from cell matrices,
@@ -68,15 +65,6 @@ pub struct FeResidual<'a, T: RealScalar, M, const C: usize, const D: usize> {
     ghost_cols: Vec<LocalIndex>,
     // Free values on this process, ghosts included, for u and a direction.
     local: RefCell<(Vec<T>, Vec<T>)>,
-}
-
-/// A quadrature point of a cell or facet: basis values, physical basis gradients, weight times
-/// measure, and position.
-struct Point<'t, const D: usize> {
-    phi: &'t [f64],
-    g: [[f64; D]; MAX_NODES],
-    w: f64,
-    x: [f64; D],
 }
 
 impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
@@ -161,34 +149,9 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
             Incompatible,
             "u does not have the space's layout"
         );
-        let s = self.space;
-        let mut u_local = Vec::new();
-        s.ghosted(u.cpu()?, &mut u_local)?;
-        let u = &u_local;
-        let (tab, quad) = (&s.tab, s.quadrature());
-        let nn = tab.nodes;
-        let mut sum = 0.0;
-        for c in 0..s.mesh().num_owned_cells() {
-            let det = s.geometry[c * s.cell_stride()];
-            let nodes = s.cell_nodes(c);
-            for q in 0..quad.len() {
-                let x = self.position(c, quad.barycentric(q));
-                let want = exact(&x);
-                for (k, want) in want.iter().enumerate().take(C) {
-                    let mut uh = 0.0;
-                    for (i, &n) in nodes.iter().enumerate() {
-                        let v = self.value(u, s.slots[n as usize * C + k]).to_f64();
-                        uh += tab.values[q * nn + i] * v;
-                    }
-                    sum += quad.weights()[q] * det * (uh - want) * (uh - want);
-                }
-            }
-        }
-        let total = s
-            .layout()
-            .comm()
-            .all_reduce(sum, oxpetsc_core::ReduceOp::Sum)?;
-        Ok(total.sqrt())
+        let mut local = Vec::new();
+        self.space.ghosted(u.cpu()?, &mut local)?;
+        cell::l2_error::<C, D>(self.space, |s| self.value(&local, s).to_f64(), exact)
     }
 
     /// The value with slot `s`: free, unused, or constrained.
@@ -201,75 +164,6 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
         }
     }
 
-    /// The position in cell `c` with barycentric coordinates `l`.
-    fn position(&self, c: usize, l: &[f64]) -> [f64; D] {
-        let mesh = self.space.mesh();
-        let v = mesh.cell(c);
-        std::array::from_fn(|d| (0..=D).map(|i| l[i] * mesh.vertex(v[i] as usize)[d]).sum())
-    }
-
-    /// The physical gradients in cell `c` of basis functions with reference gradients `gref`.
-    #[inline(always)]
-    fn gradients(&self, c: usize, gref: &[f64]) -> [[f64; D]; MAX_NODES] {
-        let s = self.space;
-        let jit = &s.geometry[c * s.cell_stride() + 1..][..D * D];
-        let mut g = [[0.0; D]; MAX_NODES];
-        for (n, gn) in g.iter_mut().enumerate().take(s.tab.nodes) {
-            for (d, gnd) in gn.iter_mut().enumerate() {
-                *gnd = (0..D).map(|k| jit[d * D + k] * gref[n * D + k]).sum();
-            }
-        }
-        g
-    }
-
-    /// Point `q` of cell `c`.
-    #[inline(always)]
-    fn cell_point(&self, c: usize, q: usize) -> Point<'a, D> {
-        let s = self.space;
-        let (tab, quad, nn) = (&s.tab, s.quadrature(), s.tab.nodes);
-        Point {
-            phi: &tab.values[q * nn..][..nn],
-            g: self.gradients(c, &tab.grads[q * nn * D..][..nn * D]),
-            w: quad.weights()[q] * s.geometry[c * s.cell_stride()],
-            x: self.position(c, quad.barycentric(q)),
-        }
-    }
-
-    /// Point `q` of facet `f` of cell `c`.
-    #[inline(always)]
-    fn facet_point(&self, c: usize, f: &Facet, q: usize) -> Point<'a, D> {
-        let s = self.space;
-        let (tab, nn) = (&s.facet_tabs[f.skip], s.tab.nodes);
-        let lf = s.facet_quad.barycentric(q);
-        let l: [f64; 4] = std::array::from_fn(|i| match i.cmp(&f.skip) {
-            std::cmp::Ordering::Less => lf[i],
-            std::cmp::Ordering::Equal => 0.0,
-            std::cmp::Ordering::Greater => lf.get(i - 1).copied().unwrap_or(0.0),
-        });
-        Point {
-            phi: &tab.values[q * nn..][..nn],
-            g: self.gradients(c, &tab.grads[q * nn * D..][..nn * D]),
-            w: s.facet_quad.weights()[q] * f.scale,
-            x: self.position(c, &l),
-        }
-    }
-
-    /// The solution and its gradient at `p` from the cell values `ue`.
-    #[inline(always)]
-    fn interpolate<S: Scalar>(p: &Point<'_, D>, ue: &[S]) -> ([S; C], [[S; D]; C]) {
-        let (mut u, mut grad) = ([S::zero(); C], [[S::zero(); D]; C]);
-        for (n, &phi) in p.phi.iter().enumerate() {
-            for k in 0..C {
-                let v = ue[n * C + k];
-                u[k] += S::from_f64(phi) * v;
-                for (gk, &gd) in grad[k].iter_mut().zip(&p.g[n]) {
-                    *gk += S::from_f64(gd) * v;
-                }
-            }
-        }
-        (u, grad)
-    }
-
     /// Adds the integrands `eval` gives at `p` against the test functions to `re`.
     #[inline(always)]
     fn residual_at<S: Scalar>(
@@ -278,23 +172,10 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
         re: &mut [S],
         eval: impl FnOnce(&QuadPoint<S, C, D>, &mut Integrands<S, C, D>),
     ) {
-        let (u, grad) = Self::interpolate(p, ue);
-        let qp = QuadPoint {
-            u,
-            grad,
-            x: p.x.map(S::from_f64),
-        };
+        let qp = cell::quad_point(p, cell::interpolate(p, ue));
         let mut r = Integrands::new();
         eval(&qp, &mut r);
-        for (n, &phi) in p.phi.iter().enumerate() {
-            for k in 0..C {
-                let mut t = S::from_f64(p.w * phi) * r.f0[k];
-                for (&gd, &f) in p.g[n].iter().zip(&r.f1[k]) {
-                    t += S::from_f64(p.w * gd) * f;
-                }
-                re[n * C + k] += t;
-            }
-        }
+        cell::project(p, &r, re);
     }
 
     /// Adds the residual of cell `c` and its natural facets with values `ue` (node by node) to
@@ -303,15 +184,15 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
     fn cell_residual<S: Scalar>(&self, c: usize, ue: &[S], re: &mut [S]) {
         let s = self.space;
         for q in 0..s.quadrature().len() {
-            let p = self.cell_point(c, q);
+            let p = cell::cell_point(s, c, q);
             Self::residual_at(&p, ue, re, |qp, r| self.model.eval(qp, r));
         }
-        for f in &s.facets[s.facet_ptr[c]..s.facet_ptr[c + 1]] {
+        for f in cell::facets(s, c) {
             let (group, n) = (&s.natural_names()[f.group], f.normal);
             for q in 0..s.facet_quad.len() {
-                let p = self.facet_point(c, f, q);
+                let p = cell::facet_point(s, c, f, q);
                 Self::residual_at(&p, ue, re, |qp, r| {
-                    let fp = facet_point(qp, &n);
+                    let fp = cell::facet_point_of(qp, &n);
                     self.model.boundary(group, &fp, r)
                 });
             }
@@ -364,7 +245,7 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
         ke: &mut [T],
         eval: impl FnOnce(&QuadPoint<Dual<T, L>, C, D>, &mut Integrands<Dual<T, L>, C, D>),
     ) {
-        let (u, grad) = Self::interpolate(p, ue);
+        let (u, grad) = cell::interpolate::<T, C, D>(p, ue);
         // Inputs: u[k] in lane k, grad[k][d] in lane C + k D + d.
         let qp = QuadPoint {
             u: std::array::from_fn(|k| Dual::<T, L>::variable(u[k], k)),
@@ -409,15 +290,15 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
     fn cell_jacobian<const L: usize>(&self, c: usize, ue: &[T], ke: &mut [T]) {
         let s = self.space;
         for q in 0..s.quadrature().len() {
-            let p = self.cell_point(c, q);
+            let p = cell::cell_point(s, c, q);
             Self::jacobian_at::<L>(&p, ue, ke, |qp, r| self.model.eval(qp, r));
         }
-        for f in &s.facets[s.facet_ptr[c]..s.facet_ptr[c + 1]] {
+        for f in cell::facets(s, c) {
             let (group, n) = (&s.natural_names()[f.group], f.normal);
             for q in 0..s.facet_quad.len() {
-                let p = self.facet_point(c, f, q);
+                let p = cell::facet_point(s, c, f, q);
                 Self::jacobian_at::<L>(&p, ue, ke, |qp, r| {
-                    let fp = facet_point(qp, &n);
+                    let fp = cell::facet_point_of(qp, &n);
                     self.model.boundary(group, &fp, r)
                 });
             }
@@ -445,7 +326,6 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
         let s = self.space;
         let nn = s.tab.nodes;
         let n = nn * C;
-        let owned = s.owned_free as i64;
         let (diag, offd) = j.blocks_mut();
         let (drowptr, dcols, dvalues) = diag.pattern_values_mut();
         let (orowptr, ocols, ovalues) = offd.pattern_values_mut();
@@ -453,60 +333,31 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
         ovalues.fill(T::zero());
         let mut ue = vec![T::zero(); n];
         let mut ke = vec![T::zero(); n * n];
-        // Owned rows, and columns: diagonal block >= 0, off-diagonal block -2 - k, none -1.
         let (mut rows, mut cols) = (vec![-1_i64; n], vec![-1_i64; n]);
         for c in 0..s.mesh().num_cells() {
-            for (i, &node) in s.cell_nodes(c).iter().enumerate() {
-                for k in 0..C {
-                    let slot = s.slots[node as usize * C + k];
-                    ue[i * C + k] = self.value(u, slot);
-                    rows[i * C + k] = if (0..owned).contains(&slot) { slot } else { -1 };
-                    cols[i * C + k] = match slot {
-                        _ if slot < 0 => -1,
-                        _ if slot < owned => slot,
-                        _ => -2 - self.ghost_cols[(slot - owned) as usize] as i64,
-                    };
-                }
-            }
+            cell::rows_cols(s, &self.ghost_cols, c, &mut rows, &mut cols);
             if rows.iter().all(|&r| r < 0) {
                 continue;
             }
-            ke.fill(T::zero());
-            self.cell_jacobian::<L>(c, &ue, &mut ke);
-            for (a, &row) in rows.iter().enumerate() {
-                if row < 0 {
-                    continue;
-                }
-                let r = row as usize;
-                for (b, &col) in cols.iter().enumerate() {
-                    let (rowptr, cols, values, col) = match col {
-                        -1 => continue,
-                        0.. => (drowptr, dcols, &mut *dvalues, col),
-                        _ => (orowptr, ocols, &mut *ovalues, -2 - col),
-                    };
-                    let row_cols = &cols[rowptr[r]..rowptr[r + 1]];
-                    let Ok(k) = row_cols.binary_search(&(col as LocalIndex)) else {
-                        bail!(Incompatible, "the matrix does not have the space's pattern")
-                    };
-                    values[rowptr[r] + k] += ke[a * n + b];
+            for (i, &node) in s.cell_nodes(c).iter().enumerate() {
+                for k in 0..C {
+                    ue[i * C + k] = self.value(u, s.slots[node as usize * C + k]);
                 }
             }
+            ke.fill(T::zero());
+            self.cell_jacobian::<L>(c, &ue, &mut ke);
+            cell::scatter(
+                (drowptr, dcols),
+                (orowptr, ocols),
+                &rows,
+                &cols,
+                |off, k, e| match off {
+                    false => dvalues[k] += ke[e],
+                    true => ovalues[k] += ke[e],
+                },
+            )?;
         }
         Ok(())
-    }
-}
-
-/// The facet point with normal `n` at the quadrature point `p`.
-#[inline(always)]
-fn facet_point<S: Scalar, const C: usize, const D: usize>(
-    p: &QuadPoint<S, C, D>,
-    n: &[f64; 3],
-) -> FacetPoint<S, C, D> {
-    FacetPoint {
-        u: p.u,
-        grad: p.grad,
-        x: p.x,
-        n: std::array::from_fn(|d| S::from_f64(n[d])),
     }
 }
 
@@ -530,48 +381,9 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
 
     fn create_matrix(&mut self) -> Result<()> {
         if self.matrix.is_none() {
-            let s = self.space;
-            let (start, owned) = (s.layout().start(), s.owned_free as i64);
-            let global = |slot: i64| {
-                if slot < owned {
-                    start + slot
-                } else {
-                    s.ghosts()[(slot - owned) as usize]
-                }
-            };
-            let mut b = MatBuilder::square(s.layout());
-            let (mut rows, mut cols) = (Vec::new(), Vec::new());
-            for c in 0..s.mesh().num_cells() {
-                rows.clear();
-                cols.clear();
-                for &n in s.cell_nodes(c) {
-                    for &slot in &s.slots[n as usize * C..(n as usize + 1) * C] {
-                        if slot >= 0 {
-                            cols.push(global(slot));
-                            if slot < owned {
-                                rows.push(global(slot));
-                            }
-                        }
-                    }
-                }
-                for &i in &rows {
-                    for &j in &cols {
-                        b.insert(i, j, T::zero())?;
-                    }
-                }
-            }
-            let matrix = b.assemble()?;
-            self.ghost_cols = s
-                .ghosts()
-                .iter()
-                .map(|g| {
-                    matrix
-                        .garray()
-                        .binary_search(g)
-                        .map_or(-1, |k| k as LocalIndex)
-                })
-                .collect();
+            let (matrix, ghost_cols) = cell::create_matrix(self.space)?;
             self.matrix = Some(matrix);
+            self.ghost_cols = ghost_cols;
         }
         Ok(())
     }
@@ -590,60 +402,7 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
     }
 
     fn coloring(&self) -> Option<Vec<u32>> {
-        let m = self.matrix.as_ref()?;
-        let (diag, offd) = (m.diag_block(), m.offd_block());
-        let (rowptr, cols) = (diag.rowptr(), diag.col_indices());
-        let (orowptr, ocols) = (offd.rowptr(), offd.col_indices());
-        let n = diag.ncols();
-        // Columns with off-process entries in their (symmetric) rows are boundary columns. They
-        // also share rows of other processes when their rows share an off-process column.
-        let boundary: Vec<bool> = (0..n).map(|j| orowptr[j + 1] > orowptr[j]).collect();
-        let mut by_ghost = vec![Vec::new(); offd.ncols()];
-        for j in 0..n {
-            for &o in &ocols[orowptr[j]..orowptr[j + 1]] {
-                by_ghost[o as usize].push(j);
-            }
-        }
-        // Greedy distance-2 coloring within each class.
-        let mut colors = vec![u32::MAX; n];
-        let mut seen: Vec<usize> = Vec::new();
-        for j in 0..n {
-            let mut mark = |k: usize| {
-                let ck = colors[k];
-                if ck != u32::MAX && boundary[k] == boundary[j] {
-                    if seen.len() <= ck as usize {
-                        seen.resize(ck as usize + 1, usize::MAX);
-                    }
-                    seen[ck as usize] = j;
-                }
-            };
-            for &i in &cols[rowptr[j]..rowptr[j + 1]] {
-                for &k in &cols[rowptr[i as usize]..rowptr[i as usize + 1]] {
-                    mark(k as usize);
-                }
-            }
-            for &o in &ocols[orowptr[j]..orowptr[j + 1]] {
-                for &k in &by_ghost[o as usize] {
-                    mark(k);
-                }
-            }
-            colors[j] = seen.iter().position(|&s| s != j).unwrap_or(seen.len()) as u32;
-        }
-        // Interior colors are shared; boundary colors are offset by them and differ by process.
-        let comm = m.comm();
-        let interior = (0..n)
-            .filter(|&j| !boundary[j])
-            .map(|j| colors[j] + 1)
-            .max()
-            .unwrap_or(0);
-        let interior = comm
-            .all_reduce(interior, oxpetsc_core::ReduceOp::Max)
-            .ok()?;
-        let (rank, size) = (comm.rank() as u32, comm.size() as u32);
-        for j in (0..n).filter(|&j| boundary[j]) {
-            colors[j] = interior + colors[j] * size + rank;
-        }
-        Some(colors)
+        cell::coloring(self.matrix.as_ref()?)
     }
 
     fn product(&self, u: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
@@ -678,78 +437,10 @@ impl<T: RealScalar, M, const C: usize, const D: usize> std::fmt::Debug
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SpaceBuilder;
+    use crate::testmesh::cube;
+    use crate::{FacetPoint, SpaceBuilder};
     use oxpetsc_core::{Comm, ErrorKind};
-    use oxpetsc_dm::{CellType, Mesh};
-
-    /// The unit square (2-D) or cube (3-D) with `n` intervals per side, cut into simplices.
-    fn cube(dim: usize, n: usize) -> Mesh {
-        let m = n + 1;
-        let mut coords = Vec::new();
-        let ks = if dim == 3 { m } else { 1 };
-        for k in 0..ks {
-            for j in 0..m {
-                for i in 0..m {
-                    coords.extend([i as f64 / n as f64, j as f64 / n as f64]);
-                    if dim == 3 {
-                        coords.push(k as f64 / n as f64);
-                    }
-                }
-            }
-        }
-        let id = |i: usize, j: usize, k: usize| (i + m * (j + m * k)) as LocalIndex;
-        let mut cells = Vec::new();
-        let kc = if dim == 3 { n } else { 1 };
-        for k in 0..kc {
-            for j in 0..n {
-                for i in 0..n {
-                    if dim == 2 {
-                        cells.extend([id(i, j, 0), id(i + 1, j, 0), id(i + 1, j + 1, 0)]);
-                        cells.extend([id(i, j, 0), id(i + 1, j + 1, 0), id(i, j + 1, 0)]);
-                    } else {
-                        // Kuhn's six tetrahedra: paths from corner 0 to corner 7 along the axes.
-                        for perm in [
-                            [0, 1, 2],
-                            [0, 2, 1],
-                            [1, 0, 2],
-                            [1, 2, 0],
-                            [2, 0, 1],
-                            [2, 1, 0],
-                        ] {
-                            let mut p = [i, j, k];
-                            cells.push(id(p[0], p[1], p[2]));
-                            for &a in &perm {
-                                p[a] += 1;
-                                cells.push(id(p[0], p[1], p[2]));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // The sides x = 0 and x = 1 as groups "left" and "right".
-        let mut groups = Vec::new();
-        for (name, side) in [("left", 0.0), ("right", 1.0)] {
-            let mut members = Vec::new();
-            for cell in cells.chunks_exact(dim + 1) {
-                for skip in 0..=dim {
-                    let f: Vec<LocalIndex> =
-                        (0..=dim).filter(|&i| i != skip).map(|i| cell[i]).collect();
-                    if f.iter().all(|&v| coords[v as usize * dim] == side) {
-                        members.extend(f);
-                    }
-                }
-            }
-            groups.push(oxpetsc_dm::Group::new(
-                Some(name.into()),
-                1,
-                dim - 1,
-                members,
-            ));
-        }
-        let ct = CellType::simplex(dim).unwrap();
-        Mesh::from_arrays(&Comm::serial(), ct, cells, coords, groups).unwrap()
-    }
+    use oxpetsc_dm::Mesh;
 
     /// A nonlinear problem with `C` coupled components: f0 = u_c^3 + u_0 u_c + sin(x . 1), f1 =
     /// (1 + u_c^2) grad u_c + u_0 grad u_{c+1}.

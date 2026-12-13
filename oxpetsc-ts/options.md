@@ -4,7 +4,7 @@ Time stepper (TS):
 
 | Option | Values | Default | Description |
 | --- | --- | --- | --- |
-| `-ts_type` | `(beuler\|cn\|dirk\|rk\|arkimex\|bdf)` | `rk` | integrator family |
+| `-ts_type` | `(euler\|beuler\|cn\|dirk\|rk\|arkimex\|bdf)` | `rk` | integrator family |
 | `-ts_rk_type` | `string` | `3bs` | RK method |
 | `-ts_dirk_type` | `string` | `es213sal` | DIRK method |
 | `-ts_arkimex_type` | `string` | `3` | ARKIMEX method |

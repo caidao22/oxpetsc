@@ -1,6 +1,6 @@
 //! Adjoints against finite differences, and checkpoint schedules against storing every step.
 
-use crate::{Cost, Model, Params, Terms, Ts};
+use crate::{Cost, GridOde, Model, Params, Terms, Ts};
 use oxpetsc_core::{Comm, Options, Scalar};
 use oxpetsc_dm::{Boundary, Da, DaBuilder, Patch};
 use oxpetsc_vec::Vector;
@@ -74,7 +74,8 @@ fn gradient(opts: &str, params: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let mut u = initial(&da);
     let (model, opts) = case(opts);
     let mut ts = stepper(&opts);
-    let mut rec = ts.solve_recorded(&da, &model, params, &mut u).unwrap();
+    let mut ode = GridOde::new(&da, &model, params).unwrap();
+    let mut rec = ts.solve_recorded(&mut ode, &mut u).unwrap();
     let mut lambda = [da.global_vector::<f64>()];
     lambda[0].as_mut_slice()[0] = 1.0;
     let mut mu = vec![vec![0.0; params.len()]];
@@ -87,7 +88,9 @@ fn final_value(opts: &str, u0: &Vector<f64>, params: &[f64]) -> f64 {
     let mut u = da.global_vector::<f64>();
     u.copy_from(u0).unwrap();
     let (model, opts) = case(opts);
-    stepper(&opts).solve(&da, &model, params, &mut u).unwrap();
+    stepper(&opts)
+        .solve(&mut GridOde::new(&da, &model, params).unwrap(), &mut u)
+        .unwrap();
     u.as_slice()[0]
 }
 
@@ -224,8 +227,10 @@ fn terminal_terms_are_counted() {
     let (model, opts) = case("-ts_type cn +mass");
     let mut u = initial(&da);
     let mut ts = stepper(&opts);
-    let mut rec = ts.solve_recorded(&da, &model, &PARAMS, &mut u).unwrap();
-    let run = |rec: &mut crate::Recording<'_, f64, Brusselator, 2>, full: bool| {
+    let mut ode = GridOde::new(&da, &model, &PARAMS).unwrap();
+    let mut rec = ts.solve_recorded(&mut ode, &mut u).unwrap();
+    let run = |rec: &mut crate::Recording<'_, f64, GridOde<'_, f64, Brusselator, 2>>,
+               full: bool| {
         let mut lambda = [da.global_vector::<f64>(), da.global_vector::<f64>()];
         let mut mu = vec![vec![0.0; 2]; 2];
         let mut value = [0.0; 2];
@@ -263,7 +268,8 @@ fn integral_gradient(
     let mut u = u0.clone();
     let (model, opts) = case(opts);
     let mut ts = stepper(&opts);
-    let mut rec = ts.solve_recorded(&da, &model, params, &mut u).unwrap();
+    let mut ode = GridOde::new(&da, &model, params).unwrap();
+    let mut rec = ts.solve_recorded(&mut ode, &mut u).unwrap();
     let final_u0 = u.as_slice()[0];
     let mut lambda = [da.global_vector::<f64>(), da.global_vector::<f64>()];
     lambda[0].as_mut_slice()[0] = 1.0;
@@ -372,7 +378,8 @@ fn second_order(opts: &str, u0: &Vector<f64>, params: &[f64], integral: bool, hv
     let mut u = u0.clone();
     let (model, opts) = case(opts);
     let mut ts = stepper(&opts);
-    let mut rec = ts.solve_recorded(&da, &model, params, &mut u).unwrap();
+    let mut ode = GridOde::new(&da, &model, params).unwrap();
+    let mut rec = ts.solve_recorded(&mut ode, &mut u).unwrap();
     let nc = if integral { 2 } else { 1 };
     let mut out = Vec::new();
     // Twice, to check that the recording can be used again.
@@ -545,7 +552,8 @@ fn terminal_seeds_on_entry_match_point_terms() {
     let mut u = initial(&da);
     let model = Brusselator { mass: false };
     let mut ts = stepper(opts);
-    let mut rec = ts.solve_recorded(&da, &model, &PARAMS, &mut u).unwrap();
+    let mut ode = GridOde::new(&da, &model, &PARAMS).unwrap();
+    let mut rec = ts.solve_recorded(&mut ode, &mut u).unwrap();
     let mut tangent = da.global_vector::<f64>();
     rec.tangent(&du, &dp, &mut tangent).unwrap();
     let du_t = tangent.as_slice()[0];
@@ -598,7 +606,9 @@ fn tangents_match_finite_differences() {
             let mut u = initial(&da);
             u.axpy(s, &du).unwrap();
             let p = [PARAMS[0] + s * dp[0], PARAMS[1] + s * dp[1]];
-            stepper(&base).solve(&da, &model, &p, &mut u).unwrap();
+            stepper(&base)
+                .solve(&mut GridOde::new(&da, &model, &p).unwrap(), &mut u)
+                .unwrap();
             u
         };
         let h = 1e-6;
@@ -614,7 +624,8 @@ fn tangents_match_finite_differences() {
         ] {
             let mut u = initial(&da);
             let mut ts = stepper(&format!("{base} {schedule}"));
-            let mut rec = ts.solve_recorded(&da, &model, &PARAMS, &mut u).unwrap();
+            let mut ode = GridOde::new(&da, &model, &PARAMS).unwrap();
+            let mut rec = ts.solve_recorded(&mut ode, &mut u).unwrap();
             let mut dt = da.global_vector::<f64>();
             rec.tangent(&du, &dp, &mut dt).unwrap();
             let mut lambda = [da.global_vector::<f64>()];
@@ -654,7 +665,8 @@ fn bdf_has_its_order() {
         ));
         let mut ts = Ts::new(&Comm::serial());
         ts.set_from_options(&options).unwrap();
-        ts.solve(&da, &model, &PARAMS, &mut u).unwrap();
+        ts.solve(&mut GridOde::new(&da, &model, &PARAMS).unwrap(), &mut u)
+            .unwrap();
         u
     };
     let exact = run("-ts_type rk -ts_rk_type 4 -ts_adapt_type none -ts_time_step 1e-4");

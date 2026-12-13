@@ -2,8 +2,8 @@
 //! differences. Run it with any number of processes.
 
 use oxpetsc::{
-    Boundary, Cost, DaBuilder, Env, HessianProduct, Model, NormType, Options, Params, Patch,
-    Result, Scalar, Terms, Ts, Vector,
+    Boundary, Cost, DaBuilder, Env, GridOde, HessianProduct, Model, NormType, Options, Params,
+    Patch, Result, Scalar, Terms, Ts, Vector,
 };
 
 const N: i64 = 16;
@@ -90,7 +90,8 @@ fn main() -> Result<()> {
             let mut ts = Ts::new(world);
             ts.set_from_options(&options)?;
             let mut u = u0.clone();
-            let mut rec = ts.solve_recorded(&da, &Brusselator, p, &mut u)?;
+            let mut ode = GridOde::new(&da, &Brusselator, p)?;
+            let mut rec = ts.solve_recorded(&mut ode, &mut u)?;
             let mut lambda = [da.global_vector::<f64>()];
             let mut mu = vec![vec![0.0; 2]];
             let mut q = [0.0];
@@ -146,7 +147,7 @@ fn main() -> Result<()> {
             let mut u = u0.clone();
             u.axpy(s * h, &du)?;
             let p = [p0[0] + s * h * dp[0], p0[1] + s * h * dp[1]];
-            ts.solve(&da, &Brusselator, &p, &mut u)?;
+            ts.solve(&mut GridOde::new(&da, &Brusselator, &p)?, &mut u)?;
             Ok(u)
         };
         let mut fd = final_state(1.0)?;
@@ -155,7 +156,8 @@ fn main() -> Result<()> {
         let mut ts = Ts::new(world);
         ts.set_from_options(&options)?;
         let mut u = u0.clone();
-        let mut rec = ts.solve_recorded(&da, &Brusselator, &p0, &mut u)?;
+        let mut ode = GridOde::new(&da, &Brusselator, &p0)?;
+        let mut rec = ts.solve_recorded(&mut ode, &mut u)?;
         let mut dt = da.global_vector::<f64>();
         rec.tangent(&du, &dp, &mut dt)?;
         fd.axpy(-1.0, &dt)?;
