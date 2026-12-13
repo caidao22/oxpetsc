@@ -234,7 +234,7 @@ User-visible changes are in [`CHANGELOG.md`](CHANGELOG.md).
 ```sh
 make check                                      # formatting, lints, docs, and tests, with and without MPI
 make check-cuda                                 # tests that need a CUDA GPU
-make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, and the TS examples against C PETSc
+make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, and the TS examples against C PETSc
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2 on the GPU against C PETSc's CUDA build
 python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj; GPU=1)
 python3 scripts/readme_figures.py               # the figures in this README, from the bench logs

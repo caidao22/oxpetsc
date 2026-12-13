@@ -462,6 +462,23 @@ G1 and G2 come before M3.
   check distribution, AD Jacobians against products and colored differences, and solves on 1
   to 4 processes. ex12 matches C in 44 more configurations on each of 2 and 4 processes (test
   mode and CG with Jacobi; LU stays on one), 156 in all, so `make compare` has 700.
+- Step 4 of the unstructured meshes: constraints are per node and component, so
+  `dirichlet_components` fixes some components on a group, such as one displacement on a
+  symmetry plane (choice 12). `natural` names groups of facets whose terms come from
+  `FeModel::boundary`, written over `Scalar` with the outward normal in `FacetPoint` (choice
+  13). Each boundary facet belongs to one cell; facet rules are the symmetric rules one
+  dimension lower (Gauss-Legendre on segments) placed on the cell's facet, so the cell's basis
+  and `J^{-T}` serve, and AD differentiates the facet terms with the cell's. Tests check the
+  derivatives of nonlinear facet terms with `f0` and `f1`, and the plane strain uniaxial state
+  under a traction to 1e-11 for P1 and P2; `fe-check` repeats them on 1 to 4 processes.
+- `ex17.rs` ports SNES ex17: vector Laplacian and elasticity with quadratic and
+  trigonometric solutions, uniform strain, a mass problem, and the axial problem, with
+  `-dmsnes_check` (error, residual, and Taylor test at the exact solution). It matches C in 144
+  configurations: LU on one process, coarse and fine meshes, and CG with Jacobi on 1, 2, and 4
+  processes, with other Lamé parameters. C's axial solution has the other sign of `u_x` for
+  its traction term and holds only with its box mesh's labels, which a Gmsh file cannot give
+  C, so oxpetsc's axial problem is checked against the true uniaxial state instead.
+  `make compare` has 844 configurations.
 
 ## 14. Decisions
 
@@ -903,3 +920,11 @@ differences, as the Hessian products are.
     runs correctly, on process 0. Partitioner choices become its options, not new methods.
     Distributing inside `read_gmsh` was the alternative; arrays would still need a separate
     path.
+12. *Constrained components.* The space builder lists the components a group constrains
+    (`dirichlet_components`), since the space numbers the unknowns when it is built; the model
+    still gives the values. The alternative, a model method naming the components, would tie
+    a space to one model.
+13. *Natural boundary terms.* A default `FeModel::boundary` method over `Scalar`, with the
+    facet point's normal, on groups the space names: models without boundary terms do not
+    change, AD gives Jacobians of Robin and nonlinear flux terms, and parameters stay in one
+    model. A separate boundary trait was the alternative.

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Compares oxpetsc's nonlinear examples with PETSc's src/snes/tutorials over solver configurations.
 
-Usage: compare-snes.py (ex19|ex14|ex78|ex12)
+Usage: compare-snes.py (ex19|ex14|ex78|ex12|ex17)
 
 Needs PETSC_DIR and PETSC_ARCH. Builds the C example in target/petsc-ref, outside PETSC_DIR.
 Both runs print the SNES monitor, the line search monitor, and the converged reasons. A
 configuration passes when the converged reasons, the iteration counts, and the line search steps
 agree, and each function norm agrees to RTOL relative to itself plus SNES_RTOL relative to the
 initial norm. The second term allows roundoff-level differences below the solver's tolerance.
+Discretization checks ("L_2 Error: ...") are compared like norms, with values below 1e-10 taken
+as zero, as PETSc's VecFilter does.
 A configuration "common | ox | c" gives options to both runs, to oxpetsc only, and to C only, for
 example oxpetsc's exact Jacobian by AD against C's finite-difference Jacobian. A configuration
 without "|" gives oxpetsc the example's default options, which choose the Jacobian C uses. Configurations
@@ -90,8 +92,8 @@ EX12_COARSE = [
 MESHES = Path(__file__).resolve().parent.parent / "oxpetsc-dm" / "meshes"
 
 
-def ex12_meshes(names):
-    return [f"-dm_plex_filename {MESHES}/{m}.msh -petscspace_degree {k}"
+def ex12_meshes(names, prefix=""):
+    return [f"-dm_plex_filename {MESHES}/{m}.msh -{prefix}petscspace_degree {k}"
             for m in names for k in [1, 2]]
 
 
@@ -100,6 +102,15 @@ def ex12_meshes(names):
 COARSE = ex12_meshes(["square-4.1-ascii", "cube-4.1-ascii"])
 ALL = COARSE + ex12_meshes(["square-fine", "cube-fine"])
 EX12 = [(ALL, EX12_LU, [1]), (ALL, EX12_TEST, [1, 2, 4]), (COARSE, EX12_COARSE, [1, 2, 4])]
+# ex17 (elasticity) with the exact solution on the whole boundary; -dmsnes_check prints the
+# discretization error, the residual, and the Taylor test at the exact solution before the solve.
+EX17_SOLS = ["vlap_quad", "elas_quad", "vlap_trig", "elas_trig", "elas_uniform_strain", "mass_quad"]
+EX17_LU = [f"-sol_type {s} -dmsnes_check -pc_type lu" for s in EX17_SOLS]
+EX17_CG = [f"-sol_type {s} -dmsnes_check -ksp_type cg -pc_type jacobi" for s in EX17_SOLS + [
+    "elas_quad -mu 0.5 -lambda 10", "elas_trig -mu 2 -lambda 0.1"]]
+EX17_COARSE = ex12_meshes(["square-4.1-ascii", "cube-4.1-ascii"], "displacement_")
+EX17_ALL = EX17_COARSE + ex12_meshes(["square-fine", "cube-fine"], "displacement_")
+EX17 = [(EX17_ALL, EX17_LU, [1]), (EX17_COARSE, EX17_CG, [1, 2, 4])]
 # C's ex19 uses finite differences with coloring, and ex14, ex78, and ex12 an exact Jacobian like
 # AD. Each example: configurations, grids, oxpetsc's default options, C's options, processes.
 EXAMPLES = {
@@ -109,22 +120,26 @@ EXAMPLES = {
              [1, 2, 4]),
     "ex78": (EX78, ["-da_refine 3", "-n 7 -da_refine 2"], "", "", [1, 2, 4]),
     "ex12": (EX12, None, "", "-dm_plex_boundary_label marker -quiet", [1, 2, 4]),
+    "ex17": (EX17, None, "", "-dm_plex_boundary_label marker", [1, 2, 4]),
 }
 
 NUMBER = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?")
 
 
 def parse(out):
-    """The function norms, and every other line with its numbers masked, except iteration counts."""
-    norms, lines = [], []
+    """The norms, the initial function norm (or the first norm), and every other line with its
+    numbers masked, except iteration counts."""
+    norms, lines, initial = [], [], None
     for line in out.splitlines():
         m = re.match(r"\s*\d+ SNES Function norm (\S+)", line)
         t = re.match(r"(Linear )?L_2 (Error|Residual): ([-+.\de]+)$", line.strip())
         if m:
             norms.append(float(m.group(1)))
+            initial = norms[-1] if initial is None else initial
         elif t:
             lines.append(line.split(":")[0])
-            norms.append(float(t.group(3)))
+            value = float(t.group(3))
+            norms.append(value if value >= 1e-10 else 0.0)
         elif "Line search:" in line:
             lines.append(NUMBER.sub("#", line.strip()))
         elif line.strip():
@@ -132,7 +147,7 @@ def parse(out):
             # exactly zero, which depends on roundoff when one step solves the system.
             line = line.strip().replace("CONVERGED_ATOL", "CONVERGED_RTOL")
             lines.append(re.sub(r"fnorm \S+", "fnorm #", line))
-    return norms, lines
+    return norms, initial if initial is not None else (norms[0] if norms else 0.0), lines
 
 
 def main():
@@ -170,21 +185,22 @@ def main():
             if "|" not in cfg:
                 ox_only = ox_default
             options = f"{grid} {common} {MONITOR}"
-            c_norms, c_lines = parse(run(out / example, np, f"{options} {c_only} {c_default}"))
-            o_norms, o_lines = parse(run(ox, np, f"{options} {ox_only}"))
-            ok = c_lines == o_lines and len(c_norms) == len(o_norms) and c_norms
+            c_norms, c_initial, c_lines = parse(run(out / example, np,
+                                                    f"{options} {c_only} {c_default}"))
+            o_norms, _, o_lines = parse(run(ox, np, f"{options} {ox_only}"))
+            ok = c_lines == o_lines and len(c_norms) == len(o_norms) and bool(c_norms)
             worst = 0.0
             if ok:
                 previous = [0.0] + c_norms[:-1]
                 for a, b, p in zip(c_norms, o_norms, previous):
                     d = abs(a - b)
                     worst = max(worst, d / max(abs(a), 1e-300))
-                    tol = RTOL * abs(a) + SNES_RTOL * c_norms[0]
+                    tol = RTOL * abs(a) + SNES_RTOL * c_initial
                     ok = ok and d <= tol + (JAC_RTOL * p if "|" in cfg else 0.0)
             failures += not ok
             its = len(c_norms) - 1
             label = re.sub(r"-dm_plex_filename \S*/|-4\.1-ascii|\.msh", "", grid)
-            label = label.replace("-petscspace_degree ", "P")
+            label = re.sub(r"-(displacement_)?petscspace_degree ", "P", label)
             print(f"{np:<3} {label or '(default)':<28} {cfg or '(default)':<52} {its:>4} "
                   f"{worst:>12.2e} {'ok' if ok else 'MISMATCH'}")
             if not ok and os.environ.get("VERBOSE"):

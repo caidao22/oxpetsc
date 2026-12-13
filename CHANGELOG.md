@@ -37,6 +37,9 @@ Changes that users see. oxpetsc has not had a release yet.
   groups or the whole boundary, symmetric quadrature to degree 4, and `FeModel`, PETSc's
   `f0`/`f1` form written once over `Scalar`. `FeResidual` solves it with `Snes::solve`, with
   Jacobians and Jacobian-vector products by AD. `examples/ex12.rs` ports SNES ex12.
+- Dirichlet conditions on some components (`SpaceBuilder::dirichlet_components`) and natural
+  boundary terms on mesh groups (`SpaceBuilder::natural`, `FeModel::boundary` with
+  `FacetPoint`). `examples/ex17.rs` ports SNES ex17 (linear elasticity).
 
 ### Nonlinear solvers (M2)
 
@@ -96,7 +99,7 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ### Testing against PETSc
 
-- `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex12, ex20adj, ex5adj, and ex9adj beside
-  their ports in 700 configurations on 1, 2, and 4 processes; `make compare-cuda` runs ex2 on the GPU beside PETSc's
+- `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex12, ex17, ex20adj, ex5adj, and ex9adj
+  beside their ports in 844 configurations on 1, 2, and 4 processes; `make compare-cuda` runs ex2 on the GPU beside PETSc's
   CUDA build in 108.
 - `scripts/bench.py` times the ports against an optimized PETSc, on the CPU or with `GPU=1`.

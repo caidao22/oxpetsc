@@ -6,8 +6,9 @@ use oxpetsc_core::{Result, bail};
 ///
 /// The rules are the fully symmetric rules with the fewest points, the ones C PETSc uses by
 /// default: Witherden and Vincent's for triangles (doi:10.1016/j.camwa.2015.03.017) and
-/// Jaśkowiec and Sukumar's for tetrahedra (doi:10.1002/nme.6313). A symmetric rule gives the
-/// same points whatever the order of a cell's vertices.
+/// Jaśkowiec and Sukumar's for tetrahedra (doi:10.1002/nme.6313), and Gauss-Legendre rules on
+/// segments, for the facets of triangles. A symmetric rule gives the same points whatever the
+/// order of a cell's vertices.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Quadrature {
     dim: usize,
@@ -29,6 +30,13 @@ enum Orbit {
     Halves(f64, f64, f64),
 }
 
+// Gauss-Legendre with 1, 2, and 3 points.
+const SEG_1: &[Orbit] = &[Orbit::Center(2.0)];
+const SEG_3: &[Orbit] = &[Orbit::Pair(1.0, 0.7886751345948129, 0.2113248654051871)];
+const SEG_5: &[Orbit] = &[
+    Orbit::Center(0.8888888888888888),
+    Orbit::Pair(0.5555555555555556, 0.8872983346207417, 0.1127016653792583),
+];
 const TRI_1: &[Orbit] = &[Orbit::Center(2.0)];
 const TRI_2: &[Orbit] = &[Orbit::Pair(
     0.6666666666666666,
@@ -56,8 +64,8 @@ const TET_4: &[Orbit] = &[
 ];
 
 impl Quadrature {
-    /// The symmetric rule on the simplex of dimension `dim` (2 or 3) that integrates polynomials
-    /// of total degree `degree` exactly.
+    /// The symmetric rule on the simplex of dimension `dim` (1, 2, or 3) that integrates
+    /// polynomials of total degree `degree` exactly.
     ///
     /// # Errors
     ///
@@ -65,6 +73,9 @@ impl Quadrature {
     #[track_caller]
     pub fn simplex(dim: usize, degree: usize) -> Result<Quadrature> {
         let orbits = match (dim, degree) {
+            (1, 0 | 1) => SEG_1,
+            (1, 2 | 3) => SEG_3,
+            (1, 4 | 5) => SEG_5,
             (2, 0 | 1) => TRI_1,
             (2, 2) => TRI_2,
             (2, 3 | 4) => TRI_4,
@@ -144,6 +155,28 @@ impl Quadrature {
     pub fn weights(&self) -> &[f64] {
         &self.weights
     }
+
+    /// This rule of a facet placed on the facet of a simplex one dimension higher that is
+    /// opposite vertex `skip`: barycentric coordinate `skip` is zero. The weights stay the
+    /// facet's.
+    pub(crate) fn on_facet(&self, skip: usize) -> Quadrature {
+        let n = self.dim + 1;
+        let mut bary = Vec::with_capacity(self.len() * (n + 1));
+        for q in 0..self.len() {
+            let l = self.barycentric(q);
+            bary.extend((0..=n).map(|i| match i.cmp(&skip) {
+                std::cmp::Ordering::Less => l[i],
+                std::cmp::Ordering::Equal => 0.0,
+                std::cmp::Ordering::Greater => l[i - 1],
+            }));
+        }
+        Quadrature {
+            dim: self.dim + 1,
+            degree: self.degree,
+            bary,
+            weights: self.weights.clone(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -158,7 +191,7 @@ mod tests {
 
     #[test]
     fn rules_are_exact_to_their_degree() {
-        for dim in [2, 3] {
+        for dim in [1, 2, 3] {
             for degree in 0..=4 {
                 let q = Quadrature::simplex(dim, degree).unwrap();
                 let sum: f64 = q.weights().iter().sum();
@@ -197,5 +230,8 @@ mod tests {
         assert_eq!(Quadrature::simplex(3, 2).unwrap().len(), 4);
         assert_eq!(Quadrature::simplex(3, 4).unwrap().len(), 14);
         assert!(Quadrature::simplex(2, 5).is_err());
+        // A facet rule on the facet opposite vertex 1 has x_1 = 0.
+        let f = Quadrature::simplex(1, 3).unwrap().on_facet(1);
+        assert!((0..f.len()).all(|q| f.barycentric(q)[1] == 0.0 && f.dim() == 2));
     }
 }

@@ -1,10 +1,11 @@
 //! Checks finite elements on a distributed mesh: AD Jacobians against AD products and colored
-//! finite differences, and a solve. Prints norms that must not depend on the number of
+//! finite differences, and a solve, with constraints on the whole boundary or on some components
+//! and boundary terms. Prints norms that must not depend on the number of
 //! processes. Run it with any number of processes.
 
 use oxpetsc::{
-    Env, FdColoring, FeModel, FeResidual, Integrands, Mesh, NonlinearProblem, NormType, QuadPoint,
-    Result, Scalar, Snes, SpaceBuilder,
+    Env, FacetPoint, FdColoring, FeModel, FeResidual, Integrands, Mesh, NonlinearProblem, NormType,
+    QuadPoint, Result, Scalar, Snes, SpaceBuilder,
 };
 
 /// `C` coupled components: f0 = u_c^3 + u_0 u_c + sin(x . 1), f1 = (1 + u_c^2) grad u_c +
@@ -24,15 +25,39 @@ impl<const C: usize, const D: usize> FeModel<C, D> for Nonlinear {
     fn dirichlet<S: Scalar>(&self, _group: &str, x: &[S; D]) -> [S; C] {
         std::array::from_fn(|c| x[0] + S::from_f64(c as f64))
     }
+    // f0 = u_c^2 n_0 + x . n, f1 = u_c n.
+    fn boundary<S: Scalar>(
+        &self,
+        _group: &str,
+        p: &FacetPoint<S, C, D>,
+        r: &mut Integrands<S, C, D>,
+    ) {
+        let xn = (0..D).fold(S::zero(), |a, d| a + p.x[d] * p.n[d]);
+        for c in 0..C {
+            r.f0[c] = p.u[c] * p.u[c] * p.n[0] + xn;
+            r.f1[c] = p.n.map(|n| p.u[c] * n);
+        }
+    }
 }
 
-/// Returns the norms of F(u), J a, and the solution for one space.
-fn check<const C: usize, const D: usize>(mesh: &Mesh, degree: usize) -> Result<[f64; 3]> {
-    let space = SpaceBuilder::new(mesh)
-        .degree(degree)
-        .components(C)
-        .dirichlet_boundary()
-        .build()?;
+/// Returns the norms of F(u), J a, and the solution for one space: constrained on the whole
+/// boundary, or for the box, on some components of two sides with boundary terms on two.
+fn check<const C: usize, const D: usize>(
+    mesh: &Mesh,
+    degree: usize,
+    box_sides: bool,
+) -> Result<[f64; 3]> {
+    let builder = SpaceBuilder::new(mesh).degree(degree).components(C);
+    let space = if box_sides {
+        builder
+            .dirichlet_components("left", &[0])
+            .dirichlet_components("bottom", &[C - 1])
+            .natural("right")
+            .natural("bottom")
+    } else {
+        builder.dirichlet_boundary()
+    }
+    .build()?;
     let mut p: FeResidual<f64, _, C, D> = FeResidual::new(&space, &Nonlinear)?;
     let wave = |x: &[f64], s: f64| -> Vec<f64> {
         (0..C)
@@ -78,12 +103,14 @@ fn main() -> Result<()> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../oxpetsc-dm/meshes");
     let square = Mesh::read_gmsh(world, format!("{dir}/square-4.1-bin.msh"))?.distribute()?;
     let cube = Mesh::read_gmsh(world, format!("{dir}/cube-2.2-ascii.msh"))?.distribute()?;
+    let sides = Mesh::read_gmsh(world, format!("{dir}/box.msh"))?.distribute()?;
     let mut norms = Vec::new();
     for degree in [1, 2] {
-        norms.extend(check::<1, 2>(&square, degree)?);
-        norms.extend(check::<2, 2>(&square, degree)?);
-        norms.extend(check::<1, 3>(&cube, degree)?);
-        norms.extend(check::<3, 3>(&cube, degree)?);
+        norms.extend(check::<1, 2>(&square, degree, false)?);
+        norms.extend(check::<2, 2>(&square, degree, false)?);
+        norms.extend(check::<1, 3>(&cube, degree, false)?);
+        norms.extend(check::<3, 3>(&cube, degree, false)?);
+        norms.extend(check::<2, 2>(&sides, degree, true)?);
     }
     if world.rank() == 0 {
         let norms: Vec<String> = norms.iter().map(|n| format!("{n:.15e}")).collect();

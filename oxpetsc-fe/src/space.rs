@@ -11,11 +11,28 @@ use std::sync::Arc;
 /// The name [`FeModel::dirichlet`](crate::FeModel::dirichlet) gets for the whole boundary.
 pub const BOUNDARY: &str = "boundary";
 
-/// What a Dirichlet condition constrains.
+/// Where a Dirichlet condition applies.
 #[derive(Clone, Debug)]
-enum Constraint {
+enum Where {
     Group(String),
     Boundary,
+}
+
+/// A Dirichlet condition: where, and which components (all if `None`).
+#[derive(Clone, Debug)]
+struct Constraint {
+    at: Where,
+    components: Option<Vec<usize>>,
+}
+
+/// A boundary facet with natural terms: its cell, the vertex it is opposite, its group, the
+/// factor from reference to physical facet measure, and the outward unit normal.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Facet {
+    pub(crate) skip: usize,
+    pub(crate) group: usize,
+    pub(crate) scale: f64,
+    pub(crate) normal: [f64; 3],
 }
 
 /// Builds a [`Space`].
@@ -26,6 +43,7 @@ pub struct SpaceBuilder<'m> {
     components: usize,
     quadrature: Option<usize>,
     constraints: Vec<Constraint>,
+    natural: Vec<String>,
 }
 
 impl<'m> SpaceBuilder<'m> {
@@ -37,6 +55,7 @@ impl<'m> SpaceBuilder<'m> {
             components: 1,
             quadrature: None,
             constraints: Vec::new(),
+            natural: Vec::new(),
         }
     }
 
@@ -59,17 +78,40 @@ impl<'m> SpaceBuilder<'m> {
         self
     }
 
-    /// Constrains the nodes of the mesh group `name` to Dirichlet values. A node in several
-    /// constrained groups takes the first.
+    /// Constrains every component at the nodes of the mesh group `name` to Dirichlet values. A
+    /// component constrained by several groups takes the first.
     pub fn dirichlet(mut self, name: &str) -> Self {
-        self.constraints.push(Constraint::Group(name.to_owned()));
+        self.constraints.push(Constraint {
+            at: Where::Group(name.to_owned()),
+            components: None,
+        });
         self
     }
 
-    /// Constrains the nodes on the boundary of the mesh, the facets of one cell, under the name
-    /// [`BOUNDARY`].
+    /// Constrains the given components at the nodes of the mesh group `name`, such as the normal
+    /// displacement on a symmetry plane.
+    pub fn dirichlet_components(mut self, name: &str, components: &[usize]) -> Self {
+        self.constraints.push(Constraint {
+            at: Where::Group(name.to_owned()),
+            components: Some(components.to_vec()),
+        });
+        self
+    }
+
+    /// Constrains every component at the nodes on the boundary of the mesh, the facets of one
+    /// cell, under the name [`BOUNDARY`].
     pub fn dirichlet_boundary(mut self) -> Self {
-        self.constraints.push(Constraint::Boundary);
+        self.constraints.push(Constraint {
+            at: Where::Boundary,
+            components: None,
+        });
+        self
+    }
+
+    /// Adds the natural boundary terms of [`FeModel::boundary`](crate::FeModel::boundary) on the
+    /// facets of the mesh group `name`.
+    pub fn natural(mut self, name: &str) -> Self {
+        self.natural.push(name.to_owned());
         self
     }
 
@@ -79,7 +121,8 @@ impl<'m> SpaceBuilder<'m> {
     ///
     /// - `Unsupported` for degrees other than 1 and 2, meshes that are not 2-D or 3-D, and
     ///   quadrature degrees above 4.
-    /// - `ArgWrong` if there are no components or a constrained group does not exist.
+    /// - `ArgWrong` if there are no components, a group does not exist, a constrained component
+    ///   is out of range, or a natural group does not hold facets.
     /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn build(self) -> Result<Space<'m>> {
@@ -128,21 +171,25 @@ impl<'m> SpaceBuilder<'m> {
             }
         }
 
-        // Constrained nodes, with the index of their constraint.
-        let mut group_of = vec![u16::MAX; nnodes];
-        let mut mark = |entity: &[u32], g: u16| {
-            for &v in entity {
-                if group_of[v as usize] == u16::MAX {
-                    group_of[v as usize] = g;
+        // The constraint of each node's components, by index.
+        let nc = self.components;
+        let mut group_of = vec![u16::MAX; nnodes * nc];
+        let mut comps = vec![false; nc];
+        let mut mark = |entity: &[u32], g: u16, comps: &[bool]| {
+            let mut set = |n: usize| {
+                for (k, _) in comps.iter().enumerate().filter(|(_, c)| **c) {
+                    if group_of[n * nc + k] == u16::MAX {
+                        group_of[n * nc + k] = g;
+                    }
                 }
+            };
+            for &v in entity {
+                set(v as usize);
             }
             for (k, &a) in entity.iter().enumerate() {
                 for &b in &entity[k + 1..] {
                     if let Some(&e) = edges.get(&key(a as LocalIndex, b as LocalIndex)) {
-                        let n = nvert + e as usize;
-                        if group_of[n] == u16::MAX {
-                            group_of[n] = g;
-                        }
+                        set(nvert + e as usize);
                     }
                 }
             }
@@ -150,8 +197,17 @@ impl<'m> SpaceBuilder<'m> {
         let mut names = Vec::new();
         for (g, constraint) in self.constraints.iter().enumerate() {
             let g = g as u16;
-            match constraint {
-                Constraint::Group(name) => {
+            comps.fill(constraint.components.is_none());
+            for &k in constraint.components.iter().flatten() {
+                ensure!(
+                    k < nc,
+                    ArgWrong,
+                    "component {k} of a space with {nc} components"
+                );
+                comps[k] = true;
+            }
+            match &constraint.at {
+                Where::Group(name) => {
                     let Some(group) = mesh.group(name) else {
                         bail!(ArgWrong, "the mesh has no group named {name:?}")
                     };
@@ -159,17 +215,17 @@ impl<'m> SpaceBuilder<'m> {
                         for &c in group.members() {
                             let v: Vec<u32> =
                                 mesh.cell(c as usize).iter().map(|&i| i as u32).collect();
-                            mark(&v, g);
+                            mark(&v, g, &comps);
                         }
                     } else {
                         for s in group.simplices() {
                             let v: Vec<u32> = s.iter().map(|&i| i as u32).collect();
-                            mark(&v, g);
+                            mark(&v, g, &comps);
                         }
                     }
                     names.push(name.clone());
                 }
-                Constraint::Boundary => {
+                Where::Boundary => {
                     let mut count: HashMap<Vec<u32>, u32> = HashMap::new();
                     for c in 0..ncells {
                         let v = mesh.cell(c);
@@ -189,7 +245,7 @@ impl<'m> SpaceBuilder<'m> {
                         .collect();
                     facets.sort_unstable();
                     for f in &facets {
-                        mark(f, g);
+                        mark(f, g, &comps);
                     }
                     names.push(BOUNDARY.to_owned());
                 }
@@ -212,24 +268,26 @@ impl<'m> SpaceBuilder<'m> {
         };
         let rank = mesh.comm().rank();
 
-        // Owned free nodes first, in node order; nodes no cell uses get no slot.
+        // Owned free values first, node by node; nodes no cell uses get no slots.
         let mut used = vec![false; nnodes];
         for &n in &cell_nodes {
             used[n as usize] = true;
         }
-        let (mut slots, mut constrained) = (vec![UNUSED; nnodes], Vec::new());
+        let (mut slots, mut constrained) = (vec![UNUSED; nnodes * nc], Vec::new());
         let mut free = 0;
         for n in (0..nnodes).filter(|&n| used[n] && owner(n) == rank) {
-            if group_of[n] == u16::MAX {
-                slots[n] = free;
-                free += 1;
-            } else {
-                slots[n] = -1 - constrained.len() as i64;
-                constrained.push((n as u32, group_of[n]));
+            for k in 0..nc {
+                let i = n * nc + k;
+                if group_of[i] == u16::MAX {
+                    slots[i] = free;
+                    free += 1;
+                } else {
+                    slots[i] = -1 - constrained.len() as i64;
+                    constrained.push((n as u32, k as u16, group_of[i]));
+                }
             }
         }
-        let nc = self.components;
-        let layout = Layout::from_local(mesh.comm(), free as usize * nc)?;
+        let layout = Layout::from_local(mesh.comm(), free as usize)?;
 
         // Other nodes ask their owners for their global numbers, or their constraints.
         let key = |n: usize| -> [GlobalIndex; 2] {
@@ -246,39 +304,40 @@ impl<'m> SpaceBuilder<'m> {
         }
         let mut ghosts = Vec::new();
         if mesh.comm().size() > 1 {
-            let node_start = layout.start() / nc as GlobalIndex;
+            let start = layout.start();
             let owned_edges: HashMap<(GlobalIndex, GlobalIndex), usize> = edge_of
                 .iter()
                 .enumerate()
                 .map(|(e, &(a, b))| ((gid(a), gid(b)), nvert + e))
                 .filter(|&(_, n)| owner(n) == rank)
                 .collect();
-            let answers = ask_owners(mesh, &asks, key, |k: [GlobalIndex; 2]| {
+            // Per component: the global number, or -1 - g for constraint g.
+            let answers = ask_owners(mesh, &asks, nc, key, |k: [GlobalIndex; 2], out| {
                 let n = if k[1] < 0 {
                     (k[0] - mesh.vertex_layout().start()) as usize
                 } else {
                     owned_edges[&(k[0], k[1])]
                 };
-                match slots[n] {
-                    s @ 0.. => node_start + s,
-                    s => -1 - constrained[(-1 - s) as usize].1 as GlobalIndex,
-                }
+                out.extend(slots[n * nc..(n + 1) * nc].iter().map(|&s| match s {
+                    0.. => start + s,
+                    s => -1 - constrained[(-1 - s) as usize].2 as GlobalIndex,
+                }));
             })?;
-            for (n, a) in asks.values().flatten().zip(answers) {
+            let values = asks
+                .values()
+                .flatten()
+                .flat_map(|&n| (0..nc).map(move |k| (n, k)));
+            for ((n, k), a) in values.zip(answers) {
                 if a >= 0 {
-                    slots[*n] = free + ghosts.len() as i64;
+                    slots[n * nc + k] = free + ghosts.len() as i64;
                     ghosts.push(a);
                 } else {
-                    slots[*n] = -1 - constrained.len() as i64;
-                    constrained.push((*n as u32, (-1 - a) as u16));
+                    slots[n * nc + k] = -1 - constrained.len() as i64;
+                    constrained.push((n as u32, k as u16, (-1 - a) as u16));
                 }
             }
         }
-        let leaves: Vec<GlobalIndex> = ghosts
-            .iter()
-            .flat_map(|&g| (0..nc as GlobalIndex).map(move |k| g * nc as GlobalIndex + k))
-            .collect();
-        let sf = Arc::new(Sf::from_global_indices(&layout, &leaves)?);
+        let sf = Arc::new(Sf::from_global_indices(&layout, &ghosts)?);
 
         // Per cell: det J, then J^{-T} row by row.
         let stride = 1 + dim * dim;
@@ -314,6 +373,11 @@ impl<'m> SpaceBuilder<'m> {
                 }
             }
         }
+        let (facet_ptr, facets) = self.natural_facets(&geometry)?;
+        let facet_quad = Quadrature::simplex(dim - 1, quad.degree())?;
+        let facet_tabs = (0..nv)
+            .map(|skip| Tabulation::lagrange(self.degree, &facet_quad.on_facet(skip)))
+            .collect();
         Ok(Space {
             mesh,
             degree: self.degree,
@@ -330,19 +394,91 @@ impl<'m> SpaceBuilder<'m> {
             ghosts,
             sf,
             geometry,
+            natural: self.natural,
+            facet_quad,
+            facet_tabs,
+            facet_ptr,
+            facets,
         })
+    }
+
+    /// The facets of the natural groups on this process's cells, by cell. Each facet belongs to
+    /// one cell, and the processes that have the cell integrate it for the rows they own.
+    #[track_caller]
+    fn natural_facets(&self, geometry: &[f64]) -> Result<(Vec<usize>, Vec<Facet>)> {
+        let mesh = self.mesh;
+        let (dim, ncells) = (mesh.dim(), mesh.num_cells());
+        let mut by_cell: Vec<Vec<Facet>> = vec![Vec::new(); ncells];
+        if !self.natural.is_empty() {
+            let mut cell_of: HashMap<Vec<LocalIndex>, (usize, usize)> = HashMap::new();
+            for c in 0..ncells {
+                let v = mesh.cell(c);
+                for skip in 0..=dim {
+                    let mut f: Vec<LocalIndex> =
+                        (0..=dim).filter(|&i| i != skip).map(|i| v[i]).collect();
+                    f.sort_unstable();
+                    cell_of.insert(f, (c, skip));
+                }
+            }
+            let factorial = [1.0, 1.0, 2.0][dim - 1];
+            for (g, name) in self.natural.iter().enumerate() {
+                let group = match mesh.group(name) {
+                    Some(group) if group.dim() + 1 == dim => group,
+                    Some(_) => bail!(ArgWrong, "the natural group {name:?} does not hold facets"),
+                    None => bail!(ArgWrong, "the mesh has no group named {name:?}"),
+                };
+                for s in group.simplices() {
+                    let mut f = s.to_vec();
+                    f.sort_unstable();
+                    let Some(&(c, skip)) = cell_of.get(&f) else {
+                        continue;
+                    };
+                    // The outward normal is -grad lambda_skip = -J^{-T} grad_ref lambda_skip.
+                    let jit = &geometry[c * (1 + dim * dim) + 1..][..dim * dim];
+                    let mut normal = [0.0; 3];
+                    for d in 0..dim {
+                        normal[d] = -(0..dim)
+                            .map(|k| {
+                                let gref = if skip == 0 {
+                                    -1.0
+                                } else {
+                                    f64::from(k + 1 == skip)
+                                };
+                                jit[d * dim + k] * gref
+                            })
+                            .sum::<f64>();
+                    }
+                    let len = normal.iter().map(|x| x * x).sum::<f64>().sqrt();
+                    normal.iter_mut().for_each(|x| *x /= len);
+                    by_cell[c].push(Facet {
+                        skip,
+                        group: g,
+                        scale: mesh.simplex_measure(s) * factorial,
+                        normal,
+                    });
+                }
+            }
+        }
+        let mut ptr = vec![0];
+        let mut facets = Vec::new();
+        for list in by_cell {
+            facets.extend(list);
+            ptr.push(facets.len());
+        }
+        Ok((ptr, facets))
     }
 }
 
 const UNUSED: i64 = i64::MIN;
 
-/// Sends the keys of the nodes in `asks` to their owners, which reply with `answer`, and returns
-/// the replies in the order of `asks`. Collective.
+/// Sends the keys of the nodes in `asks` to their owners, which reply with `per` values each
+/// from `answer`, and returns the replies in the order of `asks`. Collective.
 fn ask_owners(
     mesh: &Mesh,
     asks: &BTreeMap<usize, Vec<usize>>,
+    per: usize,
     key: impl Fn(usize) -> [GlobalIndex; 2],
-    answer: impl Fn([GlobalIndex; 2]) -> GlobalIndex,
+    answer: impl Fn([GlobalIndex; 2], &mut Vec<GlobalIndex>),
 ) -> Result<Vec<GlobalIndex>> {
     let comm = mesh.comm();
     let mut counts = vec![0_u64; comm.size()];
@@ -363,11 +499,14 @@ fn ask_owners(
         .iter()
         .zip(asked)
         .map(|(&(r, _), keys)| {
-            let a = keys.chunks_exact(2).map(|k| answer([k[0], k[1]])).collect();
+            let mut a = Vec::with_capacity(keys.len() / 2 * per);
+            for k in keys.chunks_exact(2) {
+                answer([k[0], k[1]], &mut a);
+            }
             (r, a)
         })
         .collect();
-    let back: Vec<(usize, usize)> = asks.iter().map(|(&r, n)| (r, n.len())).collect();
+    let back: Vec<(usize, usize)> = asks.iter().map(|(&r, n)| (r, n.len() * per)).collect();
     Ok(comm
         .exchange(replies, &back)?
         .wait()?
@@ -381,8 +520,8 @@ fn ask_owners(
 /// element geometry of the cell loop.
 ///
 /// The nodes are the vertices, and for P2 also the edge midpoints. Each node has one value per
-/// component. Constrained nodes are left out of the global vector, so a symmetric problem stays
-/// symmetric; their values come from the model.
+/// component. Constrained values are left out of the global vector, so a symmetric problem stays
+/// symmetric; they come from the model. Facets of natural groups carry boundary terms.
 ///
 /// On a distributed mesh, a node belongs to the owner of its vertex, or for an edge, of its vertex
 /// with the lower global number. Each process holds the nodes of its cells, ghost cells
@@ -396,18 +535,24 @@ pub struct Space<'m> {
     pub(crate) tab: Tabulation,
     pub(crate) cell_nodes: Vec<u32>,
     node_coords: Vec<f64>,
-    // Per node: the free node index, -1 - k for constrained node k, or UNUSED.
+    // Per node and component: the free value, -1 - k for constrained value k, or UNUSED.
     pub(crate) slots: Vec<i64>,
     // Constrained nodes and the index of their constraint.
-    pub(crate) constrained: Vec<(u32, u16)>,
+    pub(crate) constrained: Vec<(u32, u16, u16)>,
     names: Vec<String>,
     layout: Arc<Layout>,
-    // Owned free nodes have slots 0..owned_free, and ghost free nodes the slots after, whose
+    // Owned free values have slots 0..owned_free, and ghost free values the slots after, whose
     // global numbers are in ghosts.
     pub(crate) owned_free: usize,
     ghosts: Vec<GlobalIndex>,
     sf: Arc<Sf>,
     pub(crate) geometry: Vec<f64>,
+    natural: Vec<String>,
+    pub(crate) facet_quad: Quadrature,
+    // Per facet of a cell, the basis at the facet rule's points.
+    pub(crate) facet_tabs: Vec<Tabulation>,
+    pub(crate) facet_ptr: Vec<usize>,
+    pub(crate) facets: Vec<Facet>,
 }
 
 impl<'m> Space<'m> {
@@ -448,7 +593,7 @@ impl<'m> Space<'m> {
 
     /// The number of nodes on this process, constrained or not, ghost nodes included.
     pub fn num_nodes(&self) -> usize {
-        self.slots.len()
+        self.slots.len() / self.components
     }
 
     /// The nodes of each cell.
@@ -474,9 +619,14 @@ impl<'m> Space<'m> {
         &self.names
     }
 
-    /// The number of constrained nodes.
+    /// The number of constrained values on this process, ghosts included.
     pub fn num_constrained(&self) -> usize {
         self.constrained.len()
+    }
+
+    /// The names of the groups with natural boundary terms, in the order given.
+    pub fn natural_names(&self) -> &[String] {
+        &self.natural
     }
 
     /// Sets the free values of `u` to `f` at the nodes, `components` values per node: the
@@ -499,11 +649,12 @@ impl<'m> Space<'m> {
         );
         let u = u.cpu_mut()?;
         let nc = self.components;
-        for (n, &s) in self.slots.iter().enumerate() {
-            if (0..self.owned_free as i64).contains(&s) {
+        let owned = 0..self.owned_free as i64;
+        for (n, slots) in self.slots.chunks_exact(nc).enumerate() {
+            if slots.iter().any(|s| owned.contains(s)) {
                 let v = f(self.node_position(n));
-                for c in 0..nc {
-                    u[s as usize * nc + c] = T::from_f64(v[c]);
+                for (k, &s) in slots.iter().enumerate().filter(|(_, s)| owned.contains(s)) {
+                    u[s as usize] = T::from_f64(v[k]);
                 }
             }
         }
@@ -513,13 +664,13 @@ impl<'m> Space<'m> {
     /// Sets `local` to the free values on this process: the values of `u`, then the ghost values
     /// from their owners. Collective.
     pub(crate) fn ghosted<T: Scalar>(&self, u: &[T], local: &mut Vec<T>) -> Result<()> {
-        let n = self.owned_free * self.components;
-        local.resize(n + self.ghosts.len() * self.components, T::zero());
+        let n = self.owned_free;
+        local.resize(n + self.ghosts.len(), T::zero());
         local[..n].copy_from_slice(u);
         self.sf.bcast(u, &mut local[n..])
     }
 
-    /// The global numbers of the ghost free nodes, in slot order.
+    /// The global numbers of the ghost free values, in slot order.
     pub(crate) fn ghosts(&self) -> &[GlobalIndex] {
         &self.ghosts
     }

@@ -14,6 +14,20 @@ pub struct QuadPoint<S, const C: usize, const D: usize> {
     pub x: [S; D],
 }
 
+/// The solution at a quadrature point of a boundary facet, as [`FeModel::boundary`] sees it.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct FacetPoint<S, const C: usize, const D: usize> {
+    /// The components of the solution.
+    pub u: [S; C],
+    /// The gradient of each component: `grad[c][d]` is the derivative of `u[c]` along `x_d`.
+    pub grad: [[S; D]; C],
+    /// The position.
+    pub x: [S; D],
+    /// The outward unit normal.
+    pub n: [S; D],
+}
+
 /// The integrands at a quadrature point: the residual is the sum over cells of the integral of
 /// `f0 . v + f1 : grad v` for every test function `v`.
 #[derive(Clone, Copy, Debug)]
@@ -47,7 +61,8 @@ impl<S: Scalar, const C: usize, const D: usize> Default for Integrands<S, C, D> 
 ///
 /// Every derivative comes from dual numbers at the quadrature points, so there is no `g0` to
 /// `g3`. Dirichlet values on the groups a [`Space`](crate::Space) constrains come from
-/// [`FeModel::dirichlet`].
+/// [`FeModel::dirichlet`], and natural boundary terms on the groups it names from
+/// [`FeModel::boundary`].
 ///
 /// # Examples
 ///
@@ -77,6 +92,18 @@ pub trait FeModel<const C: usize, const D: usize> {
     fn dirichlet<S: Scalar>(&self, group: &str, x: &[S; D]) -> [S; C] {
         let _ = (group, x);
         [S::zero(); C]
+    }
+
+    /// Fills the integrands of the natural boundary group `group` at the facet point `p`: the
+    /// boundary integral of `f0 . v + f1 : grad v`, such as `f0 = -t` for a traction `t`. `r`
+    /// is zero on entry. Nothing by default.
+    fn boundary<S: Scalar>(
+        &self,
+        group: &str,
+        p: &FacetPoint<S, C, D>,
+        r: &mut Integrands<S, C, D>,
+    ) {
+        let _ = (group, p, r);
     }
 
     /// The floating-point operations of one call of [`FeModel::eval`], for `-log_view`.
