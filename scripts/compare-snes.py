@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares oxpetsc's nonlinear examples with PETSc's src/snes/tutorials over solver configurations.
 
-Usage: compare-snes.py (ex19|ex14|ex78)
+Usage: compare-snes.py (ex19|ex14|ex78|ex12)
 
 Needs PETSC_DIR and PETSC_ARCH. Builds the C example in target/petsc-ref, outside PETSC_DIR.
 Both runs print the SNES monitor, the line search monitor, and the converged reasons. A
@@ -65,13 +65,48 @@ EX78 = [
     "-pc_type none -ksp_type cg | -snes_jacobian ad_product | -snes_mf",
     "-pc_type jacobi | -snes_jacobian fd",
 ]
-# C's ex19 uses finite differences with coloring, and ex14 and ex78 an exact Jacobian like AD.
+# ex12 on unstructured meshes. The degrees of freedom are numbered differently from DMPlex's, so
+# the solvers are ones whose iterations do not depend on the numbering. Long CG runs drift apart
+# by roundoff, so they run on the coarse meshes only. "-run_type test" prints the discretization
+# error and residuals at the exact solution, compared like function norms. C's 4-Laplacian
+# ("nonlinear") has a singular Jacobian at the zero initial guess, so it runs in test mode only.
+EX12_ANY = [
+    "-pc_type lu",
+    "-pc_type lu -variable_coefficient analytic",
+    "-pc_type lu -variable_coefficient ball",
+    "-run_type test",
+    "-run_type test -variable_coefficient analytic",
+    "-run_type test -variable_coefficient nonlinear",
+    "-run_type test -variable_coefficient ball",
+]
+EX12_COARSE = [
+    "-ksp_type cg -pc_type jacobi",
+    "-ksp_type cg -pc_type jacobi -variable_coefficient analytic",
+    "-ksp_type cg -pc_type jacobi -variable_coefficient ball",
+]
+MESHES = Path(__file__).resolve().parent.parent / "oxpetsc-dm" / "meshes"
+
+
+def ex12_meshes(names):
+    return [f"-dm_plex_filename {MESHES}/{m}.msh -petscspace_degree {k}"
+            for m in names for k in [1, 2]]
+
+
+# The fine meshes come from the .geo files: gmsh -2 square.geo -clscale 0.2 -format msh41 -bin -o
+# square-fine.msh, and gmsh -3 cube.geo -clscale 0.4 ... -o cube-fine.msh.
+COARSE = ex12_meshes(["square-4.1-ascii", "cube-4.1-ascii"])
+EX12 = [(COARSE + ex12_meshes(["square-fine", "cube-fine"]), EX12_ANY), (COARSE, EX12_COARSE)]
+# C's ex19 uses finite differences with coloring, and ex14, ex78, and ex12 an exact Jacobian like
+# AD. Each example: configurations, grids, oxpetsc's default options, C's options, processes.
 EXAMPLES = {
-    "ex19": (EX19, ["", "-da_refine 2", "-da_grid_x 20 -da_grid_y 11"], "-snes_jacobian fd"),
-    "ex14": (EX14, ["", "-da_refine 1", "-da_grid_x 9 -da_grid_y 7 -da_grid_z 6"], ""),
-    "ex78": (EX78, ["-da_refine 3", "-n 7 -da_refine 2"], ""),
+    "ex19": (EX19, ["", "-da_refine 2", "-da_grid_x 20 -da_grid_y 11"], "-snes_jacobian fd", "",
+             [1, 2, 4]),
+    "ex14": (EX14, ["", "-da_refine 1", "-da_grid_x 9 -da_grid_y 7 -da_grid_z 6"], "", "",
+             [1, 2, 4]),
+    "ex78": (EX78, ["-da_refine 3", "-n 7 -da_refine 2"], "", "", [1, 2, 4]),
+    # Meshes are not distributed yet (M4 step 3).
+    "ex12": (EX12, None, "", "-dm_plex_boundary_label marker -quiet", [1]),
 }
-PROCS = [1, 2, 4]
 
 NUMBER = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?")
 
@@ -81,8 +116,12 @@ def parse(out):
     norms, lines = [], []
     for line in out.splitlines():
         m = re.match(r"\s*\d+ SNES Function norm (\S+)", line)
+        t = re.match(r"(Linear )?L_2 (Error|Residual): ([-+.\de]+)$", line.strip())
         if m:
             norms.append(float(m.group(1)))
+        elif t:
+            lines.append(line.split(":")[0])
+            norms.append(float(t.group(3)))
         elif "Line search:" in line:
             lines.append(NUMBER.sub("#", line.strip()))
         elif line.strip():
@@ -95,7 +134,7 @@ def parse(out):
 
 def main():
     example = sys.argv[1] if len(sys.argv) > 1 else "ex19"
-    configs, grids, ox_default = EXAMPLES[example]
+    configs, grids, ox_default, c_default, procs = EXAMPLES[example]
     petsc_dir, arch = os.environ["PETSC_DIR"], os.environ["PETSC_ARCH"]
     root = Path(__file__).resolve().parent.parent
     out = root / "target" / "petsc-ref"
@@ -119,32 +158,36 @@ def main():
     failures = 0
     print(example)
     print(f"{'np':<3} {'grid':<28} {'options':<52} {'its':>4} {'max rel diff':>12} result")
-    for np in PROCS:
-        for grid in grids:
-            for cfg in configs:
-                common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
-                if "|" not in cfg:
-                    ox_only = ox_default
-                options = f"{grid} {common} {MONITOR}"
-                c_norms, c_lines = parse(run(out / example, np, f"{options} {c_only}"))
-                o_norms, o_lines = parse(run(ox, np, f"{options} {ox_only}"))
-                ok = c_lines == o_lines and len(c_norms) == len(o_norms) and c_norms
-                worst = 0.0
-                if ok:
-                    previous = [0.0] + c_norms[:-1]
-                    for a, b, p in zip(c_norms, o_norms, previous):
-                        d = abs(a - b)
-                        worst = max(worst, d / max(abs(a), 1e-300))
-                        tol = RTOL * abs(a) + SNES_RTOL * c_norms[0]
-                        ok = ok and d <= tol + (JAC_RTOL * p if "|" in cfg else 0.0)
-                failures += not ok
-                its = len(c_norms) - 1
-                print(f"{np:<3} {grid or '(default)':<28} {cfg or '(default)':<52} {its:>4} "
-                      f"{worst:>12.2e} {'ok' if ok else 'MISMATCH'}")
-                if not ok and os.environ.get("VERBOSE"):
-                    for a, b in zip(c_lines, o_lines):
-                        if a != b:
-                            print(f"    C:  {a}\n    ox: {b}")
+    # Configurations are a list, or blocks of (grids, configurations).
+    blocks = configs if isinstance(configs[0], tuple) else [(grids, configs)]
+    cases = [(g, c) for gs, cs in blocks for g in gs for c in cs]
+    for np in procs:
+        for grid, cfg in cases:
+            common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
+            if "|" not in cfg:
+                ox_only = ox_default
+            options = f"{grid} {common} {MONITOR}"
+            c_norms, c_lines = parse(run(out / example, np, f"{options} {c_only} {c_default}"))
+            o_norms, o_lines = parse(run(ox, np, f"{options} {ox_only}"))
+            ok = c_lines == o_lines and len(c_norms) == len(o_norms) and c_norms
+            worst = 0.0
+            if ok:
+                previous = [0.0] + c_norms[:-1]
+                for a, b, p in zip(c_norms, o_norms, previous):
+                    d = abs(a - b)
+                    worst = max(worst, d / max(abs(a), 1e-300))
+                    tol = RTOL * abs(a) + SNES_RTOL * c_norms[0]
+                    ok = ok and d <= tol + (JAC_RTOL * p if "|" in cfg else 0.0)
+            failures += not ok
+            its = len(c_norms) - 1
+            label = re.sub(r"-dm_plex_filename \S*/|-4\.1-ascii|\.msh", "", grid)
+            label = label.replace("-petscspace_degree ", "P")
+            print(f"{np:<3} {label or '(default)':<28} {cfg or '(default)':<52} {its:>4} "
+                  f"{worst:>12.2e} {'ok' if ok else 'MISMATCH'}")
+            if not ok and os.environ.get("VERBOSE"):
+                for a, b in zip(c_lines, o_lines):
+                    if a != b:
+                        print(f"    C:  {a}\n    ox: {b}")
     sys.exit(1 if failures else 0)
 
 

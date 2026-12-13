@@ -2,10 +2,12 @@
 //! differentiation, and Newton's method. Run it with any number of processes.
 
 use oxpetsc::{
-    AdJacobian, AdProduct, Boundary, CsrMat, Da, DaBuilder, Device, Env, FdColoring, FdStep,
-    GhostedView, GlobalIndex, Jacobian, MemSpace, Patch, PointFunction, Result, Scalar, Snes,
-    SnesConvergedReason, Stencil, Vector,
+    AdJacobian, Boundary, CsrMat, Da, DaBuilder, Device, Env, GhostedView, GlobalIndex,
+    GridResidual, Layout, MemSpace, NonlinearProblem, Options, Patch, PointFunction, Result,
+    Scalar, Snes, SnesConvergedReason, Stencil, Vector,
 };
+use std::cell::RefCell;
+use std::sync::Arc;
 
 /// The value at point `p`, wrapped into the grid, and degree of freedom `c`.
 fn value(p: [GlobalIndex; 3], c: usize) -> f64 {
@@ -136,6 +138,33 @@ fn check_grid(
     Ok(())
 }
 
+/// The Bratu problem with its exact Jacobian.
+struct ExactBratu<'a> {
+    da: &'a Da,
+    bratu: &'a Bratu,
+    local: RefCell<Vec<f64>>,
+    matrix: CsrMat<f64>,
+}
+
+impl NonlinearProblem<f64> for ExactBratu<'_> {
+    fn layout(&self) -> &Arc<Layout> {
+        self.da.layout()
+    }
+
+    fn residual(&self, x: &Vector<f64>, f: &mut Vector<f64>) -> Result<()> {
+        self.da
+            .eval_points(self.bratu, x, f, &mut self.local.borrow_mut())
+    }
+
+    fn matrix(&self) -> Option<&CsrMat<f64>> {
+        Some(&self.matrix)
+    }
+
+    fn jacobian(&mut self, x: &Vector<f64>) -> Result<()> {
+        bratu_jacobian(self.da, self.bratu, x, &mut self.matrix)
+    }
+}
+
 fn main() -> Result<()> {
     let env = Env::init()?;
     let world = env.world();
@@ -192,37 +221,29 @@ fn main() -> Result<()> {
     let kinds = ["wp", "ds", "exact", "ad", "mf", "product"];
     for (kind, da) in kinds.iter().flat_map(|k| [(*k, &da), (*k, &separate)]) {
         let mut x = da.global_vector::<f64>();
-        let mut local = da.local_vec();
-        let residual =
-            |x: &Vector<f64>, f: &mut Vector<f64>| da.eval_points(&bratu, x, f, &mut local);
         let mut snes = Snes::new(world);
         snes.set_tolerances(1e-50, 1e-10, 1e-12)?;
-        let info = match kind {
-            "wp" | "ds" => {
-                let mut fd = FdColoring::new(da.create_matrix()?, &da.coloring())?;
-                fd.set_step(if kind == "wp" { FdStep::Wp } else { FdStep::Ds });
-                snes.solve(residual, Jacobian::Coloring(&mut fd), &mut x)?
-            }
-            "exact" => {
-                let mut j = da.create_matrix()?;
-                let mut jacobian =
-                    |x: &Vector<f64>, j: &mut CsrMat<f64>| bratu_jacobian(da, &bratu, x, j);
-                snes.solve(residual, Jacobian::Matrix(&mut j, &mut jacobian), &mut x)?
-            }
-            "mf" => snes.solve(residual, Jacobian::MatrixFree, &mut x)?,
-            "product" => {
-                let mut ad = AdProduct::new(da);
-                let mut product = |x: &Vector<f64>, a: &Vector<f64>, y: &mut Vector<f64>| {
-                    ad.apply(&bratu, x, a, y)
-                };
-                snes.solve(residual, Jacobian::Product(&mut product), &mut x)?
-            }
-            _ => {
-                let mut ad = AdJacobian::new(da);
-                let mut j = da.create_matrix()?;
-                let mut jacobian = |x: &Vector<f64>, j: &mut CsrMat<f64>| ad.compute(&bratu, x, j);
-                snes.solve(residual, Jacobian::Matrix(&mut j, &mut jacobian), &mut x)?
-            }
+        let options = Options::new();
+        options.parse_str(match kind {
+            "wp" | "ds" => "-snes_jacobian fd",
+            "mf" => "-snes_mf",
+            "product" => "-snes_jacobian ad_product",
+            _ => "",
+        });
+        if kind == "ds" {
+            options.parse_str("-mat_fd_type ds");
+        }
+        snes.set_from_options(&options)?;
+        let info = if kind == "exact" {
+            let mut problem = ExactBratu {
+                da,
+                bratu: &bratu,
+                local: RefCell::new(da.local_vec()),
+                matrix: da.create_matrix()?,
+            };
+            snes.solve(&mut problem, &mut x)?
+        } else {
+            snes.solve(&mut GridResidual::new(da, &bratu)?, &mut x)?
         };
         assert_eq!(
             info.reason,

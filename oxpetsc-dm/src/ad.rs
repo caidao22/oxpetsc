@@ -328,7 +328,7 @@ impl<T: RealScalar> Pass<'_, T> {
 }
 
 /// Computes exact Jacobian-vector products `y = J(x) a` of a [`PointFunction`] by automatic
-/// differentiation, for matrix-free Newton methods (`Jacobian::Product` of oxpetsc-snes).
+/// differentiation, for matrix-free Newton methods (`-snes_jacobian ad_product` with [`GridResidual`](crate::GridResidual)).
 ///
 /// The function runs once on [`Dual`] numbers with value `x` and derivative `a`, so a product
 /// costs about two function evaluations and one ghost update. Unlike differences of the

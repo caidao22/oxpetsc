@@ -3,9 +3,11 @@
 use crate::model::{Cost, Model, Params, Part, Terms};
 use oxpetsc_core::{Dual, RealScalar, ReduceOp, Result, Scalar, log_event};
 use oxpetsc_dm::{AdJacobian, AdProduct, Da, Patch, PointFunction, Region};
-use oxpetsc_mat::{CsrMat, FdColoring, Transposer};
-use oxpetsc_snes::{Jacobian, JacobianSource, Snes, SnesInfo};
-use oxpetsc_vec::Vector;
+use oxpetsc_mat::{CsrMat, Transposer};
+use oxpetsc_snes::{NonlinearProblem, Snes, SnesInfo};
+use oxpetsc_vec::{Layout, Vector};
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 /// What a point function computes from the model's terms.
 #[derive(Clone, Copy, Debug)]
@@ -171,7 +173,6 @@ pub(crate) struct Problem<'a, T: RealScalar, M, const D: usize> {
     ad: AdJacobian<'a, T>,
     product: AdProduct<'a, T>,
     jac: CsrMat<T>,
-    fd: Option<FdColoring<T>>,
     transposer: Option<Transposer<T>>,
     second: Option<SecondWork<'a, T>>,
     // Function evaluations, for statistics.
@@ -189,7 +190,6 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Problem<'a, T, M, D> {
             ad: AdJacobian::new(da),
             product: AdProduct::new(da),
             jac: da.create_matrix()?,
-            fd: None,
             transposer: None,
             second: None,
             evaluations: 0,
@@ -667,32 +667,60 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> Problem<'a, T, M, D> {
         kind: Kind<'_, T>,
         x: &mut Vector<T>,
     ) -> Result<SnesInfo> {
-        let f = self.point(t, kind);
-        let (da, local) = (self.da, &mut self.local);
-        let evaluations = &mut self.evaluations;
-        let residual = |x: &Vector<T>, out: &mut Vector<T>| {
-            *evaluations += 1;
-            da.eval_points(&f, x, out, local)
+        let evaluations = Cell::new(self.evaluations);
+        let mut stage = Stage::<_, _, D> {
+            da: self.da,
+            f: self.point(t, kind),
+            local: RefCell::new(&mut self.local),
+            evaluations: &evaluations,
+            ad: &mut self.ad,
+            product: RefCell::new(&mut self.product),
+            jac: &mut self.jac,
         };
-        match snes.jacobian_source() {
-            JacobianSource::Ad => {
-                let ad = &mut self.ad;
-                let mut compute = |x: &Vector<T>, j: &mut CsrMat<T>| ad.compute(&f, x, j);
-                snes.solve(residual, Jacobian::Matrix(&mut self.jac, &mut compute), x)
-            }
-            JacobianSource::Fd => {
-                if self.fd.is_none() {
-                    self.fd = Some(FdColoring::new(da.create_matrix()?, &da.coloring())?);
-                }
-                let fd = self.fd.as_mut().expect("created above");
-                snes.solve(residual, Jacobian::Coloring(fd), x)
-            }
-            JacobianSource::AdProduct => {
-                let ad = &mut self.product;
-                let mut product =
-                    |x: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>| ad.apply(&f, x, a, y);
-                snes.solve(residual, Jacobian::Product(&mut product), x)
-            }
-        }
+        let info = snes.solve(&mut stage, x);
+        self.evaluations = evaluations.get();
+        info
+    }
+}
+
+/// An implicit stage as a nonlinear problem.
+/// The stage fills the problem's own matrix, which the tangent and adjoint sweeps use too.
+struct Stage<'p, 'a, 'v, M, T: RealScalar, const D: usize> {
+    da: &'a Da,
+    f: PointFn<'a, 'v, M, T>,
+    local: RefCell<&'p mut Vec<T>>,
+    evaluations: &'p Cell<usize>,
+    ad: &'p mut AdJacobian<'a, T>,
+    product: RefCell<&'p mut AdProduct<'a, T>>,
+    jac: &'p mut CsrMat<T>,
+}
+
+impl<M: Model<D>, T: RealScalar, const D: usize> NonlinearProblem<T>
+    for Stage<'_, '_, '_, M, T, D>
+{
+    fn layout(&self) -> &Arc<Layout> {
+        self.da.layout()
+    }
+
+    fn residual(&self, x: &Vector<T>, out: &mut Vector<T>) -> Result<()> {
+        self.evaluations.set(self.evaluations.get() + 1);
+        self.da
+            .eval_points(&self.f, x, out, &mut self.local.borrow_mut())
+    }
+
+    fn matrix(&self) -> Option<&CsrMat<T>> {
+        Some(self.jac)
+    }
+
+    fn jacobian(&mut self, x: &Vector<T>) -> Result<()> {
+        self.ad.compute(&self.f, x, self.jac)
+    }
+
+    fn coloring(&self) -> Option<Vec<u32>> {
+        Some(self.da.coloring())
+    }
+
+    fn product(&self, x: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        self.product.borrow_mut().apply(&self.f, x, a, y)
     }
 }

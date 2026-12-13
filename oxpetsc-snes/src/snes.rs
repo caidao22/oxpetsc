@@ -2,12 +2,12 @@
 
 use crate::linesearch::{LineSearch, LineSearchReason, Problem, Vectors};
 use crate::mffd::{Mffd, MffdParams, Residual};
+use crate::problem::NonlinearProblem;
 use oxpetsc_core::{Comm, Options, RealScalar, Result, Scalar, bail, cfmt, ensure, log_event};
-use oxpetsc_dm::{AdJacobian, AdProduct, Da, PointFunction};
 use oxpetsc_ksp::{Ksp, PcType};
 use oxpetsc_mat::{CsrMat, FdColoring, FdStep, Operator};
 use oxpetsc_vec::{Layout, NormType, Vector};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::sync::Arc;
 
 /// Why a nonlinear solve stopped.
@@ -81,47 +81,28 @@ pub struct SnesInfo {
     pub function_evaluations: usize,
 }
 
-/// A function that fills the values of a matrix with the Jacobian at a point.
-pub type JacobianFn<'a, T> = dyn FnMut(&Vector<T>, &mut CsrMat<T>) -> Result<()> + 'a;
-
-/// A function that sets `y = J(x) a`, called as `product(x, a, y)`, for example with `AdProduct`
-/// of oxpetsc-dm.
-pub type ProductFn<'a, T> = dyn FnMut(&Vector<T>, &Vector<T>, &mut Vector<T>) -> Result<()> + 'a;
-
-/// How [`Snes::solve`] gets the Jacobian.
-pub enum Jacobian<'a, T: Scalar> {
-    /// The function fills the values of the matrix with the Jacobian at the given point. The
-    /// matrix also builds the preconditioner.
-    Matrix(&'a mut CsrMat<T>, &'a mut JacobianFn<'a, T>),
+/// How the Newton loop gets the Jacobian.
+enum Mode<'a, T: Scalar> {
+    /// The problem fills its matrix, which also builds the preconditioner.
+    Matrix,
     /// Finite differences of the residual, with columns grouped by a coloring.
     Coloring(&'a mut FdColoring<T>),
-    /// No matrix: Jacobian-vector products by finite differences of the residual, as with
-    /// `-snes_mf`. The preconditioner type defaults to none.
+    /// Products by finite differences of the residual.
     MatrixFree,
-    /// No matrix: Jacobian-vector products from the function, with no differencing step. The
-    /// preconditioner type defaults to none.
-    Product(&'a mut ProductFn<'a, T>),
+    /// The problem's products.
+    Product,
 }
 
-impl<T: Scalar> std::fmt::Debug for Jacobian<'_, T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Jacobian::Matrix(..) => f.write_str("Jacobian::Matrix"),
-            Jacobian::Coloring(..) => f.write_str("Jacobian::Coloring"),
-            Jacobian::MatrixFree => f.write_str("Jacobian::MatrixFree"),
-            Jacobian::Product(..) => f.write_str("Jacobian::Product"),
-        }
-    }
-}
-
-/// How [`Snes::solve_grid`] forms derivatives of a function given point by point.
+/// Which of a [`NonlinearProblem`]'s derivatives [`Snes::solve`] uses (`-snes_jacobian`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JacobianSource {
-    /// The exact Jacobian matrix, by automatic differentiation.
+    /// The problem's Jacobian matrix, exact by automatic differentiation on grids. Without a
+    /// matrix, products by finite differences of the residual, as with `-snes_mf`.
     Ad,
-    /// The Jacobian matrix by finite differences with a coloring.
+    /// The Jacobian matrix by finite differences with the problem's coloring.
     Fd,
-    /// No matrix: exact Jacobian-vector products by automatic differentiation.
+    /// No matrix: the problem's Jacobian-vector products, exact by automatic differentiation on
+    /// grids.
     AdProduct,
 }
 
@@ -139,43 +120,51 @@ oxpetsc_core::option_choices!(JacobianSource {
 /// cubic interpolation.
 ///
 /// The Jacobian can be matrix-free (PETSc's `MatMFFD`): products `J(x) a` are approximated by
-/// `(F(x + h a) - F(x)) / h`, with the step `h` of PETSc's `wp` or `ds` rule. With
-/// [`Jacobian::MatrixFree`] or `-snes_mf` no matrix is formed. With `-snes_mf_operator` the
-/// Jacobian matrix only builds the preconditioner.
+/// `(F(x + h a) - F(x)) / h`, with the step `h` of PETSc's `wp` or `ds` rule. With `-snes_mf`,
+/// or for a problem without a matrix, no matrix is formed. With `-snes_mf_operator` the Jacobian
+/// matrix only builds the preconditioner.
 ///
 /// # Examples
 ///
 /// Solves `x_i^2 = 2` for every entry, with the Jacobian given as a matrix.
 ///
 /// ```
-/// use oxpetsc_core::Comm;
-/// use oxpetsc_mat::MatBuilder;
-/// use oxpetsc_snes::{Jacobian, Snes};
+/// use oxpetsc_core::{Comm, Result};
+/// use oxpetsc_mat::{CsrMat, MatBuilder};
+/// use oxpetsc_snes::{NonlinearProblem, Snes};
 /// use oxpetsc_vec::{Layout, Vector};
+/// use std::sync::Arc;
 ///
-/// # fn main() -> oxpetsc_core::Result<()> {
+/// struct Squares(CsrMat<f64>);
+/// impl NonlinearProblem<f64> for Squares {
+///     fn layout(&self) -> &Arc<Layout> {
+///         self.0.rows()
+///     }
+///     fn residual(&self, x: &Vector<f64>, f: &mut Vector<f64>) -> Result<()> {
+///         for (fi, xi) in f.as_mut_slice().iter_mut().zip(x.as_slice()) {
+///             *fi = xi * xi - 2.0;
+///         }
+///         Ok(())
+///     }
+///     fn matrix(&self) -> Option<&CsrMat<f64>> {
+///         Some(&self.0)
+///     }
+///     fn jacobian(&mut self, x: &Vector<f64>) -> Result<()> {
+///         let d = x.as_slice().iter().map(|xi| 2.0 * xi).collect();
+///         self.0.set_diagonal(&Vector::from_vec(x.layout(), d)?)
+///     }
+/// }
+///
+/// # fn main() -> Result<()> {
 /// let comm = Comm::serial();
 /// let layout = Layout::from_global(&comm, 3)?;
 /// let mut j = MatBuilder::square(&layout);
 /// for i in 0..3 {
 ///     j.insert(i, i, 0.0)?;
 /// }
-/// let mut j = j.assemble()?;
-///
-/// let mut residual = |x: &Vector<f64>, f: &mut Vector<f64>| {
-///     for (fi, xi) in f.as_mut_slice().iter_mut().zip(x.as_slice()) {
-///         *fi = xi * xi - 2.0;
-///     }
-///     Ok(())
-/// };
-/// let mut jacobian = |x: &Vector<f64>, j: &mut oxpetsc_mat::CsrMat<f64>| {
-///     let d = x.as_slice().iter().map(|xi| 2.0 * xi).collect();
-///     j.set_diagonal(&Vector::from_vec(x.layout(), d)?)
-/// };
 /// let mut x = Vector::new(&layout);
 /// x.set(1.0);
-/// let mut snes = Snes::new(&comm);
-/// let info = snes.solve(&mut residual, Jacobian::Matrix(&mut j, &mut jacobian), &mut x)?;
+/// let info = Snes::new(&comm).solve(&mut Squares(j.assemble()?), &mut x)?;
 /// assert!(info.reason.converged());
 /// assert!((x.as_slice()[0] - 2.0_f64.sqrt()).abs() < 1e-10);
 /// # Ok(())
@@ -203,6 +192,8 @@ pub struct Snes<T: Scalar> {
     mf_operator: bool,
     mffd: MffdParams,
     jacobian: JacobianSource,
+    // The finite-difference Jacobian, kept while the problem's pattern stays.
+    fd: Option<FdColoring<T>>,
     // f, y, w, g: the function, the Newton step, and the line search's trial point and function.
     // For matrix-free products also u, F(u), and the perturbed point.
     work: Vec<Vector<T>>,
@@ -239,6 +230,7 @@ impl<T: Scalar> Snes<T> {
                 umin: 1e-6,
             },
             jacobian: JacobianSource::Ad,
+            fd: None,
             work: Vec::new(),
         }
     }
@@ -297,13 +289,13 @@ impl<T: Scalar> Snes<T> {
         self
     }
 
-    /// Chooses how [`Snes::solve_grid`] forms derivatives (`-snes_jacobian`).
+    /// Chooses which of the problem's derivatives [`Snes::solve`] uses (`-snes_jacobian`).
     pub fn set_jacobian_source(&mut self, source: JacobianSource) -> &mut Self {
         self.jacobian = source;
         self
     }
 
-    /// How [`Snes::solve_grid`] forms derivatives.
+    /// Which of the problem's derivatives [`Snes::solve`] uses.
     pub fn jacobian_source(&self) -> JacobianSource {
         self.jacobian
     }
@@ -368,7 +360,7 @@ impl<T: Scalar> Snes<T> {
         )?;
         let mf = "matrix-free Jacobian products and no Jacobian matrix";
         self.mf = o.read("snes_mf", self.mf, mf)?;
-        let jac = "derivatives of a function given point by point";
+        let jac = "which derivatives of the problem Newton's method uses";
         self.jacobian = o.read("snes_jacobian", self.jacobian, jac)?;
         let step = "step rule of the matrix-free products";
         self.mffd.step = o.read("mat_mffd_type", self.mffd.step, step)?;
@@ -392,35 +384,45 @@ impl<T: Scalar> Snes<T> {
         self.ksp.set_from_options(options)
     }
 
-    /// Solves `F(x) = 0`, starting from the given `x`. Collective.
+    /// Solves `F(x) = 0` for `problem`, starting from the given `x`. Collective.
     ///
-    /// `residual` computes `F(x)`. The linear solver uses the Jacobian matrix both as the
-    /// operator and to build the preconditioner.
+    /// `-snes_jacobian` chooses the problem's derivatives: its Jacobian matrix (the default),
+    /// finite differences with its coloring, or its Jacobian-vector products. The matrix also
+    /// builds the preconditioner. `-snes_mf` replaces the Jacobian by products by finite
+    /// differences of the residual, and `-snes_mf_operator` does so for the operator only.
     ///
     /// # Errors
     ///
-    /// - `Incompatible` if `x` and the Jacobian matrix do not share a square layout.
-    /// - `ArgWrong` if `-snes_mf_operator` is set without a Jacobian matrix, or the Jacobian is
-    ///   matrix-free and the preconditioner needs a matrix.
+    /// - `Incompatible` if `x` does not have the problem's layout, or the problem's matrix does
+    ///   not share it as a square layout.
+    /// - `ArgWrong` if `-snes_jacobian fd` is set and the problem has no matrix or coloring,
+    ///   `-snes_mf_operator` is set without a Jacobian matrix, or the Jacobian is matrix-free and
+    ///   the preconditioner needs a matrix.
     /// - `NotConverged` if the solve does not converge and
     ///   [`Snes::set_error_if_not_converged`] is set.
-    /// - Errors that `residual` and the Jacobian function return.
+    /// - Errors of the problem.
     /// - Errors of [`Ksp::solve`], other than `NotConverged`.
     /// - `Comm` if the communication library fails.
     #[track_caller]
-    pub fn solve<F>(
+    pub fn solve<P: NonlinearProblem<T> + ?Sized>(
         &mut self,
-        mut residual: F,
-        mut jacobian: Jacobian<'_, T>,
+        problem: &mut P,
         x: &mut Vector<T>,
-    ) -> Result<SnesInfo>
-    where
-        F: FnMut(&Vector<T>, &mut Vector<T>) -> Result<()>,
-    {
-        let mat = match &jacobian {
-            Jacobian::Matrix(m, _) => Some(&**m),
-            Jacobian::Coloring(c) => Some(c.matrix()),
-            Jacobian::MatrixFree | Jacobian::Product(..) => None,
+    ) -> Result<SnesInfo> {
+        ensure!(
+            x.layout().same(problem.layout()),
+            Incompatible,
+            "x does not have the problem's layout"
+        );
+        let source = self.jacobian;
+        let pure_mf = self.mf && !self.mf_operator;
+        if source != JacobianSource::AdProduct && !pure_mf {
+            problem.create_matrix()?;
+        }
+        let mat = match source {
+            JacobianSource::AdProduct => None,
+            _ if pure_mf => None,
+            _ => problem.matrix(),
         };
         if let Some(mat) = mat {
             ensure!(
@@ -429,16 +431,50 @@ impl<T: Scalar> Snes<T> {
                 "x and the Jacobian matrix need the same square layout"
             );
         }
+        let key = |m: &CsrMat<T>| (m.diag_block().pattern_id(), m.offd_block().pattern_id());
+        let mut fd = self.fd.take();
+        if source == JacobianSource::Fd && !pure_mf {
+            let Some(mat) = mat else {
+                bail!(ArgWrong, "-snes_jacobian fd needs the problem's matrix")
+            };
+            if fd.as_ref().is_none_or(|f| key(f.matrix()) != key(mat)) {
+                let Some(colors) = problem.coloring() else {
+                    bail!(ArgWrong, "-snes_jacobian fd needs the problem's coloring")
+                };
+                fd = Some(FdColoring::new(mat.clone(), &colors)?);
+            }
+        }
+        let has_matrix = mat.is_some();
+        let mut mode = match (source, &mut fd) {
+            (JacobianSource::AdProduct, _) => Mode::Product,
+            (JacobianSource::Fd, Some(fd)) if !pure_mf => Mode::Coloring(fd),
+            (JacobianSource::Ad, _) if has_matrix => Mode::Matrix,
+            _ => Mode::MatrixFree,
+        };
+        let result = self.solve_with(problem, &mut mode, x);
+        self.fd = fd;
+        result
+    }
+
+    /// Solves `F(x) = 0` for the problem with the Jacobian of `mode`, starting from `x`.
+    #[track_caller]
+    fn solve_with<P: NonlinearProblem<T> + ?Sized>(
+        &mut self,
+        problem: &mut P,
+        mode: &mut Mode<'_, T>,
+        x: &mut Vector<T>,
+    ) -> Result<SnesInfo> {
+        let has_matrix = matches!(mode, Mode::Matrix | Mode::Coloring(_));
         ensure!(
-            !(self.mf_operator && mat.is_none()),
+            !self.mf_operator || has_matrix,
             ArgWrong,
             "-snes_mf_operator needs a Jacobian matrix to build the preconditioner"
         );
-        let mf = self.mf || self.mf_operator || mat.is_none();
+        let mf = self.mf || self.mf_operator || !has_matrix;
         let pure_mf = mf && !self.mf_operator;
         self.ksp
             .set_default_pc_type(pure_mf.then_some(PcType::None))?;
-        if let Jacobian::Coloring(fd) = &mut jacobian {
+        if let Mode::Coloring(fd) = mode {
             if let Some(step) = self.fd_step {
                 fd.set_step(step);
             }
@@ -459,13 +495,7 @@ impl<T: Scalar> Snes<T> {
         }
         let mut work = std::mem::take(&mut self.work);
         let nfuncs = Cell::new(0_usize);
-        let mut func = |x: &Vector<T>, f: &mut Vector<T>| {
-            nfuncs.set(nfuncs.get() + 1);
-            let _e = log_event!("SNESFunctionEval");
-            residual(x, f)
-        };
-        let func = Residual::new(&mut func);
-        let result = self.newton(&func, &nfuncs, &mut jacobian, (mf, pure_mf), x, &mut work);
+        let result = self.newton(problem, &nfuncs, mode, (mf, pure_mf), x, &mut work);
         self.work = work;
         let info = result?;
         if self.print_reason && self.comm.rank() == 0 {
@@ -495,90 +525,12 @@ impl<T: Scalar> Snes<T> {
     }
 }
 
-impl<T: RealScalar> Snes<T> {
-    /// Solves `F(x) = 0` for a function given point by point on `da`, starting from the given
-    /// `x`. Collective.
-    ///
-    /// The solver derives the Jacobian from `fun` as `-snes_jacobian` chooses: exactly by
-    /// automatic differentiation (the default), by finite differences with a coloring, or as
-    /// matrix-free products by automatic differentiation. `-snes_mf` and `-snes_mf_operator`
-    /// work as in [`Snes::solve`].
-    ///
-    /// # Examples
-    ///
-    /// Solves `x_i^2 = 2` at every point of a grid.
-    ///
-    /// ```
-    /// use oxpetsc_core::{Comm, Scalar};
-    /// use oxpetsc_dm::{DaBuilder, Patch, PointFunction};
-    /// use oxpetsc_snes::Snes;
-    ///
-    /// struct F;
-    /// impl PointFunction<1> for F {
-    ///     fn eval<S: Scalar>(&self, x: &Patch<S, 1>) -> [S; 1] {
-    ///         let [u] = x[0];
-    ///         [u * u - S::from_f64(2.0)]
-    ///     }
-    /// }
-    ///
-    /// # fn main() -> oxpetsc_core::Result<()> {
-    /// let da = DaBuilder::new_1d(&Comm::serial(), 3).build()?;
-    /// let mut x = da.global_vector::<f64>();
-    /// x.set(1.0);
-    /// let info = Snes::new(da.comm()).solve_grid(&da, &F, &mut x)?;
-    /// assert!(info.reason.converged());
-    /// assert!((x.as_slice()[0] - 2.0_f64.sqrt()).abs() < 1e-10);
-    /// # Ok(())
-    /// # }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// - `Incompatible` if `x` does not belong to `da` or `D` is not its number of degrees of
-    ///   freedom.
-    /// - Errors of [`Snes::solve`].
-    #[track_caller]
-    pub fn solve_grid<F: PointFunction<D>, const D: usize>(
-        &mut self,
-        da: &Da,
-        fun: &F,
-        x: &mut Vector<T>,
-    ) -> Result<SnesInfo> {
-        ensure!(
-            D == da.dof() && x.layout().same(da.layout()),
-            Incompatible,
-            "x and a function with {D} values per point need the grid's layout and {} values",
-            da.dof()
-        );
-        let mut local = da.local_vec();
-        let residual = |x: &Vector<T>, f: &mut Vector<T>| da.eval_points(fun, x, f, &mut local);
-        match self.jacobian {
-            JacobianSource::Ad => {
-                let mut ad = AdJacobian::new(da);
-                let mut j = da.create_matrix()?;
-                let mut compute = |x: &Vector<T>, j: &mut CsrMat<T>| ad.compute(fun, x, j);
-                self.solve(residual, Jacobian::Matrix(&mut j, &mut compute), x)
-            }
-            JacobianSource::Fd => {
-                let mut fd = FdColoring::new(da.create_matrix()?, &da.coloring())?;
-                self.solve(residual, Jacobian::Coloring(&mut fd), x)
-            }
-            JacobianSource::AdProduct => {
-                let mut ad = AdProduct::new(da);
-                let mut product =
-                    |x: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>| ad.apply(fun, x, a, y);
-                self.solve(residual, Jacobian::Product(&mut product), x)
-            }
-        }
-    }
-}
-
 impl<T: Scalar> Snes<T> {
-    fn newton(
+    fn newton<P: NonlinearProblem<T> + ?Sized>(
         &mut self,
-        func: &Residual<'_, T>,
+        problem: &mut P,
         nfuncs: &Cell<usize>,
-        jacobian: &mut Jacobian<'_, T>,
+        mode: &mut Mode<'_, T>,
         (mf, pure_mf): (bool, bool),
         x: &mut Vector<T>,
         work: &mut [Vector<T>],
@@ -586,7 +538,7 @@ impl<T: Scalar> Snes<T> {
         let [f, y, w, g, mf_work @ ..] = work else {
             unreachable!("solve() creates the work vectors")
         };
-        func.call(x, f)?;
+        eval(&*problem, nfuncs, x, f)?;
         let mut fnorm = f.norm(NormType::Two)?.to_f64();
         let mut test = ConvergenceTest {
             rtol: self.rtol,
@@ -605,24 +557,30 @@ impl<T: Scalar> Snes<T> {
         while reason.is_none() {
             let _e = log_event!("SNESJacobianEval");
             if !pure_mf {
-                match jacobian {
-                    Jacobian::Matrix(mat, compute) => compute(x, mat)?,
-                    Jacobian::Coloring(fd) => {
-                        let mut f_of = |a: &Vector<T>, b: &mut Vector<T>| func.call(a, b);
+                match mode {
+                    Mode::Matrix => problem.jacobian(x)?,
+                    Mode::Coloring(fd) => {
+                        let mut f_of =
+                            |a: &Vector<T>, b: &mut Vector<T>| eval(&*problem, nfuncs, a, b);
                         fd.compute(&mut f_of, x, f)?
                     }
-                    Jacobian::MatrixFree | Jacobian::Product(..) => {
+                    Mode::MatrixFree | Mode::Product => {
                         unreachable!("solve() makes a missing matrix pure_mf")
                     }
                 }
             }
-            let (pmat, product) = match &mut *jacobian {
-                Jacobian::Matrix(mat, _) => (Some(&**mat), None),
-                Jacobian::Coloring(fd) => (Some(fd.matrix()), None),
-                Jacobian::MatrixFree => (None, None),
-                Jacobian::Product(p) => (None, Some(p)),
+            // The rest of the iteration only reads the problem.
+            let p = &*problem;
+            let mut call = |a: &Vector<T>, b: &mut Vector<T>| eval(p, nfuncs, a, b);
+            let func = Residual::new(&mut call);
+            let func = &func;
+            let pmat = match &*mode {
+                _ if pure_mf => None,
+                Mode::Matrix => p.matrix(),
+                Mode::Coloring(fd) => Some(fd.matrix()),
+                Mode::MatrixFree | Mode::Product => None,
             };
-            let pmat = if pure_mf { None } else { pmat };
+            let product = matches!(mode, Mode::Product);
             // Matrix-free operators linearize around copies of x and F(x), which stay fixed while
             // the line search moves x.
             let (mffd, linear);
@@ -632,11 +590,8 @@ impl<T: Scalar> Snes<T> {
                         unreachable!("solve() creates three more work vectors for mf")
                     };
                     u.copy_from(x)?;
-                    if let Some(product) = product {
-                        linear = Linearized {
-                            product: RefCell::new(&mut **product),
-                            u,
-                        };
+                    if product {
+                        linear = Linearized { problem: p, u };
                         &linear
                     } else {
                         fu.copy_from(f)?;
@@ -783,13 +738,25 @@ impl<T: Scalar> std::fmt::Debug for Snes<T> {
     }
 }
 
-/// The operator `a -> J(u) a` of a [`ProductFn`].
-struct Linearized<'a, 'p, T: Scalar> {
-    product: RefCell<&'a mut ProductFn<'p, T>>,
+/// `y = F(x)` for the problem, counted and logged.
+fn eval<T: Scalar, P: NonlinearProblem<T> + ?Sized>(
+    problem: &P,
+    nfuncs: &Cell<usize>,
+    x: &Vector<T>,
+    f: &mut Vector<T>,
+) -> Result<()> {
+    nfuncs.set(nfuncs.get() + 1);
+    let _e = log_event!("SNESFunctionEval");
+    problem.residual(x, f)
+}
+
+/// The operator `a -> J(u) a` of the problem's products.
+struct Linearized<'a, P: ?Sized, T: Scalar> {
+    problem: &'a P,
     u: &'a Vector<T>,
 }
 
-impl<T: Scalar> Operator<T> for Linearized<'_, '_, T> {
+impl<T: Scalar, P: NonlinearProblem<T> + ?Sized> Operator<T> for Linearized<'_, P, T> {
     fn rows(&self) -> &Arc<Layout> {
         self.u.layout()
     }
@@ -804,6 +771,6 @@ impl<T: Scalar> Operator<T> for Linearized<'_, '_, T> {
             Incompatible,
             "the vectors do not have the layout of the Jacobian"
         );
-        (self.product.borrow_mut())(self.u, a, y)
+        self.problem.product(self.u, a, y)
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "oxpetsc-dm"
-description = "oxpetsc structured grids"
+description = "oxpetsc structured grids and unstructured meshes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,12 +9,13 @@ publish.workspace = true
 
 [features]
 default = ["mpi"]
-mpi = ["oxpetsc-core/mpi", "oxpetsc-vec/mpi", "oxpetsc-mat/mpi"]
+mpi = ["oxpetsc-core/mpi", "oxpetsc-vec/mpi", "oxpetsc-mat/mpi", "oxpetsc-snes/mpi"]
 
 [dependencies]
 oxpetsc-core.workspace = true
 oxpetsc-vec.workspace = true
 oxpetsc-mat.workspace = true
+oxpetsc-snes.workspace = true
 
 [lints]
 workspace = true

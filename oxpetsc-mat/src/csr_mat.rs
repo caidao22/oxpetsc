@@ -23,7 +23,7 @@ pub enum InsertMode {
 /// with the columns the process owns, and the off-diagonal block, with the other columns
 /// compressed. A matrix product sends the needed entries of `x` while the diagonal block is
 /// multiplied.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct CsrMat<T: Scalar> {
     rows: Arc<Layout>,
     cols: Arc<Layout>,
@@ -37,6 +37,25 @@ pub struct CsrMat<T: Scalar> {
     state: u64,
     #[cfg(feature = "cuda")]
     device: crate::cuda::DeviceCopy<T>,
+}
+
+// By hand, so that a clone gets its own identifier: solvers key preconditioners on it.
+impl<T: Scalar> Clone for CsrMat<T> {
+    fn clone(&self) -> Self {
+        CsrMat {
+            rows: self.rows.clone(),
+            cols: self.cols.clone(),
+            diag: self.diag.clone(),
+            offd: self.offd.clone(),
+            offd_groups: self.offd_groups.clone(),
+            garray: self.garray.clone(),
+            sf: self.sf.clone(),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            state: 0,
+            #[cfg(feature = "cuda")]
+            device: Default::default(),
+        }
+    }
 }
 
 impl<T: Scalar> CsrMat<T> {

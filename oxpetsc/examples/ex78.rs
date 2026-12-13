@@ -9,7 +9,9 @@
 //!
 //!   mpiexec -n 2 ex78 -da_refine 3 -pc_type jacobi -snes_monitor
 
-use oxpetsc::{Boundary, DaBuilder, Env, GlobalIndex, Patch, PointFunction, Result, Scalar, Snes};
+use oxpetsc::{
+    Boundary, DaBuilder, Env, GlobalIndex, GridResidual, Patch, PointFunction, Result, Scalar, Snes,
+};
 use std::f64::consts::PI;
 
 /// `f_i = (u_{i-1} - 2 u_i + u_{i+1}) / h^2 - sin(2 pi i h)`.
@@ -41,6 +43,6 @@ fn main() -> Result<()> {
     snes.set_from_options(options)?;
 
     let mut x = da.global_vector();
-    snes.solve_grid(&da, &fun, &mut x)?;
+    snes.solve(&mut GridResidual::new(&da, &fun)?, &mut x)?;
     env.finalize()
 }

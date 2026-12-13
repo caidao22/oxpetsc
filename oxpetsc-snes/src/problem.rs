@@ -1,0 +1,79 @@
+//! What a nonlinear solver needs from a problem.
+
+use oxpetsc_core::{Result, Scalar, bail};
+use oxpetsc_mat::CsrMat;
+use oxpetsc_vec::{Layout, Vector};
+use std::sync::Arc;
+
+/// A nonlinear problem `F(x) = 0` as [`Snes::solve`](crate::Snes::solve) sees it: the residual
+/// and the ways it offers to get the Jacobian.
+///
+/// Discretizations bind their models to this trait: `GridResidual` in oxpetsc-dm for functions
+/// given point by point on a grid, and `FeResidual` in oxpetsc-fe for finite element models,
+/// with every derivative from automatic differentiation. A hand-written problem implements the
+/// residual and whichever derivatives it has; `-snes_jacobian` chooses among them.
+///
+/// The problem owns its Jacobian matrix, so a caller such as a time integrator can use the same
+/// matrix between solves. The solver reads the matrix during the linear solve while it evaluates
+/// the residual, so [`NonlinearProblem::residual`] and [`NonlinearProblem::product`] take
+/// `&self`; keep their work space in a `RefCell`.
+pub trait NonlinearProblem<T: Scalar> {
+    /// The layout of `x` and `F(x)`.
+    fn layout(&self) -> &Arc<Layout>;
+
+    /// Sets `f = F(x)`. Collective.
+    ///
+    /// # Errors
+    ///
+    /// Errors of the problem; they end the solve.
+    fn residual(&self, x: &Vector<T>, f: &mut Vector<T>) -> Result<()>;
+
+    /// Creates the Jacobian matrix, for problems that create it when first needed. The solver
+    /// calls it before [`NonlinearProblem::matrix`] when it uses a matrix. Nothing by default.
+    /// Collective.
+    ///
+    /// # Errors
+    ///
+    /// Errors of creating the matrix.
+    fn create_matrix(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// The Jacobian matrix, which [`NonlinearProblem::jacobian`] fills, or `None` if the problem
+    /// has no matrix (the default).
+    fn matrix(&self) -> Option<&CsrMat<T>> {
+        None
+    }
+
+    /// Fills the matrix with the Jacobian at `x` (`-snes_jacobian ad`). Collective.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` by default.
+    fn jacobian(&mut self, x: &Vector<T>) -> Result<()> {
+        let _ = x;
+        bail!(
+            Unsupported,
+            "the problem has no Jacobian matrix; use -snes_jacobian fd or -snes_mf"
+        )
+    }
+
+    /// A coloring of the columns of the matrix for finite differences (`-snes_jacobian fd`),
+    /// one color per local column, or `None`. The solver keeps a matrix of its own for them.
+    fn coloring(&self) -> Option<Vec<u32>> {
+        None
+    }
+
+    /// Sets `y = J(x) a` (`-snes_jacobian ad_product`). Collective.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` by default.
+    fn product(&self, x: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        let _ = (x, a, y);
+        bail!(
+            Unsupported,
+            "the problem has no Jacobian products; use -snes_jacobian ad or -snes_mf"
+        )
+    }
+}

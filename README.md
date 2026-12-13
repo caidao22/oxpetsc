@@ -19,8 +19,8 @@ configuration.
 
 > [!NOTE]
 > oxpetsc is young research software. It covers linear and nonlinear solvers and time
-> integrators with discrete adjoints on structured grids; multigrid and unstructured meshes are
-> not done yet, and the API will change.
+> integrators with discrete adjoints on structured grids; unstructured meshes with finite
+> elements are in progress, multigrid is not done, and the API will change.
 
 ## What you get over C PETSc
 
@@ -215,8 +215,8 @@ flowchart LR
   G1 --> G2["G2 · CUDA backend<br/>vectors, cuSPARSE, Jacobi"]
   G2 --> M3["M3 · time integrators<br/>with discrete adjoints"]
   G2 --> G3["G3 · residuals, AD, and<br/>assembly on the GPU"]
-  M3 --> M4["M4 · GAMG or hypre, MUMPS"]
-  M4 --> M5["M5 · unstructured meshes, TAO"]
+  M3 --> M4["M4 · direct solvers,<br/>unstructured meshes"]
+  M4 --> M5["M5 · TAO, scalable<br/>preconditioner"]
   classDef done fill:#2dd4bf,stroke:#0f766e,color:#0b1020
   classDef next fill:#fbbf24,stroke:#b45309,color:#0b1020
   classDef later fill:#a78bfa,stroke:#6d28d9,color:#0b1020
@@ -234,7 +234,7 @@ User-visible changes are in [`CHANGELOG.md`](CHANGELOG.md).
 ```sh
 make check                                      # formatting, lints, docs, and tests, with and without MPI
 make check-cuda                                 # tests that need a CUDA GPU
-make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, and the TS examples against C PETSc
+make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, and the TS examples against C PETSc
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2 on the GPU against C PETSc's CUDA build
 python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj; GPU=1)
 python3 scripts/readme_figures.py               # the figures in this README, from the bench logs
@@ -253,8 +253,9 @@ shift with unrelated code changes. A program that uses oxpetsc can set the same 
 | `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
 | `oxpetsc-ksp` | Krylov solvers, preconditioners, sparse direct solvers through faer |
 | `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation, unstructured meshes from Gmsh |
-| `oxpetsc-snes` | Newton's method and line searches |
+| `oxpetsc-snes` | Newton's method and line searches, the `NonlinearProblem` trait |
 | `oxpetsc-ts` | time integrators, models, discrete adjoints, checkpoints |
+| `oxpetsc-fe` | quadrature, P1 and P2 Lagrange spaces, finite element models with AD Jacobians |
 | `oxpetsc-mpitest` | programs that check oxpetsc under `mpiexec`, and the tests that run them |
 
 ## History

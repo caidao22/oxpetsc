@@ -8,6 +8,7 @@ members = [
     "oxpetsc-dm",
     "oxpetsc-snes",
     "oxpetsc-ts",
+    "oxpetsc-fe",
     "oxpetsc",
     "oxpetsc-mpitest",
 ]
@@ -28,6 +29,7 @@ oxpetsc-ksp = { path = "oxpetsc-ksp", default-features = false }
 oxpetsc-dm = { path = "oxpetsc-dm", default-features = false }
 oxpetsc-snes = { path = "oxpetsc-snes", default-features = false }
 oxpetsc-ts = { path = "oxpetsc-ts", default-features = false }
+oxpetsc-fe = { path = "oxpetsc-fe", default-features = false }
 mpi-sys = "0.2.4"
 num-complex = "0.4"
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }

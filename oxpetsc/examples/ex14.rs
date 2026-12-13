@@ -12,8 +12,8 @@
 //!   mpiexec -n 4 ex14 -da_refine 2 -snes_monitor
 
 use oxpetsc::{
-    Da, DaBuilder, Env, GlobalIndex, NormType, Patch, PointFunction, Result, Scalar, Snes, Stencil,
-    Vector, cfmt, ensure,
+    Da, DaBuilder, Env, GlobalIndex, GridResidual, NormType, Patch, PointFunction, Result, Scalar,
+    Snes, Stencil, Vector, cfmt, ensure,
 };
 
 /// The residual, scaled by the cell volume.
@@ -79,7 +79,7 @@ fn main() -> Result<()> {
 
     let mut x = da.global_vector();
     initial_guess(&bratu, &da, &mut x)?;
-    let info = snes.solve_grid(&da, &bratu, &mut x)?;
+    let info = snes.solve(&mut GridResidual::new(&da, &bratu)?, &mut x)?;
     let mut f = da.global_vector();
     da.eval_points(&bratu, &x, &mut f, &mut da.local_vec())?;
     let fnorm = f.norm(NormType::Two)?;

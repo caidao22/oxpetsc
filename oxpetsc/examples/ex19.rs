@@ -21,8 +21,8 @@
 //!   mpiexec -n 2 ex19 -da_refine 3 -snes_monitor -ksp_type fgmres
 
 use oxpetsc::{
-    Comm, Da, DaBuilder, Env, GlobalIndex, Options, Patch, PointFunction, RealScalar, Result,
-    Scalar, Snes, Stencil, Vector, cfmt,
+    Comm, Da, DaBuilder, Env, GlobalIndex, GridResidual, Options, Patch, PointFunction, RealScalar,
+    Result, Scalar, Snes, Stencil, Vector, cfmt,
 };
 
 const U: usize = 0;
@@ -184,7 +184,7 @@ fn run<T: RealScalar>(comm: &Comm, options: &Options) -> Result<()> {
     let mut x = da.global_vector();
     initial_guess(&params, &da, &mut x)?;
     let cavity = Cavity::new(&params, &da);
-    let info = snes.solve_grid(&da, &cavity, &mut x)?;
+    let info = snes.solve(&mut GridResidual::new(&da, &cavity)?, &mut x)?;
     if comm.rank() == 0 {
         println!("Number of SNES iterations = {}", info.iterations);
     }

@@ -43,9 +43,10 @@ The crates follow PETSc's package layers. A crate depends only on the crates bel
 | `oxpetsc-mat` | `mat` | operators, sparse and dense matrices, assembly |
 | `oxpetsc-ksp` | `ksp` | Krylov methods and preconditioners |
 | `oxpetsc-snes` | `snes` | nonlinear solvers |
+| `oxpetsc-dm` | `dm` | structured grids and unstructured meshes |
 | `oxpetsc-ts` | `ts` | time integrators and adjoints |
+| `oxpetsc-fe` | `dt`, `PetscFE` | finite element spaces, quadrature, and the cell loop |
 | `oxpetsc-tao` | `tao` | optimization |
-| `oxpetsc-dm` | `dm` | structured and unstructured meshes |
 | `oxpetsc` | | re-exports all of the above |
 
 ## 4. Numeric types
@@ -250,8 +251,8 @@ G1 and G2 come before M3.
   ex19`). The finite-difference Jacobian depends on the last bit of `||x||`, so the norms do not
   agree as closely as in ex2.
 - Matrix-free Newton (MatMFFD): `-snes_mf` forms no matrix and defaults to no preconditioner,
-  `-snes_mf_operator` builds the preconditioner from the Jacobian matrix, and
-  `Jacobian::MatrixFree` asks for the first in code. Both PETSc step rules (`-mat_mffd_type
+  `-snes_mf_operator` builds the preconditioner from the Jacobian matrix, and a problem without
+  a matrix gets the first. Both PETSc step rules (`-mat_mffd_type
   wp|ds`) are implemented. In 27 ex19 configurations all steps equal C's.
 - `ex14.rs` ports SNES ex14, the Bratu problem in 3-D, with its exact Jacobian, finite
   differences with coloring, AD, and matrix-free. Over 90 configurations (three grids, 1, 2, and 4
@@ -371,8 +372,8 @@ G1 and G2 come before M3.
   central differences of the gradients to 1e-9 (CN, RK4, DIRK, and ARKIMEX, with mass and
   integral costs), and `ts-check` repeats it on 1 to 4 processes with equal products. C's
   second-order examples need TAO and hand-written Hessian terms, so there is no C comparison.
-- SNES takes models the same way: `Snes::solve_grid(&da, &f, &mut x)` with `-snes_jacobian
-  ad|fd|ad_product`, default `ad`. ex19, ex14, and ex78 use it.
+- SNES takes models the same way: `Snes::solve(&mut GridResidual::new(&da, &f)?, &mut x)` with
+  `-snes_jacobian ad|fd|ad_product`, default `ad` (decision 13). ex19, ex14, and ex78 use it.
 - Timing (`bench.py ex5adj`, 64x64 for 100 steps and 256x256 for 20, best of 3, 1, 2, and 4
   processes, against `arch-leapfrog-double-opt`): the forward run plus the adjoint takes 0.75
   to 0.97 of C's time with CN, 0.76 to 0.94 with CN storing states only, and 0.67 to 0.97
@@ -419,6 +420,33 @@ G1 and G2 come before M3.
   with vertex and cell fields. The tests read a square and a cube in all four formats and
   check areas, volumes, and boundary measures; `mesh-check` runs on 1 to 4 processes. Finite
   element spaces go into a new crate, `oxpetsc-fe`.
+- Solvers take problems through traits (decision 13). `Snes::solve` takes a
+  `NonlinearProblem`; `GridResidual` binds a `PointFunction` to a `Da` and keeps its matrix and
+  AD work space across solves, and the TS stage solves are a `NonlinearProblem` too. The
+  problem owns its Jacobian matrix, so there is one matrix: TS's stages fill the matrix its
+  tangent and adjoint sweeps use. The solver reads the matrix while the linear solve evaluates
+  the residual (`-snes_mf_operator`), so `residual` and `product` take `&self` and problems keep
+  work space in a `RefCell`. Only `-snes_jacobian fd` has a second matrix, in the solver.
+  `solve_grid` and the `Jacobian` enum are gone. `CsrMat` clones now get their own identifier,
+  as documented: a clone shared the original's, so KSP could keep a preconditioner built from
+  other values.
+- Step 2 of the unstructured meshes: `oxpetsc-fe` has the symmetric quadrature rules C PETSc
+  uses by default (Witherden and Vincent on triangles, Jaśkowiec and Sukumar on tetrahedra, to
+  degree 4), P1 and P2 Lagrange spaces (`SpaceBuilder`: edges derived from cells, Dirichlet
+  nodes on named groups or the whole boundary, removed from the global vector), and
+  `FeResidual`, which binds an `FeModel` (`f0` and `f1` at quadrature points, written once over
+  `Scalar`) to a space. The Jacobian comes from dual numbers over `(u, grad u)` at each point,
+  `C (1 + D)` lanes, assembled as `B^T G B` into the cell matrix; products run the residual on
+  `Dual<T, 1>`; a greedy coloring of the pattern serves `-snes_jacobian fd`. Tests check the AD
+  Jacobian and products against central differences for 1 to 3 coupled components, P1 and P2,
+  in 2-D and 3-D, and convergence rates 2 and 3 for P1 and P2.
+- `ex12.rs` ports SNES ex12 with Dirichlet conditions on the whole boundary, the default,
+  analytic, 4-Laplacian, and ball problems, and `-run_type test`. On Gmsh meshes of the square
+  and cube, coarse and fine, it matches C in 68 configurations on one process: SNES and KSP
+  norms, and the L2 error and residuals at the exact solution, to 1e-6 or better. Solvers are
+  ones whose iterations do not depend on the numbering of the unknowns, which differs from
+  DMPlex's (CG with Jacobi, LU); long CG runs drift apart by roundoff after about 60 iterations.
+  `make compare` has 612 configurations.
 
 ## 14. Decisions
 
@@ -510,7 +538,7 @@ G1 and G2 come before M3.
     stencil; `-snes_jacobian ad|fd|ad_product` chooses the source, and `-snes_mf` keeps
     PETSc's finite-difference products. This replaces PETSc's
     `IFunction`, `IJacobian`, `RHSFunction`, `RHSJacobian`, their parameter and Hessian
-    variants, the shift, and the quadrature TS. SNES uses the same pattern (`Snes::solve_grid`). A model
+    variants, the shift, and the quadrature TS. SNES uses the same pattern (`GridResidual`). A model
     that cannot be generic runs with finite differences, or wraps its non-generic call in a
     type that supplies the call's derivative, so dual numbers pass through it.
 
@@ -523,6 +551,21 @@ G1 and G2 come before M3.
     of `g0` to `g3`, a native Hilbert-curve partitioner, and matrix-free AD products besides
     assembled Jacobians. GAMG is not planned; the scalable preconditioner is chosen in M5.
     Section 16 gives the design.
+13. **Decided: solvers take problems through traits; discretizations bind models to them.**
+    Each solver states what it needs as a trait over vectors and matrices: `NonlinearProblem`
+    for SNES (the residual, and a Jacobian matrix, a coloring, or products), and for TS, in M4
+    step 5, the methods its integrators and adjoints call. Each discretization binds its own
+    kind of model: `GridResidual` in oxpetsc-dm and `FeResidual` in oxpetsc-fe. The problem owns
+    its Jacobian matrix, so callers such as TS share it with the solver. A
+    solver has one entry (`Snes::solve`), so a new discretization adds a binding and no solver
+    methods, users can bring their own discretization, and solver crates do not depend on
+    discretizations. The alternatives were a method per discretization (`solve_grid`,
+    `solve_fe`), which multiplies with solvers and their variants, and closures written by each
+    user. The SNES trait is open, since `Snes::solve` already took any residual and Jacobian;
+    the TS trait is sealed until the mesh binding has tested it. A solver-owned copy of the
+    matrix (twice the memory) and a matrix passed by the caller, as in PETSc's
+    `SNESSetJacobian`, were the alternatives to the problem owning it. The binding types are
+    named for the function they give, `GridResidual` and `FeResidual`, not as kinds of problem.
 
 ## 15. GPUs
 
@@ -663,7 +706,7 @@ residual.
   positions found once per matrix, with no coloring. Offsets that wrap onto one point of a short
   periodic grid add up. On ex19 it takes 6 percent fewer instructions than the colored version.
 - `AdProduct` gives exact Jacobian-vector products with `Dual<T, 1>`, packing `x` and the
-  direction into one ghost update, and `Jacobian::Product` makes Newton's method use them. ex19
+  direction into one ghost update, and `-snes_jacobian ad_product` makes Newton's method use them. ex19
   with `-snes_jacobian ad_product` matches C's `-snes_mf` runs in Newton, linear, and line search steps
   in 18 configurations, with norms differing by the finite-difference error.
 - Timing after G1 (`scripts/bench.py`). ex2: the solve takes 0.93 to 1.04 of the C time and the
@@ -826,3 +869,12 @@ differences, as the Hessian products are.
 6. *Matrix-free products.* From the start: the cell loop runs on `Dual<T, 1>` for exact
    products without a matrix, which keeps the GPU path of section 15 open. Preconditioners use
    the assembled matrix.
+7. *Model.* One method fills `f0` and `f1` at a quadrature point, so shared terms are computed
+   once and one AD pass gives `g0` to `g3`. The alternatives were two methods, as in PETSc, and
+   functions registered per field, which cannot be generic over `Scalar`.
+8. *Dirichlet conditions.* Constrained degrees of freedom are left out of the global vector, as
+   in PETSc, so symmetric problems stay symmetric and norms compare with C. The space names the
+   constrained groups; the values come from a model method over `Scalar`, so boundary data can
+   depend on parameters. Identity rows and closures on the space were the alternatives.
+9. *Solver entry.* Decision 13: a problem binds the space and the model, and `Snes::solve` takes
+   it.

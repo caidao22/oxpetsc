@@ -1,23 +1,23 @@
 //! Nonlinear solvers.
 //!
-//! A [`Snes`] solves `F(x) = 0` with Newton's method and a line search. A function given point by
-//! point on a grid is written once over the scalar type, and [`Snes::solve_grid`] derives its
-//! Jacobian: exactly by automatic differentiation, by finite differences with a coloring, or as
-//! matrix-free products (`-snes_jacobian`). [`Snes::solve`] is the lower-level entry for other
-//! functions: the Jacobian comes from the caller, from finite differences with a coloring
-//! ([`FdColoring`](oxpetsc_mat::FdColoring)), or the solver is matrix-free with products by finite
-//! differences ([`Jacobian::MatrixFree`]) or from a function ([`Jacobian::Product`]).
+//! A [`Snes`] solves `F(x) = 0` with Newton's method and a line search. [`Snes::solve`] takes a
+//! [`NonlinearProblem`]: the residual and the derivatives it offers, a Jacobian matrix, a
+//! coloring for finite differences, or Jacobian-vector products, among which `-snes_jacobian`
+//! chooses. Discretizations bind their models to the trait; on a grid, `GridResidual` of
+//! oxpetsc-dm derives every derivative of a function given point by point by automatic
+//! differentiation. Without a matrix the solver is matrix-free, with products by finite
+//! differences of the residual.
 //!
 #![doc = include_str!("../options.md")]
 
 mod linesearch;
 mod mffd;
+mod problem;
 mod snes;
 
 pub use linesearch::LineSearchType;
-pub use snes::{
-    Jacobian, JacobianFn, JacobianSource, ProductFn, Snes, SnesConvergedReason, SnesInfo,
-};
+pub use problem::NonlinearProblem;
+pub use snes::{JacobianSource, Snes, SnesConvergedReason, SnesInfo};
 
 #[cfg(test)]
 mod tests {

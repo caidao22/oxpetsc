@@ -1,0 +1,28 @@
+[package]
+name = "oxpetsc-fe"
+description = "oxpetsc finite elements on unstructured meshes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["mpi"]
+mpi = [
+    "oxpetsc-core/mpi",
+    "oxpetsc-vec/mpi",
+    "oxpetsc-mat/mpi",
+    "oxpetsc-snes/mpi",
+    "oxpetsc-dm/mpi",
+]
+
+[dependencies]
+oxpetsc-core.workspace = true
+oxpetsc-vec.workspace = true
+oxpetsc-mat.workspace = true
+oxpetsc-snes.workspace = true
+oxpetsc-dm.workspace = true
+
+[lints]
+workspace = true

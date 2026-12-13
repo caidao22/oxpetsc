@@ -4,7 +4,7 @@
 //! creates vectors and matrices for the grid, updates ghost points, and colors the grid for
 //! Jacobians by finite differences. Residuals are given point by point as a [`PointFunction`],
 //! which [`Da::eval_points`] evaluates, [`AdJacobian`] differentiates, and [`AdProduct`]
-//! multiplies by its Jacobian.
+//! multiplies by its Jacobian. A [`GridResidual`] binds such a function to the nonlinear solver.
 //!
 //! A [`Mesh`] holds an unstructured mesh of triangles or tetrahedra, read from Gmsh
 //! ([`Mesh::read_gmsh`]) or built from arrays, with [`Group`]s of tagged entities for boundary
@@ -17,12 +17,14 @@ mod da;
 mod gmsh;
 mod mesh;
 mod point;
+mod residual;
 mod vtu;
 
 pub use ad::{AdJacobian, AdProduct};
 pub use da::{Boundary, Da, DaBuilder, GhostedView, GridPoint, OwnedViewMut, Region, Stencil};
 pub use mesh::{CellType, Group, Mesh};
 pub use point::{Patch, PointFunction};
+pub use residual::GridResidual;
 pub use vtu::{Location, VtuField};
 
 #[cfg(test)]

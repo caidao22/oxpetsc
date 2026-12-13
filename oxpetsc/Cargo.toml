@@ -19,6 +19,7 @@ mpi = [
     "oxpetsc-dm/mpi",
     "oxpetsc-snes/mpi",
     "oxpetsc-ts/mpi",
+    "oxpetsc-fe/mpi",
 ]
 cuda = ["oxpetsc-core/cuda", "oxpetsc-vec/cuda", "oxpetsc-mat/cuda"]
 
@@ -30,6 +31,7 @@ oxpetsc-ksp.workspace = true
 oxpetsc-dm.workspace = true
 oxpetsc-snes.workspace = true
 oxpetsc-ts.workspace = true
+oxpetsc-fe.workspace = true
 
 [lints]
 workspace = true

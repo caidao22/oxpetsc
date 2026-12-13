@@ -41,7 +41,7 @@ published.
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (162), ex14 (90), ex78 (30), ex20adj (29), ex5adj (57), ex9adj (14)
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (162), ex14 (90), ex78 (30), ex12 (68), ex20adj (29), ex5adj (57), ex9adj (14)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 on the GPU (108) against C PETSc's CUDA build
 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19); C_OPTS adds options to the C runs only
 GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing; GPU_TIME=1 adds -log_view_gpu_time
@@ -79,7 +79,7 @@ selects the launcher.
   configurations, ex5adj in 57 (1, 2, and 4 processes; DIRK and BDF forward only, since C's
   DIRK adjoint fails and C's BDF has none), and ex9adj (integral costs) in 14. Hessian-vector products (forward over
   reverse) match central differences; C has no comparable example. SNES takes models too
-  (`Snes::solve_grid`, `-snes_jacobian`). ex5adj (forward and adjoint) takes 0.67 to 0.97 of
+  (`GridResidual`, `-snes_jacobian`). ex5adj (forward and adjoint) takes 0.67 to 0.97 of
   C's time. ILU(0) factors rows with the same columns together and keeps its analysis while
   the pattern (`Csr::pattern_id`) stays; its setup takes 0.71 to 1.06 of C's time.
 - Not done: null spaces and the manual (design section 12). `CHANGELOG.md` records changes
@@ -90,6 +90,10 @@ selects the launcher.
   orderings fill more than C's nested dissection on grids.
 - M4 step 1 is done: `Mesh` in `oxpetsc-dm` (triangles and tetrahedra, Gmsh MSH 2.2 and 4.1
   reader, VTU writer); test meshes are in `oxpetsc-dm/meshes`.
-- Next in M4: unstructured simplicial meshes from Gmsh with P1 and P2 Lagrange spaces and
-  `f0`/`f1` models with AD (decision 12, design section 16), compared with SNES ex12, ex17, and
-  TS ex45. GAMG is not planned.
+- Solvers take problems through traits (decision 13): `Snes::solve(&mut problem, &mut x)` with
+  a `NonlinearProblem`, such as `GridResidual` (oxpetsc-dm) or `FeResidual` (oxpetsc-fe).
+- M4 step 2 is done: `oxpetsc-fe` with symmetric quadrature, P1 and P2 Lagrange spaces,
+  Dirichlet constraints from the model, and `FeModel` (`f0`/`f1`) with AD Jacobians and
+  products. ex12 matches C PETSc in 68 configurations on one process.
+- Next in M4: distribution (Hilbert partitioner, ghosts, ex12 on 2 and 4 processes), then ex17
+  (elasticity) and TS ex45 with a TS problem trait (design section 16). GAMG is not planned.
