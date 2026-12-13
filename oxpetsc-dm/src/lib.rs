@@ -8,12 +8,14 @@
 //!
 //! A [`Mesh`] holds an unstructured mesh of triangles or tetrahedra, read from Gmsh
 //! ([`Mesh::read_gmsh`]) or built from arrays, with [`Group`]s of tagged entities for boundary
-//! conditions and regions. [`Mesh::write_vtu`] writes it with fields for ParaView.
+//! conditions and regions. [`Mesh::distribute`] partitions it over the processes with ghost
+//! cells, and [`Mesh::write_vtu`] writes it with fields for ParaView.
 //!
 #![doc = include_str!("../options.md")]
 
 mod ad;
 mod da;
+mod distribute;
 mod gmsh;
 mod mesh;
 mod point;

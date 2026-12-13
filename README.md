@@ -252,7 +252,7 @@ shift with unrelated code changes. A program that uses oxpetsc can set the same 
 | `oxpetsc-vec` | layouts, distributed vectors, star forests, CUDA vectors |
 | `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
 | `oxpetsc-ksp` | Krylov solvers, preconditioners, sparse direct solvers through faer |
-| `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation, unstructured meshes from Gmsh |
+| `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation, unstructured meshes from Gmsh and their distribution |
 | `oxpetsc-snes` | Newton's method and line searches, the `NonlinearProblem` trait |
 | `oxpetsc-ts` | time integrators, models, discrete adjoints, checkpoints |
 | `oxpetsc-fe` | quadrature, P1 and P2 Lagrange spaces, finite element models with AD Jacobians |

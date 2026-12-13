@@ -30,6 +30,9 @@ Changes that users see. oxpetsc has not had a release yet.
 
 - `Mesh`: triangles and tetrahedra from Gmsh files (MSH 2.2 and 4.1, ASCII and binary) or
   arrays, with physical groups as `Group`s, and VTU output for ParaView (`Mesh::write_vtu`).
+- `Mesh::distribute` partitions a mesh along a Hilbert curve, with ghost cells around each
+  process's vertices. Spaces, `FeResidual`, and ex12 run on any number of processes.
+  `Mesh::from_arrays` is now collective.
 - `oxpetsc-fe`: P1 and P2 Lagrange spaces (`SpaceBuilder`) with Dirichlet conditions on mesh
   groups or the whole boundary, symmetric quadrature to degree 4, and `FeModel`, PETSc's
   `f0`/`f1` form written once over `Scalar`. `FeResidual` solves it with `Snes::solve`, with
@@ -94,6 +97,6 @@ Changes that users see. oxpetsc has not had a release yet.
 ### Testing against PETSc
 
 - `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex12, ex20adj, ex5adj, and ex9adj beside
-  their ports in 612 configurations on 1, 2, and 4 processes (ex12 on one); `make compare-cuda` runs ex2 on the GPU beside PETSc's
+  their ports in 700 configurations on 1, 2, and 4 processes; `make compare-cuda` runs ex2 on the GPU beside PETSc's
   CUDA build in 108.
 - `scripts/bench.py` times the ports against an optimized PETSc, on the CPU or with `GPU=1`.

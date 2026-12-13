@@ -65,15 +65,18 @@ EX78 = [
     "-pc_type none -ksp_type cg | -snes_jacobian ad_product | -snes_mf",
     "-pc_type jacobi | -snes_jacobian fd",
 ]
-# ex12 on unstructured meshes. The degrees of freedom are numbered differently from DMPlex's, so
-# the solvers are ones whose iterations do not depend on the numbering. Long CG runs drift apart
-# by roundoff, so they run on the coarse meshes only. "-run_type test" prints the discretization
-# error and residuals at the exact solution, compared like function norms. C's 4-Laplacian
-# ("nonlinear") has a singular Jacobian at the zero initial guess, so it runs in test mode only.
-EX12_ANY = [
+# ex12 on unstructured meshes. The degrees of freedom are numbered and partitioned differently
+# from DMPlex's, so the solvers are ones whose iterations depend on neither. LU runs on one
+# process. Long CG runs drift apart by roundoff, so they run on the coarse meshes only.
+# "-run_type test" prints the discretization error and residuals at the exact solution, compared
+# like function norms. C's 4-Laplacian ("nonlinear") has a singular Jacobian at the zero initial
+# guess, so it runs in test mode only.
+EX12_LU = [
     "-pc_type lu",
     "-pc_type lu -variable_coefficient analytic",
     "-pc_type lu -variable_coefficient ball",
+]
+EX12_TEST = [
     "-run_type test",
     "-run_type test -variable_coefficient analytic",
     "-run_type test -variable_coefficient nonlinear",
@@ -95,7 +98,8 @@ def ex12_meshes(names):
 # The fine meshes come from the .geo files: gmsh -2 square.geo -clscale 0.2 -format msh41 -bin -o
 # square-fine.msh, and gmsh -3 cube.geo -clscale 0.4 ... -o cube-fine.msh.
 COARSE = ex12_meshes(["square-4.1-ascii", "cube-4.1-ascii"])
-EX12 = [(COARSE + ex12_meshes(["square-fine", "cube-fine"]), EX12_ANY), (COARSE, EX12_COARSE)]
+ALL = COARSE + ex12_meshes(["square-fine", "cube-fine"])
+EX12 = [(ALL, EX12_LU, [1]), (ALL, EX12_TEST, [1, 2, 4]), (COARSE, EX12_COARSE, [1, 2, 4])]
 # C's ex19 uses finite differences with coloring, and ex14, ex78, and ex12 an exact Jacobian like
 # AD. Each example: configurations, grids, oxpetsc's default options, C's options, processes.
 EXAMPLES = {
@@ -104,8 +108,7 @@ EXAMPLES = {
     "ex14": (EX14, ["", "-da_refine 1", "-da_grid_x 9 -da_grid_y 7 -da_grid_z 6"], "", "",
              [1, 2, 4]),
     "ex78": (EX78, ["-da_refine 3", "-n 7 -da_refine 2"], "", "", [1, 2, 4]),
-    # Meshes are not distributed yet (M4 step 3).
-    "ex12": (EX12, None, "", "-dm_plex_boundary_label marker -quiet", [1]),
+    "ex12": (EX12, None, "", "-dm_plex_boundary_label marker -quiet", [1, 2, 4]),
 }
 
 NUMBER = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?")
@@ -158,10 +161,10 @@ def main():
     failures = 0
     print(example)
     print(f"{'np':<3} {'grid':<28} {'options':<52} {'its':>4} {'max rel diff':>12} result")
-    # Configurations are a list, or blocks of (grids, configurations).
-    blocks = configs if isinstance(configs[0], tuple) else [(grids, configs)]
-    cases = [(g, c) for gs, cs in blocks for g in gs for c in cs]
+    # Configurations are a list, or blocks of (grids, configurations, processes).
+    blocks = configs if isinstance(configs[0], tuple) else [(grids, configs, procs)]
     for np in procs:
+        cases = [(g, c) for gs, cs, ps in blocks if np in ps for g in gs for c in cs]
         for grid, cfg in cases:
             common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
             if "|" not in cfg:

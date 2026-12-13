@@ -8,9 +8,10 @@
 //! Options: -dm_plex_filename names the mesh, -petscspace_degree sets the degree (1 or 2),
 //! -variable_coefficient chooses the problem (none, analytic, nonlinear, or ball), and -run_type
 //! test checks the discretization at the exact solution instead of solving. The solver reads the
-//! -snes_, -ksp_, and -pc_ options. For example:
+//! -snes_, -ksp_, and -pc_ options. The mesh is partitioned over the processes. For example:
 //!
 //!   ex12 -dm_plex_filename square.msh -petscspace_degree 2 -snes_monitor -pc_type lu
+//!   mpiexec -n 4 ex12 -dm_plex_filename cube.msh -ksp_type cg -pc_type jacobi
 
 use oxpetsc::{
     Env, FeModel, FeResidual, Integrands, Mesh, NonlinearProblem, NormType, QuadPoint, RealScalar,
@@ -185,7 +186,7 @@ fn main() -> Result<()> {
     if file.is_empty() {
         bail!(Options, "give a mesh with -dm_plex_filename");
     }
-    let mesh = Mesh::read_gmsh(comm, &file)?;
+    let mesh = Mesh::read_gmsh(comm, &file)?.distribute()?;
     let model = Poisson(coefficient);
     match mesh.dim() {
         2 => run::<2>(&env, &mesh, degree, &model, test)?,

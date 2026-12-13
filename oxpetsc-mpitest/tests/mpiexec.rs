@@ -132,6 +132,29 @@ fn mesh_check() {
 }
 
 #[test]
+fn fe_check() {
+    let mut runs: Vec<Vec<f64>> = Vec::new();
+    for &n in process_counts() {
+        let out = run(env!("CARGO_BIN_EXE_fe-check"), n);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let prefix = format!("fe-check: ok on {n} processes, norms ");
+        let norms = stdout
+            .trim()
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("{stdout}"));
+        runs.push(norms.split(' ').map(|v| v.parse().unwrap()).collect());
+    }
+    // Sums in a different order, and solver tolerances, change the last digits.
+    for run in &runs[1..] {
+        let close = run.iter().zip(&runs[0]);
+        assert!(
+            run.len() == runs[0].len() && close.into_iter().all(|(a, b)| (a - b).abs() <= 1e-9 * b),
+            "{runs:?}"
+        );
+    }
+}
+
+#[test]
 fn ts_check() {
     let mut products = Vec::new();
     for &n in process_counts() {

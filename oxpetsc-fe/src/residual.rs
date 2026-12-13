@@ -5,6 +5,7 @@ use oxpetsc_core::{Dual, LocalIndex, RealScalar, Result, Scalar, bail, ensure, l
 use oxpetsc_mat::{CsrMat, MatBuilder};
 use oxpetsc_snes::NonlinearProblem;
 use oxpetsc_vec::{Layout, Vector};
+use std::cell::RefCell;
 use std::sync::Arc;
 
 /// The most nodes of a cell: a P2 tetrahedron.
@@ -15,7 +16,8 @@ const MAX_NODES: usize = 10;
 /// and Jacobian-vector products with `Dual<T, 1>`.
 ///
 /// The global vector holds the free degrees of freedom; the constrained ones take the model's
-/// Dirichlet values, computed when the problem is created.
+/// Dirichlet values, computed when the problem is created. On a distributed mesh, each process
+/// computes the rows it owns from its cells and ghost cells, after one exchange of ghost values.
 ///
 /// # Examples
 ///
@@ -61,6 +63,10 @@ pub struct FeResidual<'a, T: RealScalar, M, const C: usize, const D: usize> {
     // Dirichlet values, C per constrained node.
     bc: Vec<T>,
     matrix: Option<CsrMat<T>>,
+    // The off-diagonal column of each ghost degree of freedom, or -1.
+    ghost_cols: Vec<LocalIndex>,
+    // Free values on this process, ghosts included, for u and a direction.
+    local: RefCell<(Vec<T>, Vec<T>)>,
 }
 
 impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
@@ -91,6 +97,8 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
             model,
             bc,
             matrix: None,
+            ghost_cols: Vec::new(),
+            local: RefCell::default(),
         })
     }
 
@@ -99,13 +107,15 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
         self.space
     }
 
-    /// The values at every node, `C` per node, with the Dirichlet values at constrained nodes
-    /// and zero at nodes no cell uses, for output.
+    /// The values at every node on this process, ghost nodes included, `C` per node, with the
+    /// Dirichlet values at constrained nodes and zero at nodes no cell uses, for output.
+    /// Collective.
     ///
     /// # Errors
     ///
     /// - `Incompatible` if `u` does not have the space's layout.
     /// - `Unsupported` if `u` is in a memory space without CPU kernels.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn nodal_values(&self, u: &Vector<T>) -> Result<Vec<T>> {
         ensure!(
@@ -113,18 +123,19 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
             Incompatible,
             "u does not have the space's layout"
         );
-        let u = u.cpu()?;
+        let mut local = Vec::new();
+        self.space.ghosted(u.cpu()?, &mut local)?;
         let mut out = vec![T::zero(); self.space.num_nodes() * C];
         for (n, &s) in self.space.slots.iter().enumerate() {
             for c in 0..C {
-                out[n * C + c] = self.value(u, s, c);
+                out[n * C + c] = self.value(&local, s, c);
             }
         }
         Ok(out)
     }
 
-    /// The L2 norm of `u - exact` over this process's cells, reduced over processes, with the
-    /// space's quadrature (PETSc's `DMComputeL2Diff`). Collective.
+    /// The L2 norm of `u - exact` over the mesh with the space's quadrature (PETSc's
+    /// `DMComputeL2Diff`). Collective.
     ///
     /// # Errors
     ///
@@ -138,11 +149,14 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
             Incompatible,
             "u does not have the space's layout"
         );
-        let (s, u) = (self.space, u.cpu()?);
+        let s = self.space;
+        let mut u_local = Vec::new();
+        s.ghosted(u.cpu()?, &mut u_local)?;
+        let u = &u_local;
         let (tab, quad) = (&s.tab, s.quadrature());
         let nn = tab.nodes;
         let mut sum = 0.0;
-        for c in 0..s.mesh().num_cells() {
+        for c in 0..s.mesh().num_owned_cells() {
             let det = s.geometry[c * s.cell_stride()];
             let nodes = s.cell_nodes(c);
             for q in 0..quad.len() {
@@ -238,8 +252,8 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
         }
     }
 
-    /// Sets `f = F(u)` with values in `S`, where `value(free, c)` gives the free values and
-    /// `bc` lifts Dirichlet values.
+    /// Calls `out` with the owned entries of `F(u)` in `S`, where `value` gives the free values
+    /// on this process and `bc` lifts Dirichlet values.
     fn assemble_residual<S: Scalar>(
         &self,
         value: impl Fn(usize) -> S,
@@ -265,7 +279,7 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
             self.cell_residual(c, &ue, &mut re);
             for (i, &n) in nodes.iter().enumerate() {
                 let slot = s.slots[n as usize];
-                if slot >= 0 {
+                if (0..s.owned_free as i64).contains(&slot) {
                     for k in 0..C {
                         out(slot as usize * C + k, re[i * C + k]);
                     }
@@ -334,12 +348,9 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
 
     /// Fills `j`, the problem's matrix, with the Jacobian at `u`.
     fn fill_jacobian(&self, u: &Vector<T>, j: &mut CsrMat<T>) -> Result<()> {
-        ensure!(
-            j.offd_block().nnz() == 0,
-            Unsupported,
-            "finite element Jacobians on one process only, until meshes are distributed"
-        );
-        let u = u.cpu()?;
+        let mut local = self.local.borrow_mut();
+        self.space.ghosted(u.cpu()?, &mut local.0)?;
+        let u = &local.0;
         match (C * (1 + D)).next_multiple_of(4) {
             4 => self.assemble_jacobian::<4>(u, j),
             8 => self.assemble_jacobian::<8>(u, j),
@@ -356,23 +367,32 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
         let s = self.space;
         let nn = s.tab.nodes;
         let n = nn * C;
-        let (diag, _) = j.blocks_mut();
-        let (rowptr, cols, values) = diag.pattern_values_mut();
-        values.fill(T::zero());
+        let owned = s.owned_free as i64;
+        let (diag, offd) = j.blocks_mut();
+        let (drowptr, dcols, dvalues) = diag.pattern_values_mut();
+        let (orowptr, ocols, ovalues) = offd.pattern_values_mut();
+        dvalues.fill(T::zero());
+        ovalues.fill(T::zero());
         let mut ue = vec![T::zero(); n];
         let mut ke = vec![T::zero(); n * n];
-        let mut rows = vec![-1_i64; n];
+        // Owned rows, and columns: diagonal block >= 0, off-diagonal block -2 - k, none -1.
+        let (mut rows, mut cols) = (vec![-1_i64; n], vec![-1_i64; n]);
         for c in 0..s.mesh().num_cells() {
             for (i, &node) in s.cell_nodes(c).iter().enumerate() {
                 let slot = s.slots[node as usize];
                 for k in 0..C {
+                    let dof = slot * C as i64 + k as i64;
                     ue[i * C + k] = self.value(u, slot, k);
-                    rows[i * C + k] = if slot >= 0 {
-                        slot * C as i64 + k as i64
-                    } else {
-                        -1
+                    rows[i * C + k] = if (0..owned).contains(&slot) { dof } else { -1 };
+                    cols[i * C + k] = match slot {
+                        _ if slot < 0 => -1,
+                        _ if slot < owned => dof,
+                        _ => -2 - self.ghost_cols[(dof - owned * C as i64) as usize] as i64,
                     };
                 }
+            }
+            if rows.iter().all(|&r| r < 0) {
+                continue;
             }
             ke.fill(T::zero());
             for q in 0..s.quadrature().len() {
@@ -383,11 +403,13 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
                     continue;
                 }
                 let r = row as usize;
-                let row_cols = &cols[rowptr[r]..rowptr[r + 1]];
-                for (b, &col) in rows.iter().enumerate() {
-                    if col < 0 {
-                        continue;
-                    }
+                for (b, &col) in cols.iter().enumerate() {
+                    let (rowptr, cols, values, col) = match col {
+                        -1 => continue,
+                        0.. => (drowptr, dcols, &mut *dvalues, col),
+                        _ => (orowptr, ocols, &mut *ovalues, -2 - col),
+                    };
+                    let row_cols = &cols[rowptr[r]..rowptr[r + 1]];
                     let Ok(k) = row_cols.binary_search(&(col as LocalIndex)) else {
                         bail!(Incompatible, "the matrix does not have the space's pattern")
                     };
@@ -408,7 +430,9 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
 
     fn residual(&self, u: &Vector<T>, f: &mut Vector<T>) -> Result<()> {
         let _e = log_event!("FEResidual");
-        let u = u.cpu()?;
+        let mut local = self.local.borrow_mut();
+        self.space.ghosted(u.cpu()?, &mut local.0)?;
+        let u = &local.0;
         let f = f.cpu_mut()?;
         f.fill(T::zero());
         self.assemble_residual(|i| u[i], |b| b, |i, v| f[i] += v);
@@ -418,24 +442,48 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
     fn create_matrix(&mut self) -> Result<()> {
         if self.matrix.is_none() {
             let s = self.space;
-            let start = s.layout().start();
+            let (start, owned) = (s.layout().start(), s.owned_free as i64);
+            let global = |slot: i64, k: usize| {
+                let node = if slot < owned {
+                    start / C as i64 + slot
+                } else {
+                    s.ghosts()[(slot - owned) as usize]
+                };
+                node * C as i64 + k as i64
+            };
             let mut b = MatBuilder::square(s.layout());
-            let mut dofs = Vec::with_capacity(s.nodes_per_cell() * C);
+            let (mut rows, mut cols) = (Vec::new(), Vec::new());
             for c in 0..s.mesh().num_cells() {
-                dofs.clear();
+                rows.clear();
+                cols.clear();
                 for &n in s.cell_nodes(c) {
                     let slot = s.slots[n as usize];
                     if slot >= 0 {
-                        dofs.extend((0..C).map(|k| start + slot * C as i64 + k as i64));
+                        cols.extend((0..C).map(|k| global(slot, k)));
+                        if slot < owned {
+                            rows.extend((0..C).map(|k| global(slot, k)));
+                        }
                     }
                 }
-                for &i in &dofs {
-                    for &j in &dofs {
+                for &i in &rows {
+                    for &j in &cols {
                         b.insert(i, j, T::zero())?;
                     }
                 }
             }
-            self.matrix = Some(b.assemble()?);
+            let matrix = b.assemble()?;
+            self.ghost_cols = s
+                .ghosts()
+                .iter()
+                .flat_map(|&g| (0..C as i64).map(move |k| g * C as i64 + k))
+                .map(|g| {
+                    matrix
+                        .garray()
+                        .binary_search(&g)
+                        .map_or(-1, |k| k as LocalIndex)
+                })
+                .collect();
+            self.matrix = Some(matrix);
         }
         Ok(())
     }
@@ -454,31 +502,69 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
     }
 
     fn coloring(&self) -> Option<Vec<u32>> {
-        let m = self.matrix.as_ref()?.diag_block();
-        // Greedy distance-2 coloring of the symmetric pattern: columns that share a row differ.
-        let (rowptr, cols) = (m.rowptr(), m.col_indices());
-        let mut colors = vec![u32::MAX; m.ncols()];
+        let m = self.matrix.as_ref()?;
+        let (diag, offd) = (m.diag_block(), m.offd_block());
+        let (rowptr, cols) = (diag.rowptr(), diag.col_indices());
+        let (orowptr, ocols) = (offd.rowptr(), offd.col_indices());
+        let n = diag.ncols();
+        // Columns with off-process entries in their (symmetric) rows are boundary columns. They
+        // also share rows of other processes when their rows share an off-process column.
+        let boundary: Vec<bool> = (0..n).map(|j| orowptr[j + 1] > orowptr[j]).collect();
+        let mut by_ghost = vec![Vec::new(); offd.ncols()];
+        for j in 0..n {
+            for &o in &ocols[orowptr[j]..orowptr[j + 1]] {
+                by_ghost[o as usize].push(j);
+            }
+        }
+        // Greedy distance-2 coloring within each class.
+        let mut colors = vec![u32::MAX; n];
         let mut seen: Vec<usize> = Vec::new();
-        for j in 0..m.ncols() {
+        for j in 0..n {
+            let mut mark = |k: usize| {
+                let ck = colors[k];
+                if ck != u32::MAX && boundary[k] == boundary[j] {
+                    if seen.len() <= ck as usize {
+                        seen.resize(ck as usize + 1, usize::MAX);
+                    }
+                    seen[ck as usize] = j;
+                }
+            };
             for &i in &cols[rowptr[j]..rowptr[j + 1]] {
                 for &k in &cols[rowptr[i as usize]..rowptr[i as usize + 1]] {
-                    let ck = colors[k as usize];
-                    if ck != u32::MAX {
-                        if seen.len() <= ck as usize {
-                            seen.resize(ck as usize + 1, usize::MAX);
-                        }
-                        seen[ck as usize] = j;
-                    }
+                    mark(k as usize);
+                }
+            }
+            for &o in &ocols[orowptr[j]..orowptr[j + 1]] {
+                for &k in &by_ghost[o as usize] {
+                    mark(k);
                 }
             }
             colors[j] = seen.iter().position(|&s| s != j).unwrap_or(seen.len()) as u32;
+        }
+        // Interior colors are shared; boundary colors are offset by them and differ by process.
+        let comm = m.comm();
+        let interior = (0..n)
+            .filter(|&j| !boundary[j])
+            .map(|j| colors[j] + 1)
+            .max()
+            .unwrap_or(0);
+        let interior = comm
+            .all_reduce(interior, oxpetsc_core::ReduceOp::Max)
+            .ok()?;
+        let (rank, size) = (comm.rank() as u32, comm.size() as u32);
+        for j in (0..n).filter(|&j| boundary[j]) {
+            colors[j] = interior + colors[j] * size + rank;
         }
         Some(colors)
     }
 
     fn product(&self, u: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         let _e = log_event!("MatMultAD");
-        let (u, a) = (u.cpu()?, a.cpu()?);
+        let mut local = self.local.borrow_mut();
+        let (u_local, a_local) = &mut *local;
+        self.space.ghosted(u.cpu()?, u_local)?;
+        self.space.ghosted(a.cpu()?, a_local)?;
+        let (u, a) = (&*u_local, &*a_local);
         let y = y.cpu_mut()?;
         y.fill(T::zero());
         self.assemble_residual(

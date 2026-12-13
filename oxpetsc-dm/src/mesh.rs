@@ -1,7 +1,9 @@
 //! Unstructured meshes of simplices.
 
-use oxpetsc_core::{Comm, LocalIndex, Result, bail, ensure};
+use oxpetsc_core::{Comm, GlobalIndex, LocalIndex, Result, bail, ensure};
+use oxpetsc_vec::Layout;
 use std::path::Path;
+use std::sync::Arc;
 
 /// The shape of a mesh entity. Only simplices for now (design decision 12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,15 +107,21 @@ impl Group {
 /// entities. Cells are oriented so that the map from the reference simplex has a positive
 /// determinant. Faces and edges are derived when needed, not stored.
 ///
-/// Before distribution, which comes with the parallel cell loop, the whole mesh is on process 0
-/// and the other processes have no cells.
+/// A mesh read from a file is on process 0 until [`Mesh::distribute`] partitions it. A
+/// distributed process holds its own cells, then ghost cells: the other cells that touch a vertex
+/// it owns. Each vertex has one owner; owned vertices come first, and the owners' vertices are
+/// numbered contiguously in [`Mesh::vertex_layout`].
 #[derive(Clone, Debug)]
 pub struct Mesh {
-    comm: Comm,
-    cell_type: CellType,
-    cells: Vec<LocalIndex>,
-    coords: Vec<f64>,
-    groups: Vec<Group>,
+    pub(crate) comm: Comm,
+    pub(crate) cell_type: CellType,
+    pub(crate) cells: Vec<LocalIndex>,
+    pub(crate) coords: Vec<f64>,
+    pub(crate) groups: Vec<Group>,
+    pub(crate) owned_cells: usize,
+    // Owned vertices are numbered vertices.start() + v; ghost vertices have these numbers.
+    pub(crate) vertices: Arc<Layout>,
+    pub(crate) ghost_vertices: Vec<GlobalIndex>,
 }
 
 /// The signed volume of a simplex times `dim!`, from its vertex coordinates.
@@ -137,16 +145,80 @@ fn signed_measure(dim: usize, v: &[&[f64]]) -> f64 {
     }
 }
 
+/// Checks the arrays of a mesh and orients its cells.
+#[track_caller]
+fn check(
+    cell_type: CellType,
+    cells: &mut [LocalIndex],
+    coords: &[f64],
+    groups: &[Group],
+) -> Result<()> {
+    let dim = cell_type.dim();
+    ensure!(
+        dim > 0,
+        Unsupported,
+        "a mesh needs cells of dimension 1 to 3"
+    );
+    let nv = cell_type.vertices();
+    ensure!(
+        cells.len() % nv == 0 && coords.len() % dim == 0,
+        ArgWrong,
+        "{} cell entries and {} coordinates do not fit {:?} cells in {dim}-D",
+        cells.len(),
+        coords.len(),
+        cell_type
+    );
+    let nvert = coords.len() / dim;
+    let in_range = |v: LocalIndex| v >= 0 && (v as usize) < nvert;
+    for (c, cell) in cells.chunks_exact_mut(nv).enumerate() {
+        ensure!(
+            cell.iter().all(|&v| in_range(v)),
+            ArgWrong,
+            "cell {c} has a vertex outside 0..{nvert}"
+        );
+        let x: Vec<&[f64]> = cell
+            .iter()
+            .map(|&v| &coords[v as usize * dim..][..dim])
+            .collect();
+        let m = signed_measure(dim, &x);
+        ensure!(m != 0.0, ArgWrong, "cell {c} has zero volume");
+        if m < 0.0 {
+            cell.swap(0, 1);
+        }
+    }
+    let ncells = cells.len() / nv;
+    for g in groups {
+        let ok = if g.dim == dim {
+            g.members.iter().all(|&c| c >= 0 && (c as usize) < ncells)
+        } else {
+            g.dim < dim
+                && g.members.len() % (g.dim + 1) == 0
+                && g.members.iter().all(|&v| in_range(v))
+        };
+        ensure!(
+            ok,
+            ArgWrong,
+            "group {} of dimension {} refers to entities that do not exist",
+            g.tag,
+            g.dim
+        );
+    }
+    Ok(())
+}
+
 impl Mesh {
     /// Creates a mesh from this process's cells: the vertices of each cell (`cell_type`'s count
     /// per cell, local indices) and `dim` coordinates per vertex, with `dim` the cells'
     /// dimension. Cells with a negative orientation are reoriented by swapping two vertices.
+    /// Each process owns its cells and vertices, so processes share no vertices. Collective.
     ///
     /// # Errors
     ///
     /// - `ArgWrong` if the arrays do not fit `cell_type`, a vertex index is out of range, a cell
     ///   has zero volume, or a group refers to a cell or vertex that does not exist.
     /// - `Unsupported` if `cell_type` is a point.
+    /// - `Remote` if that happens on another process.
+    /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn from_arrays(
         comm: &Comm,
@@ -155,67 +227,35 @@ impl Mesh {
         coords: Vec<f64>,
         groups: Vec<Group>,
     ) -> Result<Mesh> {
-        let dim = cell_type.dim();
-        ensure!(
-            dim > 0,
-            Unsupported,
-            "a mesh needs cells of dimension 1 to 3"
-        );
+        comm.all_ok(check(cell_type, &mut cells, &coords, &groups))?;
+        Mesh::undistributed(comm, cell_type, cells, coords, groups)
+    }
+
+    /// A mesh whose process owns all its cells and vertices. Collective.
+    fn undistributed(
+        comm: &Comm,
+        cell_type: CellType,
+        cells: Vec<LocalIndex>,
+        coords: Vec<f64>,
+        groups: Vec<Group>,
+    ) -> Result<Mesh> {
         let nv = cell_type.vertices();
-        ensure!(
-            cells.len() % nv == 0 && coords.len() % dim == 0,
-            ArgWrong,
-            "{} cell entries and {} coordinates do not fit {:?} cells in {dim}-D",
-            cells.len(),
-            coords.len(),
-            cell_type
-        );
-        let nvert = coords.len() / dim;
-        let in_range = |v: LocalIndex| v >= 0 && (v as usize) < nvert;
-        for (c, cell) in cells.chunks_exact_mut(nv).enumerate() {
-            ensure!(
-                cell.iter().all(|&v| in_range(v)),
-                ArgWrong,
-                "cell {c} has a vertex outside 0..{nvert}"
-            );
-            let x: Vec<&[f64]> = cell
-                .iter()
-                .map(|&v| &coords[v as usize * dim..][..dim])
-                .collect();
-            let m = signed_measure(dim, &x);
-            ensure!(m != 0.0, ArgWrong, "cell {c} has zero volume");
-            if m < 0.0 {
-                cell.swap(0, 1);
-            }
-        }
-        let ncells = cells.len() / nv;
-        for g in &groups {
-            let ok = if g.dim == dim {
-                g.members.iter().all(|&c| c >= 0 && (c as usize) < ncells)
-            } else {
-                g.dim < dim
-                    && g.members.len() % (g.dim + 1) == 0
-                    && g.members.iter().all(|&v| in_range(v))
-            };
-            ensure!(
-                ok,
-                ArgWrong,
-                "group {} of dimension {} refers to entities that do not exist",
-                g.tag,
-                g.dim
-            );
-        }
+        let nvert = coords.len() / cell_type.dim();
         Ok(Mesh {
             comm: comm.clone(),
             cell_type,
+            owned_cells: cells.len() / nv,
             cells,
             coords,
             groups,
+            vertices: Layout::from_local(comm, nvert)?,
+            ghost_vertices: Vec::new(),
         })
     }
 
     /// Reads a Gmsh mesh file, MSH 2.2 or 4.1, ASCII or binary. Process 0 reads the file and
-    /// holds the mesh; the other processes get the dimension and the groups without entities.
+    /// holds the mesh until [`Mesh::distribute`]; the other processes get the dimension and the
+    /// groups without entities.
     /// The cells are the simplices of the highest dimension, and physical groups become
     /// [`Group`]s. Collective.
     ///
@@ -230,17 +270,27 @@ impl Mesh {
     #[track_caller]
     pub fn read_gmsh(comm: &Comm, path: impl AsRef<Path>) -> Result<Mesh> {
         let read = if comm.rank() == 0 {
-            crate::gmsh::read(path.as_ref())
-                .and_then(|m| Mesh::from_arrays(comm, m.cell_type, m.cells, m.coords, m.groups))
+            crate::gmsh::read(path.as_ref()).and_then(|mut m| {
+                check(m.cell_type, &mut m.cells, &m.coords, &m.groups)?;
+                Ok((m.cell_type, m.cells, m.coords, m.groups))
+            })
         } else {
-            Mesh::from_arrays(comm, CellType::Segment, Vec::new(), Vec::new(), Vec::new())
+            Ok((CellType::Segment, Vec::new(), Vec::new(), Vec::new()))
         };
-        let mut mesh = comm.all_ok(read)?;
-        // Process 0 sends the cell type and the groups' names, tags, and dimensions.
+        let (cell_type, cells, coords, groups) = comm.all_ok(read)?;
+        let mut mesh = Mesh::undistributed(comm, cell_type, cells, coords, groups)?;
+        mesh.share_header()?;
+        Ok(mesh)
+    }
+
+    /// Sends the cell type and the groups' names, tags, and dimensions from process 0 to the
+    /// others, which get groups without members. Collective.
+    pub(crate) fn share_header(&mut self) -> Result<()> {
+        let comm = &self.comm;
         let mut header = Vec::new();
         if comm.rank() == 0 {
-            header.push(mesh.cell_type.dim() as i64);
-            for g in &mesh.groups {
+            header.push(self.cell_type.dim() as i64);
+            for g in &self.groups {
                 let name = g.name.as_deref().unwrap_or("");
                 header.extend([g.tag as i64, g.dim as i64, g.name.is_some() as i64]);
                 header.push(name.len() as i64);
@@ -252,7 +302,8 @@ impl Mesh {
         header.resize(len[0] as usize, 0);
         comm.broadcast(&mut header, 0)?;
         if comm.rank() != 0 {
-            mesh.cell_type = CellType::simplex(header[0] as usize)?;
+            self.cell_type = CellType::simplex(header[0] as usize)?;
+            self.groups.clear();
             let mut i = 1;
             while i < header.len() {
                 let (tag, dim, named, n) = (header[i], header[i + 1], header[i + 2], header[i + 3]);
@@ -261,12 +312,12 @@ impl Mesh {
                     .map(|&b| b as u8)
                     .collect();
                 let name = (named != 0).then(|| String::from_utf8_lossy(&bytes).into_owned());
-                mesh.groups
+                self.groups
                     .push(Group::new(name, tag as i32, dim as usize, Vec::new()));
                 i += 4 + n as usize;
             }
         }
-        Ok(mesh)
+        Ok(())
     }
 
     /// The communicator.
@@ -284,14 +335,50 @@ impl Mesh {
         self.cell_type
     }
 
-    /// The number of cells on this process.
+    /// The number of cells on this process, ghost cells included.
     pub fn num_cells(&self) -> usize {
         self.cells.len() / self.cell_type.vertices()
     }
 
-    /// The number of vertices on this process.
+    /// The number of cells this process owns: cells `0..num_owned_cells()`.
+    pub fn num_owned_cells(&self) -> usize {
+        self.owned_cells
+    }
+
+    /// The number of vertices on this process, ghost vertices included.
     pub fn num_vertices(&self) -> usize {
         self.coords.len() / self.dim()
+    }
+
+    /// The number of vertices this process owns: vertices `0..num_owned_vertices()`.
+    pub fn num_owned_vertices(&self) -> usize {
+        self.vertices.local_size()
+    }
+
+    /// The owned vertices of every process, numbered contiguously.
+    pub fn vertex_layout(&self) -> &Arc<Layout> {
+        &self.vertices
+    }
+
+    /// The global number of vertex `v` in [`Mesh::vertex_layout`].
+    pub fn global_vertex(&self, v: usize) -> GlobalIndex {
+        let owned = self.vertices.local_size();
+        if v < owned {
+            self.vertices.start() + v as GlobalIndex
+        } else {
+            self.ghost_vertices[v - owned]
+        }
+    }
+
+    /// The process that owns vertex `v`.
+    pub fn vertex_owner(&self, v: usize) -> usize {
+        if v < self.vertices.local_size() {
+            self.comm.rank()
+        } else {
+            self.vertices
+                .owner(self.ghost_vertices[v - self.vertices.local_size()])
+                .expect("ghost vertices are in the layout")
+        }
     }
 
     /// The vertices of cell `c`.
@@ -375,7 +462,7 @@ impl Mesh {
     }
 
     /// Writes the mesh and `fields` to a VTK unstructured grid file (`.vtu`) for ParaView. The
-    /// file holds this process's cells. Not collective.
+    /// file holds this process's cells, ghost cells included. Not collective.
     ///
     /// # Errors
     ///

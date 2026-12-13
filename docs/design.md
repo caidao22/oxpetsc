@@ -415,7 +415,7 @@ G1 and G2 come before M3.
   coordinates, and `Group`s (Gmsh physical groups: cell indices for regions, vertex lists for
   boundary entities). `Mesh::read_gmsh` reads MSH 2.2 and 4.1, ASCII and binary, with a native
   parser; process 0 reads and holds the mesh, and the other processes get the dimension and
-  the groups until distribution comes. Cells are reoriented to a positive determinant; MSH
+  the groups until `Mesh::distribute` (step 3). Cells are reoriented to a positive determinant; MSH
   2.2's repeated cells (one per physical group) are merged. `Mesh::write_vtu` writes ASCII VTU
   with vertex and cell fields. The tests read a square and a cube in all four formats and
   check areas, volumes, and boundary measures; `mesh-check` runs on 1 to 4 processes. Finite
@@ -446,7 +446,22 @@ G1 and G2 come before M3.
   norms, and the L2 error and residuals at the exact solution, to 1e-6 or better. Solvers are
   ones whose iterations do not depend on the numbering of the unknowns, which differs from
   DMPlex's (CG with Jacobi, LU); long CG runs drift apart by roundoff after about 60 iterations.
-  `make compare` has 612 configurations.
+- Step 3 of the unstructured meshes: `Mesh::distribute` orders the cells of a mesh held by
+  process 0 along a Hilbert curve through their centers (Skilling's algorithm, 31 bits per axis
+  in 2-D and 21 in 3-D) and cuts the curve into equal pieces. A vertex belongs to the lowest
+  process among its cells; the owners' vertices are numbered contiguously. Each process gets its
+  cells, then ghost cells, the other cells that touch a vertex it owns, so it has every cell
+  around what it owns (choice 10). A space gives each node the owner of its vertex, or for an
+  edge, of its vertex with the lower global number; the owner decides constraints, and other
+  processes ask it for the global number or the constraint of each node they hold. `FeResidual`
+  exchanges ghost values once through a star forest, then computes its owned rows from all its
+  cells: no reverse sum, and Jacobian rows built locally in both blocks. The coloring for
+  `-snes_jacobian fd` colors interior columns greedily with shared colors and boundary columns
+  (rows with off-process entries) with colors offset by those and distinct per process, which
+  covers columns that meet only in another process's rows. `mesh-check` and a new `fe-check`
+  check distribution, AD Jacobians against products and colored differences, and solves on 1
+  to 4 processes. ex12 matches C in 44 more configurations on each of 2 and 4 processes (test
+  mode and CG with Jacobi; LU stays on one), 156 in all, so `make compare` has 700.
 
 ## 14. Decisions
 
@@ -878,3 +893,13 @@ differences, as the Hessian products are.
    depend on parameters. Identity rows and closures on the space were the alternatives.
 9. *Solver entry.* Decision 13: a problem binds the space and the model, and `Snes::solve` takes
    it.
+10. *Parallel assembly.* Each process computes complete rows for what it owns from its cells and
+    ghost cells: one forward exchange of ghost values per residual or product, no reverse sum,
+    and Jacobian rows built without sending entries, as on `Da`. The ghost cells are computed
+    twice, AD included. The alternative computed each cell once and summed contributions at the
+    owners, as DMPlex does: less computation, but two exchanges per residual and matrix entries
+    sent on every Jacobian.
+11. *Distribution entry.* An explicit `Mesh::distribute()`; a mesh that is not distributed still
+    runs correctly, on process 0. Partitioner choices become its options, not new methods.
+    Distributing inside `read_gmsh` was the alternative; arrays would still need a separate
+    path.

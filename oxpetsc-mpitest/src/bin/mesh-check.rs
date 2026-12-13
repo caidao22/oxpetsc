@@ -1,7 +1,55 @@
 //! Checks reading Gmsh meshes on several processes: process 0 holds the mesh, and every process
-//! gets the dimension and the groups. Run it with any number of processes.
+//! gets the dimension and the groups. Then checks distribution: each cell and vertex has one
+//! owner, ghost cells touch owned vertices, and ghost vertices match their owners'. Run it with
+//! any number of processes.
 
-use oxpetsc::{CellType, Env, ErrorKind, Mesh, ReduceOp, Result};
+use oxpetsc::{CellType, Env, ErrorKind, Layout, Mesh, ReduceOp, Result, Sf};
+
+/// Checks the distributed copy of `whole`.
+fn check_distribution(whole: Mesh, facets: &str) -> Result<()> {
+    let world = whole.comm().clone();
+    let sum = |n: usize| world.all_reduce(n as u64, ReduceOp::Sum);
+    let (ncells, nvert) = (sum(whole.num_cells())?, sum(whole.num_vertices())?);
+    let mesh = whole.distribute()?;
+    assert_eq!(sum(mesh.num_owned_cells())?, ncells);
+    assert_eq!(sum(mesh.num_owned_vertices())?, nvert);
+    assert_eq!(mesh.vertex_layout().global_size() as u64, nvert);
+    let owned_v = mesh.num_owned_vertices();
+    for c in mesh.num_owned_cells()..mesh.num_cells() {
+        assert!(mesh.cell(c).iter().any(|&v| (v as usize) < owned_v));
+    }
+    let measure: f64 = (0..mesh.num_owned_cells())
+        .map(|c| mesh.cell_measure(c))
+        .sum();
+    assert!((world.all_reduce(measure, ReduceOp::Sum)? - 1.0).abs() < 1e-13);
+    // Ghost coordinates come from their owners.
+    let d = mesh.dim();
+    let roots = Layout::from_local(&world, owned_v * d)?;
+    let ghosts: Vec<i64> = (owned_v..mesh.num_vertices())
+        .flat_map(|v| (0..d as i64).map(move |k| (v, k)))
+        .map(|(v, k)| mesh.global_vertex(v) * d as i64 + k)
+        .collect();
+    let mut got = vec![0.0; ghosts.len()];
+    let sf = Sf::from_global_indices(&roots, &ghosts)?;
+    sf.bcast(&mesh.coordinates()[..owned_v * d], &mut got)?;
+    assert_eq!(got, mesh.coordinates()[owned_v * d..]);
+    // A facet is counted by the owner of its vertex with the lowest global number.
+    let group = mesh.group(facets).expect("the group exists");
+    let length: f64 = group
+        .simplices()
+        .filter(|s| {
+            let low = s.iter().min_by_key(|&&v| mesh.global_vertex(v as usize));
+            (*low.unwrap() as usize) < owned_v
+        })
+        .map(|s| mesh.simplex_measure(s))
+        .sum();
+    assert!((world.all_reduce(length, ReduceOp::Sum)? - 1.0).abs() < 1e-13);
+    if world.size() > 1 {
+        let again = mesh.distribute().unwrap_err();
+        assert_eq!(again.kind(), ErrorKind::Unsupported);
+    }
+    Ok(())
+}
 
 fn main() -> Result<()> {
     let env = Env::init()?;
@@ -36,6 +84,7 @@ fn main() -> Result<()> {
             .map(|g| g.tag() as i64 * (g.dim() as i64 + 1))
             .sum();
         assert_eq!(world.all_reduce(tags, ReduceOp::Max)?, tags);
+        check_distribution(mesh, "bottom")?;
     }
     // A missing file fails on every process.
     let err = Mesh::read_gmsh(world, format!("{dir}/missing.msh")).unwrap_err();

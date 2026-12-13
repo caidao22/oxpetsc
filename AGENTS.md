@@ -41,7 +41,7 @@ published.
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (162), ex14 (90), ex78 (30), ex12 (68), ex20adj (29), ex5adj (57), ex9adj (14)
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (162), ex14 (90), ex78 (30), ex12 (156), ex20adj (29), ex5adj (57), ex9adj (14)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 on the GPU (108) against C PETSc's CUDA build
 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19); C_OPTS adds options to the C runs only
 GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing; GPU_TIME=1 adds -log_view_gpu_time
@@ -95,5 +95,8 @@ selects the launcher.
 - M4 step 2 is done: `oxpetsc-fe` with symmetric quadrature, P1 and P2 Lagrange spaces,
   Dirichlet constraints from the model, and `FeModel` (`f0`/`f1`) with AD Jacobians and
   products. ex12 matches C PETSc in 68 configurations on one process.
-- Next in M4: distribution (Hilbert partitioner, ghosts, ex12 on 2 and 4 processes), then ex17
-  (elasticity) and TS ex45 with a TS problem trait (design section 16). GAMG is not planned.
+- M4 step 3 is done: `Mesh::distribute` (Hilbert curve partition, ghost cells around owned
+  vertices), owners compute their rows (design section 16, choices 10 and 11). ex12 matches C
+  PETSc in 156 configurations on 1, 2, and 4 processes.
+- Next in M4: ex17 (elasticity), then TS ex45 with a TS problem trait (design section 16).
+  GAMG is not planned.

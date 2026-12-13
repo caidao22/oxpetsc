@@ -2,10 +2,10 @@
 
 use crate::Quadrature;
 use crate::element::{Tabulation, local_edges};
-use oxpetsc_core::{LocalIndex, Result, Scalar, bail, ensure};
+use oxpetsc_core::{GlobalIndex, LocalIndex, Result, Scalar, bail, ensure};
 use oxpetsc_dm::Mesh;
-use oxpetsc_vec::{Layout, Vector};
-use std::collections::HashMap;
+use oxpetsc_vec::{Layout, Sf, Vector};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// The name [`FeModel::dirichlet`](crate::FeModel::dirichlet) gets for the whole boundary.
@@ -196,17 +196,30 @@ impl<'m> SpaceBuilder<'m> {
             }
         }
 
-        // Free nodes first, in node order; nodes no cell uses get no slot.
+        // Each node belongs to the owner of its vertex, or for an edge, of the vertex with the
+        // lower global number, which has every cell around the node.
+        let gid = |v: u32| mesh.global_vertex(v as usize);
+        let mut edge_of = vec![(0, 0); edges.len()];
+        for (&(a, b), &e) in &edges {
+            edge_of[e as usize] = if gid(a) < gid(b) { (a, b) } else { (b, a) };
+        }
+        let owner = |n: usize| {
+            mesh.vertex_owner(if n < nvert {
+                n
+            } else {
+                edge_of[n - nvert].0 as usize
+            })
+        };
+        let rank = mesh.comm().rank();
+
+        // Owned free nodes first, in node order; nodes no cell uses get no slot.
         let mut used = vec![false; nnodes];
         for &n in &cell_nodes {
             used[n as usize] = true;
         }
         let (mut slots, mut constrained) = (vec![UNUSED; nnodes], Vec::new());
         let mut free = 0;
-        for n in 0..nnodes {
-            if !used[n] {
-                continue;
-            }
+        for n in (0..nnodes).filter(|&n| used[n] && owner(n) == rank) {
             if group_of[n] == u16::MAX {
                 slots[n] = free;
                 free += 1;
@@ -215,7 +228,57 @@ impl<'m> SpaceBuilder<'m> {
                 constrained.push((n as u32, group_of[n]));
             }
         }
-        let layout = Layout::from_local(mesh.comm(), free as usize * self.components)?;
+        let nc = self.components;
+        let layout = Layout::from_local(mesh.comm(), free as usize * nc)?;
+
+        // Other nodes ask their owners for their global numbers, or their constraints.
+        let key = |n: usize| -> [GlobalIndex; 2] {
+            if n < nvert {
+                [gid(n as u32), -1]
+            } else {
+                let (a, b) = edge_of[n - nvert];
+                [gid(a), gid(b)]
+            }
+        };
+        let mut asks: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for n in (0..nnodes).filter(|&n| used[n] && owner(n) != rank) {
+            asks.entry(owner(n)).or_default().push(n);
+        }
+        let mut ghosts = Vec::new();
+        if mesh.comm().size() > 1 {
+            let node_start = layout.start() / nc as GlobalIndex;
+            let owned_edges: HashMap<(GlobalIndex, GlobalIndex), usize> = edge_of
+                .iter()
+                .enumerate()
+                .map(|(e, &(a, b))| ((gid(a), gid(b)), nvert + e))
+                .filter(|&(_, n)| owner(n) == rank)
+                .collect();
+            let answers = ask_owners(mesh, &asks, key, |k: [GlobalIndex; 2]| {
+                let n = if k[1] < 0 {
+                    (k[0] - mesh.vertex_layout().start()) as usize
+                } else {
+                    owned_edges[&(k[0], k[1])]
+                };
+                match slots[n] {
+                    s @ 0.. => node_start + s,
+                    s => -1 - constrained[(-1 - s) as usize].1 as GlobalIndex,
+                }
+            })?;
+            for (n, a) in asks.values().flatten().zip(answers) {
+                if a >= 0 {
+                    slots[*n] = free + ghosts.len() as i64;
+                    ghosts.push(a);
+                } else {
+                    slots[*n] = -1 - constrained.len() as i64;
+                    constrained.push((*n as u32, (-1 - a) as u16));
+                }
+            }
+        }
+        let leaves: Vec<GlobalIndex> = ghosts
+            .iter()
+            .flat_map(|&g| (0..nc as GlobalIndex).map(move |k| g * nc as GlobalIndex + k))
+            .collect();
+        let sf = Arc::new(Sf::from_global_indices(&layout, &leaves)?);
 
         // Per cell: det J, then J^{-T} row by row.
         let stride = 1 + dim * dim;
@@ -263,12 +326,55 @@ impl<'m> SpaceBuilder<'m> {
             constrained,
             names,
             layout,
+            owned_free: free as usize,
+            ghosts,
+            sf,
             geometry,
         })
     }
 }
 
 const UNUSED: i64 = i64::MIN;
+
+/// Sends the keys of the nodes in `asks` to their owners, which reply with `answer`, and returns
+/// the replies in the order of `asks`. Collective.
+fn ask_owners(
+    mesh: &Mesh,
+    asks: &BTreeMap<usize, Vec<usize>>,
+    key: impl Fn(usize) -> [GlobalIndex; 2],
+    answer: impl Fn([GlobalIndex; 2]) -> GlobalIndex,
+) -> Result<Vec<GlobalIndex>> {
+    let comm = mesh.comm();
+    let mut counts = vec![0_u64; comm.size()];
+    for (&r, nodes) in asks {
+        counts[r] = 2 * nodes.len() as u64;
+    }
+    let incoming = comm.all_to_all(&counts)?;
+    let from: Vec<(usize, usize)> = (0..comm.size())
+        .filter(|&r| incoming[r] > 0)
+        .map(|r| (r, incoming[r] as usize))
+        .collect();
+    let sends = asks
+        .iter()
+        .map(|(&r, nodes)| (r, nodes.iter().flat_map(|&n| key(n)).collect()))
+        .collect();
+    let asked = comm.exchange(sends, &from)?.wait()?;
+    let replies = from
+        .iter()
+        .zip(asked)
+        .map(|(&(r, _), keys)| {
+            let a = keys.chunks_exact(2).map(|k| answer([k[0], k[1]])).collect();
+            (r, a)
+        })
+        .collect();
+    let back: Vec<(usize, usize)> = asks.iter().map(|(&r, n)| (r, n.len())).collect();
+    Ok(comm
+        .exchange(replies, &back)?
+        .wait()?
+        .into_iter()
+        .flatten()
+        .collect())
+}
 
 /// A P1 or P2 Lagrange space on a [`Mesh`] (PETSc's `PetscFE` with a `PetscSection`): the nodes
 /// of each cell, their degrees of freedom, the Dirichlet constraints, and the quadrature and
@@ -277,6 +383,10 @@ const UNUSED: i64 = i64::MIN;
 /// The nodes are the vertices, and for P2 also the edge midpoints. Each node has one value per
 /// component. Constrained nodes are left out of the global vector, so a symmetric problem stays
 /// symmetric; their values come from the model.
+///
+/// On a distributed mesh, a node belongs to the owner of its vertex, or for an edge, of its vertex
+/// with the lower global number. Each process holds the nodes of its cells, ghost cells
+/// included, and gets the values of nodes it does not own from their owners.
 #[derive(Clone, Debug)]
 pub struct Space<'m> {
     mesh: &'m Mesh,
@@ -292,6 +402,11 @@ pub struct Space<'m> {
     pub(crate) constrained: Vec<(u32, u16)>,
     names: Vec<String>,
     layout: Arc<Layout>,
+    // Owned free nodes have slots 0..owned_free, and ghost free nodes the slots after, whose
+    // global numbers are in ghosts.
+    pub(crate) owned_free: usize,
+    ghosts: Vec<GlobalIndex>,
+    sf: Arc<Sf>,
     pub(crate) geometry: Vec<f64>,
 }
 
@@ -331,7 +446,7 @@ impl<'m> Space<'m> {
         Vector::new(&self.layout)
     }
 
-    /// The number of nodes on this process, constrained or not.
+    /// The number of nodes on this process, constrained or not, ghost nodes included.
     pub fn num_nodes(&self) -> usize {
         self.slots.len()
     }
@@ -385,7 +500,7 @@ impl<'m> Space<'m> {
         let u = u.cpu_mut()?;
         let nc = self.components;
         for (n, &s) in self.slots.iter().enumerate() {
-            if s >= 0 {
+            if (0..self.owned_free as i64).contains(&s) {
                 let v = f(self.node_position(n));
                 for c in 0..nc {
                     u[s as usize * nc + c] = T::from_f64(v[c]);
@@ -393,6 +508,20 @@ impl<'m> Space<'m> {
             }
         }
         Ok(())
+    }
+
+    /// Sets `local` to the free values on this process: the values of `u`, then the ghost values
+    /// from their owners. Collective.
+    pub(crate) fn ghosted<T: Scalar>(&self, u: &[T], local: &mut Vec<T>) -> Result<()> {
+        let n = self.owned_free * self.components;
+        local.resize(n + self.ghosts.len() * self.components, T::zero());
+        local[..n].copy_from_slice(u);
+        self.sf.bcast(u, &mut local[n..])
+    }
+
+    /// The global numbers of the ghost free nodes, in slot order.
+    pub(crate) fn ghosts(&self) -> &[GlobalIndex] {
+        &self.ghosts
     }
 
     pub(crate) fn cell_stride(&self) -> usize {
