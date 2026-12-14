@@ -12,6 +12,9 @@ default = ["mpi", "faer"]
 mpi = ["oxpetsc-core/mpi", "oxpetsc-vec/mpi", "oxpetsc-mat/mpi"]
 # Sparse direct solvers from the pure-Rust faer crate.
 faer = ["dep:faer"]
+# hypre's BoomerAMG (-pc_type hypre). Needs HYPRE_DIR with include/ and lib/ at build time and
+# $HYPRE_DIR/lib on LD_LIBRARY_PATH at run time.
+hypre = ["mpi"]
 
 [dependencies]
 oxpetsc-core.workspace = true

@@ -5,6 +5,7 @@
 //!
 #![doc = include_str!("../options.md")]
 
+pub mod boomeramg;
 mod cg;
 #[cfg(feature = "faer")]
 mod direct;
@@ -12,6 +13,8 @@ mod gmres;
 mod ksp;
 mod pc;
 
+#[cfg(feature = "hypre")]
+pub use boomeramg::BoomerAmg;
 #[cfg(feature = "faer")]
 pub use direct::{Direct, Factorization};
 pub use ksp::{ConvergedReason, Ksp, KspType, SolveInfo};
@@ -26,7 +29,12 @@ mod tests {
         let options = oxpetsc_core::Options::new();
         let mut ksp = crate::Ksp::<f64>::new(&oxpetsc_core::Comm::serial());
         ksp.set_from_options(&options).unwrap();
-        let table = options.table(&["Krylov solver (KSP)", "Preconditioner (PC)"]);
+        let mut table = options.table(&["Krylov solver (KSP)", "Preconditioner (PC)"]);
+        let hypre = oxpetsc_core::Options::new();
+        hypre.parse_str("-pc_type boomeramg");
+        crate::pc::PcConfig::read(&hypre.with_prefix("")).unwrap();
+        let amg = hypre.table(&["BoomerAMG"]);
+        table.push_str(amg.trim_start_matches("# Options\n"));
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/options.md");
         if std::env::var_os("OXPETSC_BLESS").is_some() {
             std::fs::write(path, &table).unwrap();

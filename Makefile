@@ -2,13 +2,17 @@
 #   Checks formatting, lints, documentation, and tests, with MPI and without (--no-default-features).
 # Usage: make check-cuda
 #   Runs the tests that need a CUDA GPU. NVRTC must be on LD_LIBRARY_PATH.
+# Usage: make check-hypre HYPRE_DIR=...
+#   Lints and tests the hypre feature. $HYPRE_DIR/lib must be on LD_LIBRARY_PATH.
 # Usage: make compare PETSC_DIR=... PETSC_ARCH=...
 #   Compares the examples ex2, ex19, ex14, ex78, ex12, ex17, ex20adj, ex5adj, ex9adj, and ex45 with
 #   their PETSc originals over solver configurations and process counts.
 # Usage: make compare-cuda PETSC_DIR=... PETSC_ARCH=...
 #   Compares ex2 on the GPU with PETSc's CUDA build (-vec_type cuda -mat_type aijcusparse).
+# Usage: make compare-hypre PETSC_DIR=... PETSC_ARCH=...
+#   Compares ex2 with BoomerAMG against PETSc's PCHYPRE; PETSC_ARCH must have hypre.
 
-.PHONY: check check-cuda compare compare-cuda
+.PHONY: check check-cuda check-hypre compare compare-cuda compare-hypre
 
 check:
 	cargo fmt --check
@@ -22,6 +26,10 @@ check:
 check-cuda:
 	cargo test -p oxpetsc-vec --features cuda
 	cargo test -p oxpetsc-mpitest --features cuda gpu_check
+
+check-hypre:
+	cargo clippy --workspace --all-targets --features oxpetsc-mpitest/hypre -- -D warnings
+	cargo test -p oxpetsc-mpitest --features hypre hypre_check
 
 compare:
 	scripts/compare-ex2.sh
@@ -37,3 +45,6 @@ compare:
 
 compare-cuda:
 	GPU=1 scripts/compare-ex2.sh
+
+compare-hypre:
+	HYPRE=1 scripts/compare-ex2.sh

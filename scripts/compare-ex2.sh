@@ -5,11 +5,16 @@
 # both are below ATOL, where only rounding is left (exact solves with LU or Cholesky reach 2e-12).
 # With GPU=1, both run on the GPU (C with -vec_type cuda -mat_type aijcusparse, oxpetsc with
 # -device cuda) over the configurations whose preconditioners run there; PETSC_ARCH must have CUDA.
+# With HYPRE=1, both use hypre's BoomerAMG; PETSC_ARCH must have hypre, which oxpetsc links from
+# HYPRE_DIR (default $PETSC_DIR/$PETSC_ARCH). A configuration "ox|C" gives oxpetsc's options and
+# PCHYPRE's equivalent; PCHYPRE's differ from hypre's defaults, which oxpetsc keeps, so C gets
+# hypre's defaults spelled out.
 set -euo pipefail
 : "${PETSC_DIR:?set PETSC_DIR}" "${PETSC_ARCH:?set PETSC_ARCH}"
 RTOL=${RTOL:-1e-3}
 ATOL=${ATOL:-1e-11}
 GPU=${GPU:-0}
+HYPRE=${HYPRE:-0}
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$root/target/petsc-ref
 mkdir -p "$out"
@@ -26,6 +31,11 @@ if [[ $GPU == 1 ]]; then
   c_opts=(-vec_type cuda -mat_type aijcusparse)
   ox_opts=(-device cuda)
   features=(--features oxpetsc/cuda)
+fi
+if [[ $HYPRE == 1 ]]; then
+  export HYPRE_DIR=${HYPRE_DIR:-$prefix}
+  export LD_LIBRARY_PATH=$HYPRE_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+  features=(--features oxpetsc/hypre)
 fi
 (cd "$root" && cargo build -q --example ex2 "${features[@]}")
 ox=$root/target/debug/examples/ex2
@@ -66,6 +76,30 @@ if [[ $GPU == 1 ]]; then
     "-ksp_type fgmres -pc_type none -ksp_initial_guess_nonzero"
   )
 fi
+if [[ $HYPRE == 1 ]]; then
+  p=-pc_hypre_boomeramg
+  # hypre's defaults in PCHYPRE's options: coarsening and interpolation (cc), smoothers (cs).
+  cc="-pc_type hypre ${p}_coarsen_type HMIS ${p}_interp_type ext+i ${p}_P_max 4 ${p}_min_coarse_size 0"
+  cs="${p}_relax_type_down l1-Gauss-Seidel ${p}_relax_type_up backward-l1-Gauss-Seidel"
+  h="$cc $cs ${p}_no_CF"
+  a=-boomeramg
+  configs=(
+    "-pc_type boomeramg|$h"
+    "-ksp_type cg -pc_type boomeramg|-ksp_type cg $h"
+    "-pc_type boomeramg ${a}_cycle w|$h ${p}_cycle_type W"
+    "-pc_type boomeramg ${a}_coarsening falgout ${a}_interpolation classical ${a}_interp_max_entries 0 ${a}_smoother hybrid-ssor ${a}_cf_relaxation|-pc_type hypre ${p}_min_coarse_size 0"
+    "-pc_type boomeramg ${a}_coarsening pmis ${a}_aggressive_levels 1|$h ${p}_coarsen_type PMIS ${p}_agg_nl 1"
+    "-pc_type boomeramg ${a}_coarsening cljp ${a}_interpolation standard|$h ${p}_coarsen_type CLJP ${p}_interp_type standard"
+    "-ksp_type cg -pc_type boomeramg ${a}_smoother l1-jacobi|-ksp_type cg $cc ${p}_no_CF ${p}_relax_type_all l1scaled-Jacobi"
+    "-pc_type boomeramg ${a}_smoother jacobi ${a}_smoother_weight 0.8|$cc ${p}_no_CF ${p}_relax_type_all Jacobi ${p}_relax_weight_all 0.8"
+    "-pc_type boomeramg ${a}_cycles 2 ${a}_sweeps 2|$h ${p}_max_iter 2 ${p}_grid_sweeps_down 2 ${p}_grid_sweeps_up 2"
+    "-pc_type boomeramg ${a}_strong_threshold 0.5 ${a}_cf_relaxation|$cc $cs ${p}_strong_threshold 0.5"
+    "-ksp_type fgmres -pc_type boomeramg ${a}_smoother hybrid-gs|-ksp_type fgmres $cc ${p}_no_CF ${p}_relax_type_down SOR/Jacobi ${p}_relax_type_up backward-SOR/Jacobi"
+    "-pc_type boomeramg ${a}_post_smoother l1-gs|$cc ${p}_no_CF ${p}_relax_type_all l1-Gauss-Seidel"
+    "-pc_type boomeramg ${a}_max_levels 2 ${a}_coarse_solver hybrid-ssor|$h ${p}_max_levels 2 ${p}_relax_type_coarse symmetric-SOR/Jacobi"
+    "-pc_type boomeramg ${a}_interp_trunc 0.3 ${a}_coarse_size 20|$h ${p}_truncfactor 0.3 ${p}_max_coarse_size 20"
+  )
+fi
 grids=("8 7" "32 32" "100 50")
 procs=(1 2 4)
 fail=0
@@ -73,9 +107,11 @@ printf '%-3s %-8s %-40s %6s %6s %-12s %-12s %s\n' np grid options its_c its_ox e
 for np in "${procs[@]}"; do
   for grid in "${grids[@]}"; do
     read -r m n <<<"$grid"
-    for cfg in "${configs[@]}"; do
+    for both in "${configs[@]}"; do
+      cfg=${both%%|*}
+      ccfg=${both#*|}
       # shellcheck disable=SC2086
-      c=$("$mpiexec" -n "$np" "$out/ex2" -m "$m" -n "$n" $cfg "${c_opts[@]}")
+      c=$("$mpiexec" -n "$np" "$out/ex2" -m "$m" -n "$n" $ccfg "${c_opts[@]}")
       # shellcheck disable=SC2086
       o=$("$mpiexec" -n "$np" "$ox" -m "$m" -n "$n" $cfg "${ox_opts[@]}")
       read -r ec ic < <(sed -n 's/^Norm of error \(.*\) iterations \(.*\)$/\1 \2/p' <<<"$c")

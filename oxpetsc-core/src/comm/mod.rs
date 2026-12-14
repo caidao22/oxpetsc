@@ -182,6 +182,17 @@ impl Comm {
         }
     }
 
+    /// The MPI handle, for libraries such as hypre; `None` for [`Comm::serial`]. The handle stays
+    /// valid while the `Comm` or a clone of it lives.
+    #[cfg(feature = "mpi")]
+    #[doc(hidden)]
+    pub fn raw_mpi(&self) -> Option<mpi_sys::MPI_Comm> {
+        match &self.backend {
+            Backend::Serial => None,
+            Backend::Mpi(c) => Some(c.raw()),
+        }
+    }
+
     /// Waits until all processes reach this call.
     ///
     /// # Errors

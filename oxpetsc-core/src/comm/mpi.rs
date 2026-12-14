@@ -174,6 +174,10 @@ impl MpiComm {
         })
     }
 
+    pub(crate) fn raw(&self) -> ffi::MPI_Comm {
+        self.raw
+    }
+
     pub(crate) fn rank(&self) -> usize {
         self.rank
     }

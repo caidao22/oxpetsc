@@ -26,6 +26,14 @@ Changes that users see. oxpetsc has not had a release yet.
   on by default), on one process or as block Jacobi blocks (`-sub_pc_type lu`), for `f32`,
   `f64`, and their complex types. The analysis of a pattern is reused.
 
+### Algebraic multigrid (M5)
+
+- hypre's BoomerAMG (`-pc_type boomeramg`, feature `hypre`), linked from `HYPRE_DIR`, for real
+  scalars on any number of processes. `boomeramg::Config` holds the settings, which the
+  `-boomeramg_*` options fill; the defaults are hypre's. hypre works on the vectors' arrays
+  without copies; it needs hypre 2.33 or later. `ErrorKind::Library` reports errors from
+  external libraries.
+
 ### Unstructured meshes (M4)
 
 - `Mesh`: triangles and tetrahedra from Gmsh files (MSH 2.2 and 4.1, ASCII and binary) or
@@ -111,6 +119,7 @@ Changes that users see. oxpetsc has not had a release yet.
 
 - `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex12, ex17, ex20adj, ex5adj, ex9adj, and
   ex45 beside their ports in 1016 configurations on 1, 2, and 4 processes; `make compare-cuda` runs ex2 on the GPU beside PETSc's
-  CUDA build in 108.
-- `scripts/bench.py` times the ports against an optimized PETSc, on the CPU or with `GPU=1`;
+  CUDA build in 108, and `make compare-hypre` runs ex2 with BoomerAMG beside PCHYPRE in 126.
+- `scripts/bench.py` times the ports against an optimized PETSc, on the CPU, with `GPU=1`, or with
+  hypre (`HYPRE=1`);
   ex12, ex17, and ex45 run on meshes it generates with Gmsh.

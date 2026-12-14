@@ -23,6 +23,10 @@ pub mod log;
 pub mod options;
 pub mod scalar;
 
+#[cfg(feature = "mpi")]
+#[doc(hidden)]
+pub use mpi_sys;
+
 pub use comm::{Comm, CommData, DataKind, Exchange, ReduceOp};
 pub use device::{Device, MatMultKernel, MemSpace};
 pub use dual::Dual;

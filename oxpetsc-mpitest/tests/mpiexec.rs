@@ -122,6 +122,19 @@ fn gpu_check() {
     }
 }
 
+#[cfg(feature = "hypre")]
+#[test]
+fn hypre_check() {
+    for &n in process_counts() {
+        let out = run(env!("CARGO_BIN_EXE_hypre-check"), n);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.starts_with(&format!("hypre-check: ok on {n} processes")),
+            "{stdout}"
+        );
+    }
+}
+
 #[test]
 fn mesh_check() {
     for &n in process_counts() {

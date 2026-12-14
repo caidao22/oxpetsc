@@ -109,6 +109,8 @@ this figure from its logs.
 - On unstructured meshes (ex12, ex17, ex45), finite element residuals take 0.04 to 0.20 of C's
   time and AD Jacobians 0.08 to 0.54 of C's hand-written ones; explicit steps of the heat
   equation take 0.13 to 0.29. Solves on one process take 0.86 to 1.14.
+- With hypre's BoomerAMG, preconditioner setup takes 0.84 to 0.96 of C's time and
+  applications 0.98 to 1.03; whole ex2 runs take 0.65 to 0.95.
 - Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. Matrix products have no
   inodes, so elasticity solves take up to 1.12 times C's time. On the CPU, VecNorm and
   VecMDot are up to 1.3 times slower than OpenBLAS.
@@ -120,7 +122,7 @@ and requires the same iteration counts and matching error or function norms.
 
 | Tutorial | Problem | Configurations | What matches |
 | --- | --- | ---: | --- |
-| [`ex2`](oxpetsc/examples/ex2.rs) | Poisson, linear solve | 162 on the CPU, 108 on the GPU | iterations; error norms; residual histories to about 1e-11 |
+| [`ex2`](oxpetsc/examples/ex2.rs) | Poisson, linear solve | 162 on the CPU, 108 on the GPU, 126 with hypre's BoomerAMG | iterations; error norms; residual histories to about 1e-11 |
 | [`ex19`](oxpetsc/examples/ex19.rs) | driven cavity, Newton | 162 | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians |
 | [`ex14`](oxpetsc/examples/ex14.rs) | Bratu problem in 3-D | 90 | all steps, with exact, finite-difference, AD, and matrix-free Jacobians |
 | [`ex78`](oxpetsc/examples/ex78.rs) | `u'' = f` on a periodic 1-D grid | 30 | all steps; periodic coupling and colorings |
@@ -140,7 +142,9 @@ cargo run --release --no-default-features --example ex2 -- -ksp_type cg -pc_type
 
 `--no-default-features` builds without MPI and needs no system libraries; it also leaves out the
 sparse direct solvers (`-pc_type lu|cholesky`, from the pure-Rust faer crate), which
-`--features oxpetsc/faer` adds back. The default build uses MPI, found through `mpicc` or
+`--features oxpetsc/faer` adds back. `--features oxpetsc/hypre` adds hypre's BoomerAMG
+(`-pc_type boomeramg`) from the hypre 2.33 or later installation in `HYPRE_DIR`, whose `lib` must be on
+`LD_LIBRARY_PATH` at run time. The default build uses MPI, found through `mpicc` or
 `MPI_PKG_CONFIG`, and needs `libclang`:
 
 ```sh
@@ -223,13 +227,11 @@ flowchart LR
   G2 --> M3["M3 · time integrators<br/>with discrete adjoints"]
   G2 --> G3["G3 · residuals, AD, and<br/>assembly on the GPU"]
   M3 --> M4["M4 · direct solvers,<br/>unstructured meshes"]
-  M4 --> M5["M5 · TAO, scalable<br/>preconditioner"]
+  M4 --> M5["M5 · multigrid, hypre,<br/>TAO"]
   classDef done fill:#2dd4bf,stroke:#0f766e,color:#0b1020
   classDef next fill:#fbbf24,stroke:#b45309,color:#0b1020
-  classDef later fill:#a78bfa,stroke:#6d28d9,color:#0b1020
   class M0,M1,M2,G1,G2,M3,M4 done
-  class G3 next
-  class M5 later
+  class G3,M5 next
 ```
 
 The design, its decisions, and the GPU plan are in [`docs/design.md`](docs/design.md).
@@ -243,7 +245,8 @@ make check                                      # formatting, lints, docs, and t
 make check-cuda                                 # tests that need a CUDA GPU
 make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, ex45, and the TS adjoint examples against C PETSc
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2 on the GPU against C PETSc's CUDA build
-python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj; GPU=1)
+make compare-hypre PETSC_DIR=... PETSC_ARCH=... # ex2 with BoomerAMG against C PETSc's PCHYPRE
+python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj; GPU=1, HYPRE=1)
 python3 scripts/readme_figures.py               # the figures in this README, from the bench logs
 ```
 
@@ -258,7 +261,7 @@ shift with unrelated code changes. A program that uses oxpetsc can set the same 
 | `oxpetsc-core` | communicators, options, errors, logging, scalars and dual numbers, devices |
 | `oxpetsc-vec` | layouts, distributed vectors, star forests, CUDA vectors |
 | `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
-| `oxpetsc-ksp` | Krylov solvers, preconditioners, sparse direct solvers through faer |
+| `oxpetsc-ksp` | Krylov solvers, preconditioners, sparse direct solvers through faer, hypre's BoomerAMG |
 | `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation, unstructured meshes from Gmsh and their distribution |
 | `oxpetsc-snes` | Newton's method and line searches, the `NonlinearProblem` trait |
 | `oxpetsc-ts` | time integrators, models, discrete adjoints, checkpoints |

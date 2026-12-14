@@ -6,7 +6,8 @@ Usage: bench.py (ex2|ex19|ex5adj|ex12|ex17|ex45)
 Needs PETSC_DIR and PETSC_ARCH (an optimized PETSc build). Builds the C tutorial in
 target/petsc-bench. Reports the best of REPEAT runs of each configuration. Times are the maximum
 over processes. C_OPTS adds options to the C runs only, for example "-vec_mdot_use_gemv 0".
-Options after "|" in a configuration go to oxpetsc only, for example ex19's AD Jacobian.
+Options after "|" in a configuration go to oxpetsc only, for example ex19's AD Jacobian; a third
+entry gives C's options when they differ, as for BoomerAMG.
 BLAS runs single-threaded, so it does not oversubscribe the MPI processes.
 
 The finite element examples run on meshes that Gmsh (GMSH, default gmsh) generates from
@@ -16,6 +17,9 @@ With GPU=1, both run on the GPU: C with -vec_type cuda -mat_type aijcusparse, ox
 -device cuda, on PROCS processes (default 1). GPU kernels run asynchronously, so only the totals
 are meaningful; GPU_TIME=1 adds -log_view_gpu_time to both, which times each kernel and makes the
 event times meaningful at some cost.
+
+With HYPRE=1, ex2 runs with hypre's BoomerAMG; PETSC_ARCH must have hypre, which oxpetsc links
+from HYPRE_DIR (default $PETSC_DIR/$PETSC_ARCH).
 """
 
 import os
@@ -26,8 +30,15 @@ import sys
 REPEAT = int(os.environ.get("REPEAT", "3"))
 C_OPTS = os.environ.get("C_OPTS", "").split()
 GPU = os.environ.get("GPU") == "1"
+HYPRE = os.environ.get("HYPRE") == "1"
 PROCS = [int(p) for p in os.environ.get("PROCS", "1" if GPU else "1 2 4").split()]
 GPU_TIME = ["-log_view_gpu_time"] if os.environ.get("GPU_TIME") == "1" else []
+# hypre's BoomerAMG defaults, which oxpetsc keeps, in PCHYPRE's options.
+HYPRE_DEFAULTS = ("-pc_type hypre -pc_hypre_boomeramg_coarsen_type HMIS "
+                  "-pc_hypre_boomeramg_interp_type ext+i -pc_hypre_boomeramg_P_max 4 "
+                  "-pc_hypre_boomeramg_min_coarse_size 0 -pc_hypre_boomeramg_no_CF "
+                  "-pc_hypre_boomeramg_relax_type_down l1-Gauss-Seidel "
+                  "-pc_hypre_boomeramg_relax_type_up backward-l1-Gauss-Seidel")
 # For each example: the C source, the events to report, the configurations, the grids as a name
 # and options, and the pattern of the iteration count in the output.
 EXAMPLES = {
@@ -49,6 +60,17 @@ EXAMPLES = {
         ],
         "gpu_grids": [("1000x1000", "-m 1000 -n 1000 -ksp_max_it 300"),
                       ("2000x2000", "-m 2000 -n 2000 -ksp_max_it 300")],
+        # BoomerAMG with hypre's defaults, and with PCHYPRE's; each as (name, oxpetsc, C).
+        "hypre_events": ["KSPSolve", "PCSetUp", "PCApply", "MatMult"],
+        "hypre_configs": [
+            ("cg+amg", "-ksp_type cg -pc_type boomeramg", f"-ksp_type cg {HYPRE_DEFAULTS}"),
+            ("gmres+amg", "-pc_type boomeramg", HYPRE_DEFAULTS),
+            ("cg+petsc", "-ksp_type cg -pc_type boomeramg -boomeramg_coarsening falgout "
+             "-boomeramg_interpolation classical -boomeramg_interp_max_entries 0 "
+             "-boomeramg_smoother hybrid-ssor -boomeramg_cf_relaxation",
+             "-ksp_type cg -pc_type hypre -pc_hypre_boomeramg_min_coarse_size 0"),
+        ],
+        "hypre_grids": [("1000x1000", "-m 1000 -n 1000"), ("2000x2000", "-m 2000 -n 2000")],
     },
     "ex19": {
         "source": "src/snes/tutorials/ex19.c",
@@ -185,10 +207,16 @@ def main():
         sys.exit(f"usage: {sys.argv[0]} ({'|'.join(EXAMPLES)})")
     name = sys.argv[1]
     ex = EXAMPLES[name]
-    events = ex["events"]
+    if HYPRE and "hypre_configs" not in ex:
+        sys.exit(f"{name} has no hypre configurations")
+    events = ex["hypre_events"] if HYPRE else ex["events"]
     petsc_dir, arch = os.environ["PETSC_DIR"], os.environ["PETSC_ARCH"]
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     prefix = os.path.join(petsc_dir, arch)
+    if HYPRE:
+        hypre_dir = ENV.setdefault("HYPRE_DIR", prefix)
+        ENV["LD_LIBRARY_PATH"] = ":".join(
+            p for p in [os.path.join(hypre_dir, "lib"), ENV.get("LD_LIBRARY_PATH")] if p)
     variables = open(os.path.join(prefix, "lib/petsc/conf/petscvariables")).read()
     cc = re.search(r"^CC = (.*)$", variables, re.M).group(1)
     cflags = re.search(r"^CC_FLAGS = (.*)$", variables, re.M).group(1).split()
@@ -202,11 +230,15 @@ def main():
          f"-I{os.path.dirname(source)}", source, *extra, "-o", c_ex, f"-L{prefix}/lib",
          f"-Wl,-rpath,{prefix}/lib", "-lpetsc", "-lm"])
     features = ["--features", "oxpetsc/cuda"] if GPU else []
+    if HYPRE:
+        features = ["--features", "oxpetsc/hypre"]
     subprocess.run(["cargo", "build", "-q", "--release", "--example", name, *features], cwd=root,
-                   check=True)
+                   check=True, env=ENV)
     if GPU and "gpu_configs" not in ex:
         sys.exit(f"{name} has no GPU configurations")
     configs, grids = (ex["gpu_configs"], ex["gpu_grids"]) if GPU else (ex["configs"], ex["grids"])
+    if HYPRE:
+        configs, grids = ex["hypre_configs"], ex["hypre_grids"]
     c_opts = ex.get("c_opts", "").split()
     fe_opts = [] if isinstance(grids, list) else ["-ksp_converged_reason"]
     c_gpu = ["-vec_type", "cuda", "-mat_type", "aijcusparse", *GPU_TIME] if GPU else []
@@ -226,11 +258,13 @@ def main():
     cases = [(g, c) for g in grids for c in configs] if isinstance(grids, list) else [
         (g, c) for c in configs for g in fe_grids(root, grids, "-explicit" in c[1])]
     for np in PROCS:
-        for (grid, grid_opts), (config, opts) in cases:
+        for (grid, grid_opts), (config, opts, *c_only) in cases:
                 common, _, ox_only = opts.partition("|")
+                if c_only:  # separate options for each side
+                    common, ox_only, c_only = "", common, c_only[0].split()
                 args = [*grid_opts.split(), *common.split(), "-log_view", *fe_opts]
-                ic, c = best([mpiexec, "-n", str(np), c_ex, *args, *c_gpu, *c_opts, *C_OPTS],
-                             parse_c_ex, ex["iterations"])
+                ic, c = best([mpiexec, "-n", str(np), c_ex, *args, *c_only, *c_gpu, *c_opts,
+                              *C_OPTS], parse_c_ex, ex["iterations"])
                 io, o = best([mpiexec, "-n", str(np), ox_ex, *args, *ox_gpu, *ox_only.split()],
                              parse_ox_ex, ex["iterations"])
                 its = str(ic) if ic == io else f"{ic}/{io}"

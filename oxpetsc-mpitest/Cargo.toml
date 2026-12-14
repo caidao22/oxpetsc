@@ -11,6 +11,7 @@ publish = false
 default = ["mpi"]
 mpi = ["oxpetsc/mpi"]
 cuda = ["oxpetsc/cuda"]
+hypre = ["oxpetsc/hypre"]
 
 [dependencies]
 oxpetsc.workspace = true
@@ -19,6 +20,10 @@ num-complex.workspace = true
 [[bin]]
 name = "gpu-check"
 required-features = ["cuda"]
+
+[[bin]]
+name = "hypre-check"
+required-features = ["hypre"]
 
 [lints]
 workspace = true

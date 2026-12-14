@@ -192,7 +192,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
 | M3 | time integrators with discrete adjoints (decision 10); models for SNES and TS (decision 11) | `ex20adj`, then `ex5adj`, match C PETSc's gradients |
 | M4 | sparse direct solvers through faer (done); unstructured simplicial meshes from Gmsh, P1 and P2 Lagrange, models at quadrature points (decision 12) | `-pc_type lu` and `cholesky` match C PETSc; SNES ex12, ex17, and TS ex45 match C PETSc on DMPlex |
-| M5 | TAO; the scalable preconditioner for unstructured meshes; quadrilaterals, hexahedra, and finite volumes | to be planned after M4 |
+| M5 | hypre's BoomerAMG (done); native multigrid, geometric and p-multigrid, smoothed aggregation (decision 14); TAO; quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
 
@@ -510,6 +510,24 @@ G1 and G2 come before M3.
   `simple` partitioner on the file's cell order, and C's solves do not scale on 2 and 4
   processes; parallel solve times are not compared.
 
+### M5 results
+
+- hypre's BoomerAMG (decision 14): `-pc_type boomeramg` with feature `hypre`, linked from
+  `HYPRE_DIR` (hypre 3.2.1, built with CUDA, run on the host as PCHYPRE runs it for host
+  matrices). The matrix is copied into hypre's IJ interface row by row, with diagonal and
+  off-diagonal sizes given, so hypre stores it as PCHYPRE's conversion does. ex2 matches
+  PCHYPRE, given the same settings in its options, in 126 configurations (14 settings on three
+  grids and 1, 2, and 4 processes): iterations and error norms, and residual histories to 13
+  digits.
+- Timing against `arch-leapfrog-cuda-opt` (`HYPRE=1 scripts/bench.py ex2`, 1000x1000 and
+  2000x2000 grids, CG and GMRES with hypre's defaults and CG with PCHYPRE's, on 1, 2, and 4
+  processes, C given the same settings). PCSetUp takes 0.84 to 0.96 of C's time, PCApply 0.98
+  to 1.03, KSPSolve 0.99 to 1.02, and the total 0.65 to 0.95. Applications copied the vectors
+  into and out of hypre at first and took 1.01 to 1.06; lending hypre the arrays removed the
+  difference. On this 2-D problem hypre's defaults set up 1.13 to 1.25 times slower than
+  PCHYPRE's and solve 0.65 to 1.07 times as long; the 2000x2000 CG total is 1.12 times
+  PCHYPRE's on one process and 0.89 on four.
+
 ## 14. Decisions
 
 1. **Decided: stable core, nightly optional.** Everything builds on stable Rust. Cargo features
@@ -611,7 +629,7 @@ G1 and G2 come before M3.
     are sources of meshes and baselines. The first version has triangles and tetrahedra, P1 and
     P2 Lagrange spaces, models in PETSc's `f0`/`f1` form at quadrature points with AD in place
     of `g0` to `g3`, a native Hilbert-curve partitioner, and matrix-free AD products besides
-    assembled Jacobians. GAMG is not planned; the scalable preconditioner is chosen in M5.
+    assembled Jacobians. The scalable preconditioner is decision 14.
     Section 16 gives the design.
 13. **Decided: solvers take problems through traits; discretizations bind models to them.**
     Each solver states what it needs as a trait over vectors and matrices: `NonlinearProblem`
@@ -633,6 +651,31 @@ G1 and G2 come before M3.
     matrix (twice the memory) and a matrix passed by the caller, as in PETSc's
     `SNESSetJacobian`, were the alternatives to the problem owning it. The binding types are
     named for the function they give, `GridResidual` and `FeResidual`, not as kinds of problem.
+14. **Decided: native multigrid, with hypre's BoomerAMG beside it** (2026-12-13). The scalable
+    preconditioner has four parts: a native multigrid framework (levels, smoothers, coarse
+    solves, and cycles, as PCMG); native geometric multigrid on `Da` and matrix-free
+    p-multigrid on finite element spaces; a native smoothed-aggregation AMG for vector problems
+    such as elasticity, with near-null spaces taken from the space (GAMG's role, designed for
+    oxpetsc rather than ported); and hypre's BoomerAMG (feature `hypre`), the scalar AMG and a
+    coarse solver for the others. BoomerAMG came first. It links the user's hypre from
+    `HYPRE_DIR` through hand-written bindings for about 50 functions, with the integer types
+    from `HYPRE_config.h`; builds in single, long double, complex, or mixed precision are
+    refused. hypre solves in place on oxpetsc's vector arrays, lent through
+    `HYPRE_IJVectorSetData` (hypre 2.33 or later), so applications copy nothing and need none
+    of hypre's internal headers, which PCHYPRE uses to swap pointers. The matrix is copied
+    into hypre's format at setup, since hypre stores each row's diagonal entry first. The
+    interface is oxpetsc's, not PCHYPRE's: a typed `boomeramg::Config` that the
+    `-boomeramg_*` options fill, with names the native multigrid will share (cycle, levels,
+    smoother, sweeps, coarse size), and hypre's current defaults (HMIS, extended+i
+    interpolation with four entries per row, l1-Gauss-Seidel forward then backward) rather
+    than PCHYPRE's, which are hypre's old ones (Falgout, classical, no limit, hybrid SSOR). The
+    smoother after the coarse correction defaults to the adjoint of the one before, so cycles
+    stay symmetric for CG. PETSc's names (`-pc_hypre_boomeramg_*`) and defaults were the
+    alternative; the compare scripts translate between the two. The other alternatives were hypre alone (Ruge-Stüben AMG is weaker than smoothed aggregation on
+    elasticity, and hypre's nodal coarsening ignores eliminated component constraints, hypre
+    issue 1495), native AMG alone (years to match BoomerAMG's robustness and GPU support), a
+    port of GAMG (C tied to PETSc's matrix internals), and bindgen (libclang at build time for
+    a small interface).
 
 ## 15. GPUs
 
@@ -889,7 +932,7 @@ distribution, degree-of-freedom maps, the cell loop, quadrature, element geometr
 The physics is written once over `Scalar`, as in decision 11, so Jacobians, adjoints, Hessian
 products, and tangents come from AD as they do on `Da`. AD is lost only where another library
 owns assembly, so oxpetsc does not link MFEM, deal.II, or Firedrake. They serve as sources of
-meshes and as baselines run beside oxpetsc, as C PETSc is now. GAMG is not planned. Direct
+meshes and as baselines run beside oxpetsc, as C PETSc is now. Multigrid is decision 14. Direct
 solves use the pure-Rust faer crate now and MUMPS later, behind a feature.
 
 **Layers.**

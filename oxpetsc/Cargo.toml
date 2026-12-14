@@ -11,6 +11,7 @@ publish.workspace = true
 default = ["mpi", "faer"]
 # Sparse direct solvers from the pure-Rust faer crate.
 faer = ["oxpetsc-ksp/faer"]
+hypre = ["mpi", "oxpetsc-ksp/hypre"]
 mpi = [
     "oxpetsc-core/mpi",
     "oxpetsc-vec/mpi",

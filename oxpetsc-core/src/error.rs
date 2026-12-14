@@ -35,6 +35,8 @@ pub enum ErrorKind {
     ZeroPivot,
     /// The GPU runtime reported an error.
     Device,
+    /// An external library, such as hypre, reported an error.
+    Library,
 }
 
 impl ErrorKind {
@@ -51,6 +53,7 @@ impl ErrorKind {
             ErrorKind::NotConverged => "not converged",
             ErrorKind::ZeroPivot => "zero pivot",
             ErrorKind::Device => "device error",
+            ErrorKind::Library => "external library error",
         }
     }
 }

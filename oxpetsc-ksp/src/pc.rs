@@ -108,6 +108,8 @@ pub enum PcType {
     /// Sparse Cholesky of a Hermitian positive definite matrix, from faer (feature `faer`).
     /// Needs one process.
     Cholesky,
+    /// hypre's BoomerAMG algebraic multigrid (feature `hypre`), over all processes.
+    BoomerAmg,
 }
 
 oxpetsc_core::option_choices!(PcType {
@@ -117,6 +119,7 @@ oxpetsc_core::option_choices!(PcType {
     "bjacobi" => PcType::BJacobi,
     "lu" => PcType::Lu,
     "cholesky" => PcType::Cholesky,
+    "boomeramg" => PcType::BoomerAmg,
 });
 
 /// The precision a local preconditioner stores and applies its data in.
@@ -152,20 +155,24 @@ pub(crate) struct PcConfig {
     precision: Option<Precision>,
     sub_ty: Option<PcType>,
     sub_precision: Option<Precision>,
+    amg: Option<crate::boomeramg::Config>,
 }
 
 impl PcConfig {
-    /// Reads `-pc_type`, `-pc_precision`, `-sub_pc_type`, and `-sub_pc_precision`.
+    /// Reads `-pc_type`, `-pc_precision`, `-sub_pc_type`, and `-sub_pc_precision`, and the BoomerAMG
+    /// options with `-pc_type boomeramg`.
     pub(crate) fn read(opts: &Prefixed) -> Result<PcConfig> {
         opts.section("Preconditioner (PC)");
         let sub = opts.with_prefix("sub_");
         let precision = "precision of the preconditioner inside the solve";
-        Ok(PcConfig {
-            ty: opts.read_optional(
-                "pc_type",
-                "ilu on one process, bjacobi on more",
-                "preconditioner",
-            )?,
+        let ty = opts.read_optional(
+            "pc_type",
+            "ilu on one process, bjacobi on more",
+            "preconditioner",
+        )?;
+        let mut config = PcConfig {
+            ty,
+            amg: None,
             precision: opts.read_optional("pc_precision", "same", precision)?,
             sub_ty: sub.read_optional("pc_type", "ilu", "block preconditioner of bjacobi")?,
             sub_precision: sub.read_optional(
@@ -173,7 +180,11 @@ impl PcConfig {
                 "the -pc_precision value",
                 "precision of the block preconditioner",
             )?,
-        })
+        };
+        if ty == Some(PcType::BoomerAmg) {
+            config.amg = Some(crate::boomeramg::Config::default().read(opts)?);
+        }
+        Ok(config)
     }
 
     /// Builds the preconditioner, with `default` as the type if none was given.
@@ -181,6 +192,11 @@ impl PcConfig {
     pub(crate) fn build<T: Scalar>(&self, comm: &Comm, default: PcType) -> Result<Box<dyn Pc<T>>> {
         let precision = self.precision.unwrap_or(Precision::Same);
         let local = match self.ty.unwrap_or(default) {
+            #[cfg(feature = "hypre")]
+            PcType::BoomerAmg => {
+                let config = self.amg.unwrap_or_default();
+                return Ok(Box::new(crate::boomeramg::BoomerAmg::new(config)));
+            }
             ty @ (PcType::Ilu | PcType::Lu | PcType::Cholesky) if comm.size() > 1 => {
                 let name = oxpetsc_core::FromOption::to_option(&ty);
                 bail!(
@@ -228,6 +244,13 @@ fn local<T: Scalar>(ty: PcType) -> Result<Box<dyn LocalPc<T>>> {
                 "direct solves need oxpetsc built with the faer feature"
             )
         }
+        #[cfg(feature = "hypre")]
+        PcType::BoomerAmg => bail!(Unsupported, "boomeramg is not a block preconditioner"),
+        #[cfg(not(feature = "hypre"))]
+        PcType::BoomerAmg => bail!(
+            Unsupported,
+            "pc_type boomeramg needs oxpetsc built with the hypre feature"
+        ),
     })
 }
 
