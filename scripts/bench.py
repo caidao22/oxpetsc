@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Times an oxpetsc example (release build) against its PETSc tutorial with -log_view.
 
-Usage: bench.py (ex2|ex19|ex5adj|ex12|ex17|ex45)
+Usage: bench.py (ex2|ex19|ex5adj|ex12|ex17|ex45|ex29)
 
 Needs PETSC_DIR and PETSC_ARCH (an optimized PETSc build). Builds the C tutorial in
 target/petsc-bench. Reports the best of REPEAT runs of each configuration. Times are the maximum
@@ -39,6 +39,8 @@ HYPRE_DEFAULTS = ("-pc_type hypre -pc_hypre_boomeramg_coarsen_type HMIS "
                   "-pc_hypre_boomeramg_min_coarse_size 0 -pc_hypre_boomeramg_no_CF "
                   "-pc_hypre_boomeramg_relax_type_down l1-Gauss-Seidel "
                   "-pc_hypre_boomeramg_relax_type_up backward-l1-Gauss-Seidel")
+# PCMG with oxpetsc's multigrid defaults.
+MG_C = "-pc_type mg -pc_mg_galerkin pmat -mg_levels_pc_type jacobi -ksp_converged_reason"
 # For each example: the C source, the events to report, the configurations, the grids as a name
 # and options, and the pattern of the iteration count in the output.
 EXAMPLES = {
@@ -71,6 +73,20 @@ EXAMPLES = {
              "-ksp_type cg -pc_type hypre -pc_hypre_boomeramg_min_coarse_size 0"),
         ],
         "hypre_grids": [("1000x1000", "-m 1000 -n 1000"), ("2000x2000", "-m 2000 -n 2000")],
+    },
+    # Geometric multigrid; C forms the matrix inside KSPSolve (KSPSetComputeOperators), so
+    # PCSetUp and PCApply are the comparable events.
+    "ex29": {
+        "source": "src/ksp/ksp/tutorials/ex29.c",
+        "events": ["KSPSolve", "PCSetUp", "PCApply", "MatMult"],
+        "configs": [
+            ("gmres+mg", "-pc_type mg -ksp_converged_reason", MG_C),
+            ("cg+mg", "-ksp_type cg -pc_type mg -ksp_converged_reason", f"-ksp_type cg {MG_C}"),
+            ("cg+mg(w)", "-ksp_type cg -pc_type mg -mg_cycle w -ksp_converged_reason",
+             f"-ksp_type cg -pc_mg_cycle_type w {MG_C}"),
+        ],
+        "grids": [("513x513", "-da_refine 8"), ("1025x1025", "-da_refine 9")],
+        "iterations": r"iterations (\d+)",
     },
     "ex19": {
         "source": "src/snes/tutorials/ex19.c",
@@ -168,9 +184,10 @@ def parse_c(out, events):
         # GPU events show n/a for their time without -log_view_gpu_time.
         if len(f) > 4 and f[0] in events and re.fullmatch(r"\d+", f[1]) and f[3] != "n/a":
             times[f[0]] = float(f[3])
-        # oxpetsc's KSPSolve also counts the transposed solves, and its PCSetUp the setup of
-        # block Jacobi's blocks.
-        for part, event in [("KSPSolveTranspos", "KSPSolve"), ("PCSetUpOnBlocks", "PCSetUp")]:
+        # oxpetsc's KSPSolve also counts the transposed solves, its PCSetUp the setup of block
+        # Jacobi's blocks, and its MatMult multigrid's restrictions.
+        for part, event in [("KSPSolveTranspos", "KSPSolve"), ("PCSetUpOnBlocks", "PCSetUp"),
+                            ("MatMultTranspose", "MatMult")]:
             if len(f) > 4 and f[0] == part and event in events:
                 times[event] = times.get(event, 0.0) + float(f[3])
         if line.startswith("Time (sec):"):

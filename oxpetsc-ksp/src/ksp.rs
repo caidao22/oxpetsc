@@ -1,10 +1,12 @@
 //! The Krylov solver object.
 
+use crate::Hierarchy;
 use crate::pc::{self, BlockPc, Ilu0, Pc, PcType};
 use crate::{cg, gmres};
 use oxpetsc_core::{Comm, Options, RealScalar, Result, Scalar, bail, cfmt, ensure, log_event};
 use oxpetsc_mat::{CsrMat, Operator};
 use oxpetsc_vec::{NormType, Vector};
+use std::sync::Arc;
 
 /// The Krylov methods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +153,7 @@ pub struct Ksp<T: Scalar> {
     pc_default: PcType,
     pc_config: pc::PcConfig,
     pc_key: Option<(u64, u64)>,
+    hierarchy: Option<Arc<dyn Hierarchy<T>>>,
     // Work vectors, kept across solves with the same layout.
     work: Vec<Vector<T>>,
 }
@@ -177,6 +180,7 @@ impl<T: Scalar> Ksp<T> {
             pc_default: pc::default_type(comm),
             pc_config: pc::PcConfig::default(),
             pc_key: None,
+            hierarchy: None,
             work: Vec::new(),
         }
     }
@@ -289,6 +293,23 @@ impl<T: Scalar> Ksp<T> {
         self
     }
 
+    /// Gives multigrid (`-pc_type mg`) its levels. Unless [`Ksp::set_pc`] was called, the
+    /// preconditioner is built again with them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Ksp::set_from_options`] for building the preconditioner.
+    pub fn set_hierarchy(&mut self, hierarchy: Arc<dyn Hierarchy<T>>) -> Result<&mut Self> {
+        self.hierarchy = Some(hierarchy);
+        if !self.pc_from_user {
+            self.pc = self
+                .pc_config
+                .build(&self.comm, self.pc_default, self.hierarchy.as_ref())?;
+            self.pc_key = None;
+        }
+        Ok(self)
+    }
+
     /// The preconditioner.
     pub fn pc(&self) -> &dyn Pc<T> {
         &*self.pc
@@ -331,7 +352,9 @@ impl<T: Scalar> Ksp<T> {
         self.print_reason = o.read("ksp_converged_reason", self.print_reason, reason)?;
         if !self.pc_from_user {
             self.pc_config = pc::PcConfig::read(&o)?;
-            self.pc = self.pc_config.build(&self.comm, self.pc_default)?;
+            self.pc = self
+                .pc_config
+                .build(&self.comm, self.pc_default, self.hierarchy.as_ref())?;
             self.pc_key = None;
         }
         Ok(())
@@ -349,7 +372,9 @@ impl<T: Scalar> Ksp<T> {
         if ty != self.pc_default {
             self.pc_default = ty;
             if !self.pc_from_user {
-                self.pc = self.pc_config.build(&self.comm, ty)?;
+                self.pc = self
+                    .pc_config
+                    .build(&self.comm, ty, self.hierarchy.as_ref())?;
                 self.pc_key = None;
             }
         }
@@ -511,7 +536,26 @@ pub(crate) struct Context<'a, T: Scalar> {
     ttol: f64,
 }
 
-impl<T: Scalar> Context<'_, T> {
+impl<'a, T: Scalar> Context<'a, T> {
+    /// A context for a solve from a zero guess without monitoring, with PETSc's default
+    /// absolute and divergence tolerances.
+    pub fn new(op: &'a dyn Operator<T>, pc: &'a dyn Pc<T>, max_it: usize, rtol: f64) -> Self {
+        Context {
+            op,
+            pc,
+            max_it,
+            guess_zero: true,
+            monitor: false,
+            indent: 0,
+            rtol,
+            atol: 1e-50,
+            divtol: 1e5,
+            initial_norm: None,
+            rnorm0: 0.0,
+            ttol: 0.0,
+        }
+    }
+
     /// Prints the residual norm of iteration `n` if monitoring.
     pub fn monitor(&self, n: usize, rnorm: f64) {
         if self.monitor {

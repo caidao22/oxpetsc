@@ -1,0 +1,466 @@
+//! Native multigrid (`-pc_type mg`).
+//!
+//! [`Mg`] runs V- or W-cycles over levels whose interpolations come from a [`Hierarchy`], such
+//! as a structured grid's, or from a list of matrices. The coarse operators are Galerkin
+//! products `R A P` with `R = P^T`. The defaults are two Chebyshev iterations with Jacobi on each
+//! level, targeting `[0.1, 1.1]` times the largest eigenvalue that ten GMRES iterations estimate,
+//! and an LU factorization of the coarsest level. The cycle uses only matrix products and
+//! vector operations above the coarsest level, so it does not depend on how the levels are
+//! divided among processes.
+
+mod chebyshev;
+mod coarse;
+mod eig;
+
+use crate::Pc;
+use chebyshev::Chebyshev;
+use coarse::CoarseLu;
+use oxpetsc_core::{MemSpace, Prefixed, Result, Scalar, bail, ensure, log_event, option_choices};
+use oxpetsc_mat::CsrMat;
+use oxpetsc_vec::{Layout, Vector};
+use std::sync::{Arc, Mutex};
+
+/// The multigrid cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cycle {
+    /// One coarse correction per level.
+    V,
+    /// Two coarse corrections per level.
+    W,
+}
+
+option_choices!(Cycle { "v" => Cycle::V, "w" => Cycle::W });
+
+/// The smoother on each level above the coarsest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Smoother {
+    /// Chebyshev polynomials of the first kind with a Jacobi preconditioner.
+    Chebyshev,
+}
+
+option_choices!(Smoother { "chebyshev" => Smoother::Chebyshev });
+
+/// The solver on the coarsest level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CoarseSolver {
+    /// Sparse LU of the whole coarse matrix on every process (feature `faer`).
+    Lu,
+}
+
+option_choices!(CoarseSolver { "lu" => CoarseSolver::Lu });
+
+/// How the coarse operators are formed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CoarseOperators {
+    /// The Galerkin product `P^T A P` of the next finer operator.
+    Galerkin,
+}
+
+option_choices!(CoarseOperators { "galerkin" => CoarseOperators::Galerkin });
+
+/// The multigrid settings. Start from [`Config::default`] and change fields.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Config {
+    /// The cycle.
+    pub cycle: Cycle,
+    /// Cycles in each application of the preconditioner.
+    pub cycles: u32,
+    /// The number of levels, the finest included; `None` for the hierarchy's.
+    pub levels: Option<u32>,
+    /// The coarse operators.
+    pub coarse_operators: CoarseOperators,
+    /// The smoother.
+    pub smoother: Smoother,
+    /// Smoother iterations before and after each coarse correction.
+    pub sweeps: u32,
+    /// The coarse solver.
+    pub coarse_solver: CoarseSolver,
+    /// The ends of the Chebyshev interval, as fractions of the largest estimated eigenvalue of
+    /// the Jacobi-preconditioned operator.
+    pub chebyshev_range: (f64, f64),
+    /// GMRES iterations that estimate the largest eigenvalue.
+    pub estimate_steps: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            cycle: Cycle::V,
+            cycles: 1,
+            levels: None,
+            coarse_operators: CoarseOperators::Galerkin,
+            smoother: Smoother::Chebyshev,
+            sweeps: 2,
+            coarse_solver: CoarseSolver::Lu,
+            chebyshev_range: (0.1, 1.1),
+            estimate_steps: 10,
+        }
+    }
+}
+
+impl Config {
+    /// Reads the `-mg_*` options, starting from `self`.
+    ///
+    /// # Errors
+    ///
+    /// `Options` if an option has an invalid value, and `ArgWrong` if the settings are out of
+    /// range, as [`Config::check`].
+    pub fn read(mut self, opts: &Prefixed) -> Result<Config> {
+        opts.section("Multigrid (MG)");
+        let o = opts.with_prefix("mg_");
+        self.cycle = o.read("cycle", self.cycle, "cycle")?;
+        let cycles = "cycles in each application";
+        self.cycles = o.read("cycles", self.cycles, cycles)?;
+        let levels = "number of levels, the finest included";
+        if let Some(l) = o.read_optional("levels", "the grid hierarchy's", levels)? {
+            self.levels = Some(l);
+        }
+        let ops = "coarse operators";
+        self.coarse_operators = o.read("coarse_operators", self.coarse_operators, ops)?;
+        self.smoother = o.read("smoother", self.smoother, "smoother")?;
+        let sweeps = "smoother iterations before and after each coarse correction";
+        self.sweeps = o.read("sweeps", self.sweeps, sweeps)?;
+        let coarse = "solver on the coarsest level";
+        self.coarse_solver = o.read("coarse_solver", self.coarse_solver, coarse)?;
+        let low = "lower end of the Chebyshev interval, relative to the largest eigenvalue";
+        self.chebyshev_range.0 = o.read("chebyshev_min", self.chebyshev_range.0, low)?;
+        let high = "upper end of the Chebyshev interval, relative to the largest eigenvalue";
+        self.chebyshev_range.1 = o.read("chebyshev_max", self.chebyshev_range.1, high)?;
+        let steps = "GMRES iterations that estimate the largest eigenvalue";
+        self.estimate_steps = o.read("estimate_steps", self.estimate_steps, steps)?;
+        self.check()?;
+        Ok(self)
+    }
+
+    /// Checks that the settings are in range.
+    ///
+    /// # Errors
+    ///
+    /// `ArgWrong` if `cycles`, `levels`, or `estimate_steps` is 0, or the Chebyshev interval is
+    /// not `0 <= min < max`.
+    pub fn check(&self) -> Result<()> {
+        ensure!(
+            self.cycles > 0 && self.levels != Some(0) && self.estimate_steps > 0,
+            ArgWrong,
+            "cycles, levels, and estimate_steps must be positive"
+        );
+        let (lo, hi) = self.chebyshev_range;
+        ensure!(
+            lo >= 0.0 && lo < hi,
+            ArgWrong,
+            "the Chebyshev interval [{lo}, {hi}] needs 0 <= min < max"
+        );
+        Ok(())
+    }
+}
+
+/// Levels of grids for multigrid: the interpolation between each grid and the next finer one.
+/// A structured grid ([`Da`](../../oxpetsc_dm/struct.Da.html)) provides one by coarsening.
+pub trait Hierarchy<T: Scalar>: Send + Sync {
+    /// The number of levels when the settings give none, the finest included.
+    fn default_levels(&self) -> usize;
+
+    /// The interpolations for `levels` levels, coarsest first: the last one maps onto the
+    /// finest grid, whose layout is the operator's. Collective.
+    ///
+    /// # Errors
+    ///
+    /// Errors of building the coarse grids or the interpolations, such as a grid that cannot
+    /// be coarsened `levels - 1` times.
+    fn interpolations(&self, levels: usize) -> Result<Vec<CsrMat<T>>>;
+}
+
+/// Where the interpolations come from.
+enum Source<T: Scalar> {
+    None,
+    Hierarchy(Arc<dyn Hierarchy<T>>),
+    Matrices(Vec<CsrMat<T>>),
+}
+
+/// One level above the coarsest: its operator, the interpolation onto it, the restriction from
+/// it, and its smoother.
+struct Level<T: Scalar> {
+    a: CsrMat<T>,
+    p: Arc<CsrMat<T>>,
+    r: Arc<CsrMat<T>>,
+    smoother: Chebyshev<T>,
+}
+
+/// Vectors of one level.
+struct Work<T: Scalar> {
+    // Right-hand side and solution, on coarse levels.
+    b: Option<Vector<T>>,
+    x: Option<Vector<T>>,
+    r: Vector<T>,
+    smooth: [Vector<T>; 3],
+}
+
+struct State<T: Scalar> {
+    layout: Arc<Layout>,
+    // Levels 1.. (coarsest excluded), coarsest first.
+    levels: Vec<Level<T>>,
+    coarse: CoarseLu<T>,
+    work: Mutex<(Vec<Work<T>>, Vec<T>)>,
+}
+
+/// Multigrid as a preconditioner (`-pc_type mg`). See the [module documentation](self).
+pub struct Mg<T: Scalar> {
+    config: Config,
+    source: Source<T>,
+    // Interpolations and restrictions kept across setups, with the number of levels.
+    #[allow(clippy::type_complexity)]
+    transfers: Option<(usize, Vec<(Arc<CsrMat<T>>, Arc<CsrMat<T>>)>)>,
+    state: Option<State<T>>,
+}
+
+impl<T: Scalar> Mg<T> {
+    /// Multigrid with `config`, which [`Config::check`] checks at setup. It needs
+    /// interpolations from [`Mg::set_hierarchy`] or [`Mg::set_interpolations`].
+    pub fn new(config: Config) -> Self {
+        Mg {
+            config,
+            source: Source::None,
+            transfers: None,
+            state: None,
+        }
+    }
+
+    /// Takes the interpolations from `hierarchy`.
+    pub fn set_hierarchy(&mut self, hierarchy: Arc<dyn Hierarchy<T>>) -> &mut Self {
+        self.source = Source::Hierarchy(hierarchy);
+        self.transfers = None;
+        self
+    }
+
+    /// Uses `interpolations`, coarsest first, for `interpolations.len() + 1` levels.
+    pub fn set_interpolations(&mut self, interpolations: Vec<CsrMat<T>>) -> &mut Self {
+        self.source = Source::Matrices(interpolations);
+        self.transfers = None;
+        self
+    }
+
+    /// The settings.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The Chebyshev interval of each level above the coarsest, coarsest first, after setup.
+    pub fn chebyshev_intervals(&self) -> Vec<(f64, f64)> {
+        self.state.as_ref().map_or_else(Vec::new, |s| {
+            s.levels.iter().map(|l| l.smoother.interval()).collect()
+        })
+    }
+
+    /// The interpolations and restrictions for the levels the settings ask for.
+    #[track_caller]
+    #[allow(clippy::type_complexity)]
+    fn transfers(&mut self, fine: &Arc<Layout>) -> Result<&[(Arc<CsrMat<T>>, Arc<CsrMat<T>>)]> {
+        let levels = match (&self.source, self.config.levels) {
+            (_, Some(l)) => l as usize,
+            (Source::Hierarchy(h), None) => h.default_levels(),
+            (Source::Matrices(m), None) => m.len() + 1,
+            (Source::None, None) => 1,
+        };
+        let fresh = self.transfers.as_ref().is_none_or(|(n, t)| {
+            *n != levels || t.last().is_some_and(|(p, _)| !p.rows().same(fine))
+        });
+        if fresh {
+            self.transfers = None;
+            let ps = match &self.source {
+                _ if levels == 1 => Vec::new(),
+                Source::Hierarchy(h) => h.interpolations(levels)?,
+                Source::Matrices(m) => {
+                    ensure!(
+                        m.len() + 1 >= levels,
+                        ArgWrong,
+                        "{levels} levels need {} interpolations, not {}",
+                        levels - 1,
+                        m.len()
+                    );
+                    m[m.len() + 1 - levels..].to_vec()
+                }
+                Source::None => bail!(
+                    ArgWrong,
+                    "multigrid needs a grid hierarchy (Ksp::set_hierarchy) or interpolations"
+                ),
+            };
+            ensure!(
+                ps.len() + 1 == levels,
+                ArgWrong,
+                "the hierarchy gave {} interpolations for {levels} levels",
+                ps.len()
+            );
+            for (k, p) in ps.iter().enumerate() {
+                let onto = ps.get(k + 1).map_or(fine, |q| q.cols());
+                ensure!(
+                    p.rows().same(onto),
+                    Incompatible,
+                    "interpolation {k} does not map onto the layout of the next finer level"
+                );
+            }
+            let mut t = Vec::with_capacity(ps.len());
+            for p in ps {
+                let r = p.transpose()?;
+                t.push((Arc::new(p), Arc::new(r)));
+            }
+            self.transfers = Some((levels, t));
+        }
+        Ok(&self.transfers.as_ref().expect("set above").1)
+    }
+}
+
+impl<T: Scalar> Pc<T> for Mg<T> {
+    #[track_caller]
+    fn setup(&mut self, pmat: &CsrMat<T>) -> Result<()> {
+        ensure!(
+            pmat.rows().same(pmat.cols()),
+            Incompatible,
+            "a preconditioner needs a square matrix with equal row and column layouts"
+        );
+        ensure!(
+            !T::IS_COMPLEX && !T::IS_DUAL,
+            Unsupported,
+            "multigrid needs real scalars, not {}",
+            T::NAME
+        );
+        ensure!(
+            pmat.rows().space() == MemSpace::Host,
+            Unsupported,
+            "multigrid runs on matrices in host memory"
+        );
+        self.config.check()?;
+        let _e = log_event!("PCSetUp");
+        self.state = None;
+        let config = self.config;
+        let transfers = self.transfers(pmat.rows())?;
+        // Operators, finest first, then reversed.
+        let mut ops = vec![pmat.clone()];
+        for (p, r) in transfers.iter().rev() {
+            let a = ops.last().expect("the finest is there");
+            let coarse = match config.coarse_operators {
+                CoarseOperators::Galerkin => r.matmul(&a.matmul(p)?)?,
+            };
+            ops.push(coarse);
+        }
+        ops.reverse();
+        let mut ops = ops.into_iter();
+        let coarse_op = ops.next().expect("at least one level");
+        let coarse = match config.coarse_solver {
+            CoarseSolver::Lu => CoarseLu::new(&coarse_op)?,
+        };
+        let range = config.chebyshev_range;
+        let mut levels = Vec::with_capacity(transfers.len());
+        for (a, (p, r)) in ops.zip(transfers) {
+            let smoother = match config.smoother {
+                Smoother::Chebyshev => Chebyshev::new(
+                    &a,
+                    config.sweeps as usize,
+                    range,
+                    config.estimate_steps as usize,
+                )?,
+            };
+            levels.push(Level {
+                a,
+                p: p.clone(),
+                r: r.clone(),
+                smoother,
+            });
+        }
+        let mut work = Vec::with_capacity(levels.len() + 1);
+        let new = |l: &Arc<Layout>| Work {
+            b: Some(Vector::new(l)),
+            x: Some(Vector::new(l)),
+            r: Vector::new(l),
+            smooth: [Vector::new(l), Vector::new(l), Vector::new(l)],
+        };
+        work.push(new(coarse_op.rows()));
+        for l in &levels {
+            work.push(new(l.a.rows()));
+        }
+        if let Some(w) = work.last_mut() {
+            (w.b, w.x) = (None, None);
+        }
+        self.state = Some(State {
+            layout: pmat.rows().clone(),
+            levels,
+            coarse,
+            work: Mutex::new((work, Vec::new())),
+        });
+        Ok(())
+    }
+
+    #[track_caller]
+    fn apply(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        let Some(s) = &self.state else {
+            bail!(ArgWrong, "the preconditioner is not set up");
+        };
+        ensure!(
+            s.layout.same(x.layout()) && s.layout.same(y.layout()),
+            Incompatible,
+            "the vectors need the layout of the preconditioner matrix"
+        );
+        let _e = log_event!("PCApply");
+        let mut guard = s
+            .work
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (work, full) = &mut *guard;
+        y.set(T::zero());
+        let cycles = match self.config.cycle {
+            Cycle::V => 1,
+            Cycle::W => 2,
+        };
+        for c in 0..self.config.cycles {
+            cycle(s, work, full, s.levels.len(), x, y, c == 0, cycles)?;
+        }
+        Ok(())
+    }
+}
+
+/// One cycle on level `l` for `A_l x = b` from `x`, or from zero if `zero`: smooth, correct
+/// from the coarser level `cycles` times (once above the coarsest), and smooth again.
+#[allow(clippy::too_many_arguments)]
+fn cycle<T: Scalar>(
+    s: &State<T>,
+    work: &mut [Work<T>],
+    full: &mut Vec<T>,
+    l: usize,
+    b: &Vector<T>,
+    x: &mut Vector<T>,
+    zero: bool,
+    cycles: usize,
+) -> Result<()> {
+    if l == 0 {
+        return s.coarse.solve(b, x, full);
+    }
+    let level = &s.levels[l - 1];
+    let (lower, here) = work.split_at_mut(l);
+    let w = &mut here[0];
+    level.smoother.smooth(&level.a, b, x, zero, &mut w.smooth)?;
+    level.a.mult(x, &mut w.r)?;
+    w.r.aypx(-T::one(), b)?;
+    let below = &mut lower[l - 1];
+    let (mut bc, mut xc) = (
+        below.b.take().expect("coarse levels keep b"),
+        below.x.take().expect("coarse levels keep x"),
+    );
+    let result = (|| {
+        level.r.mult(&w.r, &mut bc)?;
+        xc.set(T::zero());
+        let n = if l == 1 { 1 } else { cycles };
+        for k in 0..n {
+            cycle(s, lower, full, l - 1, &bc, &mut xc, k == 0, cycles)?;
+        }
+        level.p.mult_add(&xc, x)
+    })();
+    let below = &mut lower[l - 1];
+    (below.b, below.x) = (Some(bc), Some(xc));
+    result?;
+    level
+        .smoother
+        .smooth(&level.a, b, x, false, &mut here[0].smooth)
+}

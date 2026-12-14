@@ -111,6 +111,8 @@ this figure from its logs.
   equation take 0.13 to 0.29. Solves on one process take 0.86 to 1.14.
 - With hypre's BoomerAMG, preconditioner setup takes 0.84 to 0.96 of C's time and
   applications 0.98 to 1.03; whole ex2 runs take 0.65 to 0.95.
+- With geometric multigrid (ex29), whole runs take 0.69 to 0.92 of C's time, preconditioner
+  setup 0.63 to 1.01, and applications 0.81 to 1.15.
 - Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. Matrix products have no
   inodes, so elasticity solves take up to 1.12 times C's time. On the CPU, VecNorm and
   VecMDot are up to 1.3 times slower than OpenBLAS.
@@ -132,6 +134,7 @@ and requires the same iteration counts and matching error or function norms.
 | [`ex12`](oxpetsc/examples/ex12.rs) | Poisson on unstructured meshes, P1 and P2 | 156 | Newton and linear steps; error and residual at the exact solution |
 | [`ex17`](oxpetsc/examples/ex17.rs) | linear elasticity on unstructured meshes | 144 | linear steps; error, residual, and Taylor test at the exact solution |
 | [`ex45`](oxpetsc/examples/ex45.rs) | heat equation on unstructured meshes | 172 | time steps with implicit and explicit methods, lumped and consistent mass; errors at each step |
+| [`ex29`](oxpetsc/examples/ex29.rs) | variable-coefficient Poisson, geometric multigrid | 126 | iterations; residual histories to 13 digits, V- and W-cycles |
 
 ## Quick start
 
@@ -243,10 +246,10 @@ User-visible changes are in [`CHANGELOG.md`](CHANGELOG.md).
 ```sh
 make check                                      # formatting, lints, docs, and tests, with and without MPI
 make check-cuda                                 # tests that need a CUDA GPU
-make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, ex45, and the TS adjoint examples against C PETSc
+make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, ex45, ex29, and the TS adjoint examples against C PETSc
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2 on the GPU against C PETSc's CUDA build
 make compare-hypre PETSC_DIR=... PETSC_ARCH=... # ex2 with BoomerAMG against C PETSc's PCHYPRE
-python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj; GPU=1, HYPRE=1)
+python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj, ex29; GPU=1, HYPRE=1)
 python3 scripts/readme_figures.py               # the figures in this README, from the bench logs
 ```
 
@@ -261,7 +264,7 @@ shift with unrelated code changes. A program that uses oxpetsc can set the same 
 | `oxpetsc-core` | communicators, options, errors, logging, scalars and dual numbers, devices |
 | `oxpetsc-vec` | layouts, distributed vectors, star forests, CUDA vectors |
 | `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
-| `oxpetsc-ksp` | Krylov solvers, preconditioners, sparse direct solvers through faer, hypre's BoomerAMG |
+| `oxpetsc-ksp` | Krylov solvers, preconditioners, sparse direct solvers through faer, geometric multigrid, hypre's BoomerAMG |
 | `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation, unstructured meshes from Gmsh and their distribution |
 | `oxpetsc-snes` | Newton's method and line searches, the `NonlinearProblem` trait |
 | `oxpetsc-ts` | time integrators, models, discrete adjoints, checkpoints |

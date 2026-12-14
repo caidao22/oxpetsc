@@ -10,6 +10,7 @@ mod csr_mat;
 mod cuda;
 mod fd_coloring;
 mod operator;
+mod product;
 mod transpose;
 
 pub use csr::Csr;

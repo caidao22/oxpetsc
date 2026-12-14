@@ -133,6 +133,29 @@ impl<T: Scalar> Csr<T> {
         }
     }
 
+    /// The transpose, by a counting sort; each row's columns come out increasing.
+    pub(crate) fn transpose(&self) -> Csr<T> {
+        let mut ptr = vec![0; self.ncols + 1];
+        for &c in &self.cols {
+            ptr[c as usize + 1] += 1;
+        }
+        for j in 0..self.ncols {
+            ptr[j + 1] += ptr[j];
+        }
+        let mut next = ptr.clone();
+        let mut cols = vec![0 as LocalIndex; self.cols.len()];
+        let mut values = vec![T::zero(); self.cols.len()];
+        for i in 0..self.nrows {
+            for k in self.rowptr[i]..self.rowptr[i + 1] {
+                let slot = &mut next[self.cols[k] as usize];
+                cols[*slot] = i as LocalIndex;
+                values[*slot] = self.values[k];
+                *slot += 1;
+            }
+        }
+        Csr::from_parts(self.ncols, self.nrows, ptr, cols, values)
+    }
+
     /// The number of rows.
     pub fn nrows(&self) -> usize {
         self.nrows

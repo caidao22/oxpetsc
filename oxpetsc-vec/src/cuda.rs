@@ -128,6 +128,8 @@ extern "C" __global__ void axpy_##S(T* y, R ar, R ai, const T* x, u64 n) { T a =
 extern "C" __global__ void aypx_##S(T* y, R ar, R ai, const T* x, u64 n) { T a = mk<T>(ar, ai); LOOP(i, n) y[i] = x[i] + a * y[i]; } \
 extern "C" __global__ void axpby_##S(T* y, R ar, R ai, R br, R bi, const T* x, u64 n) { \
   T a = mk<T>(ar, ai), b = mk<T>(br, bi); LOOP(i, n) y[i] = a * x[i] + b * y[i]; } \
+extern "C" __global__ void axpbypcz_##S(T* z, R ar, R ai, R br, R bi, R cr, R ci, const T* x, const T* y, u64 n) { \
+  T a = mk<T>(ar, ai), b = mk<T>(br, bi), c = mk<T>(cr, ci); LOOP(i, n) z[i] = a * x[i] + b * y[i] + c * z[i]; } \
 extern "C" __global__ void waxpy_##S(T* w, R ar, R ai, const T* x, const T* y, u64 n) { T a = mk<T>(ar, ai); LOOP(i, n) w[i] = a * x[i] + y[i]; } \
 extern "C" __global__ void maxpy_##S(T* y, int k, int first, MaxpyArgs<R> p, u64 n) { \
   LOOP(i, n) { \
@@ -654,6 +656,23 @@ impl DevVec {
         self.elementwise("axpby", &[self.ptr(), ar, ai, br, bi, x.ptr(), self.n()]);
     }
 
+    pub(crate) fn axpbypcz<T: Scalar>(&mut self, a: T, b: T, c: T, x: &DevVec, y: &DevVec) {
+        let ([ar, ai], [br, bi], [cr, ci]) = (self.scalar(a), self.scalar(b), self.scalar(c));
+        let args = [
+            self.ptr(),
+            ar,
+            ai,
+            br,
+            bi,
+            cr,
+            ci,
+            x.ptr(),
+            y.ptr(),
+            self.n(),
+        ];
+        self.elementwise("axpbypcz", &args);
+    }
+
     pub(crate) fn waxpy<T: Scalar>(&mut self, a: T, x: &DevVec, y: &DevVec) {
         let [ar, ai] = self.scalar(a);
         self.elementwise("waxpy", &[self.ptr(), ar, ai, x.ptr(), y.ptr(), self.n()]);
@@ -919,8 +938,9 @@ mod tests {
         let many: Vec<T> = (0..37)
             .map(|j| T::from_parts(0.01 * j as f64 - 0.2, 0.003 * j as f64))
             .collect();
-        let ops: [Op<T>; 9] = [
+        let ops: [Op<T>; 10] = [
             &|y, x, _| y.axpy(a, x),
+            &|y, x, z| y.axpbypcz(a, b, a, x, z),
             &|y, x, _| y.aypx(b, x),
             &|y, x, _| y.axpby(a, b, x),
             &|y, x, z| y.waxpy(a, x, z),

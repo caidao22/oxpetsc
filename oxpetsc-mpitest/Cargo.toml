@@ -8,8 +8,9 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["mpi"]
+default = ["mpi", "faer"]
 mpi = ["oxpetsc/mpi"]
+faer = ["oxpetsc/faer"]
 cuda = ["oxpetsc/cuda"]
 hypre = ["oxpetsc/hypre"]
 
@@ -20,6 +21,10 @@ num-complex.workspace = true
 [[bin]]
 name = "gpu-check"
 required-features = ["cuda"]
+
+[[bin]]
+name = "mg-check"
+required-features = ["faer"]
 
 [[bin]]
 name = "hypre-check"

@@ -32,6 +32,10 @@ struct Gmres<T: Scalar> {
     rnorm: Option<f64>,
     // The residual norm at the start of the cycle.
     rnorm0: f64,
+    // The Hessenberg matrix before rotations, as `hh`, if kept for eigenvalue estimates.
+    origin: Option<Vec<T>>,
+    // The iterations of the last cycle.
+    last: usize,
 }
 
 impl<T: Scalar> Gmres<T> {
@@ -149,6 +153,10 @@ impl<T: Scalar> Gmres<T> {
             }
             let tt = self.vv[it + 1].normalize()?;
             *self.h(it + 1, it) = T::from_real(tt);
+            if let Some(origin) = &mut self.origin {
+                let n = self.restart + 1;
+                origin[it * n..it * n + it + 2].copy_from_slice(&self.hh[it * n..it * n + it + 2]);
+            }
             let tt = tt.to_f64();
             let happy = tt
                 < (T::from_f64(tt) / self.grs[it])
@@ -170,6 +178,7 @@ impl<T: Scalar> Gmres<T> {
                 break;
             }
         }
+        self.last = it;
         if let Some(r) = self.build_solution(it, x)? {
             reason = Some(r);
         }
@@ -192,6 +201,33 @@ pub(crate) fn solve<T: Scalar>(
     b: &Vector<T>,
     x: &mut Vector<T>,
 ) -> Result<SolveInfo> {
+    Ok(run(ctx, pool, restart, flexible, false, b, x)?.0)
+}
+
+/// Solves with GMRES and returns the Hessenberg matrix of the last cycle before rotations, `n`
+/// by `n` for its `n` iterations, column-major, whose eigenvalues estimate those of the
+/// preconditioned operator (PETSc's `KSPComputeEigenvalues()`).
+pub(crate) fn solve_hessenberg<T: Scalar>(
+    ctx: &mut Context<T>,
+    pool: &mut Vec<Vector<T>>,
+    restart: usize,
+    b: &Vector<T>,
+    x: &mut Vector<T>,
+) -> Result<(SolveInfo, usize, Vec<T>)> {
+    let (info, h) = run(ctx, pool, restart, false, true, b, x)?;
+    Ok((info, h.0, h.1))
+}
+
+#[allow(clippy::type_complexity)]
+fn run<T: Scalar>(
+    ctx: &mut Context<T>,
+    pool: &mut Vec<Vector<T>>,
+    restart: usize,
+    flexible: bool,
+    keep: bool,
+    b: &Vector<T>,
+    x: &mut Vector<T>,
+) -> Result<(SolveInfo, (usize, Vec<T>))> {
     // The pool holds temp, t, and the Krylov bases, which grow as needed. Flexible GMRES takes
     // every second vector for its preconditioned basis.
     let mut vv = std::mem::take(pool);
@@ -220,8 +256,18 @@ pub(crate) fn solve<T: Scalar>(
         its: 0,
         rnorm: None,
         rnorm0: 0.0,
+        origin: keep.then(|| vec![T::zero(); (restart + 1) * restart]),
+        last: 0,
     };
     let result = iterate(ctx, &mut g, &mut t, b, x);
+    let n = g.last;
+    let hessenberg = g.origin.take().map_or_else(Vec::new, |o| {
+        let mut h = Vec::with_capacity(n * n);
+        for j in 0..n {
+            h.extend_from_slice(&o[j * (restart + 1)..j * (restart + 1) + n]);
+        }
+        h
+    });
     *pool = vec![g.temp, t];
     let mut zz = g.zz.into_iter();
     for v in g.vv {
@@ -229,7 +275,7 @@ pub(crate) fn solve<T: Scalar>(
         pool.extend(zz.next());
     }
     pool.extend(zz);
-    result
+    Ok((result?, (n, hessenberg)))
 }
 
 fn iterate<T: Scalar>(

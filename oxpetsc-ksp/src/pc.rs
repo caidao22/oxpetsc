@@ -110,6 +110,8 @@ pub enum PcType {
     Cholesky,
     /// hypre's BoomerAMG algebraic multigrid (feature `hypre`), over all processes.
     BoomerAmg,
+    /// Native multigrid on a grid hierarchy ([`Ksp::set_hierarchy`](crate::Ksp::set_hierarchy)).
+    Mg,
 }
 
 oxpetsc_core::option_choices!(PcType {
@@ -120,6 +122,7 @@ oxpetsc_core::option_choices!(PcType {
     "lu" => PcType::Lu,
     "cholesky" => PcType::Cholesky,
     "boomeramg" => PcType::BoomerAmg,
+    "mg" => PcType::Mg,
 });
 
 /// The precision a local preconditioner stores and applies its data in.
@@ -156,6 +159,7 @@ pub(crate) struct PcConfig {
     sub_ty: Option<PcType>,
     sub_precision: Option<Precision>,
     amg: Option<crate::boomeramg::Config>,
+    mg: Option<crate::mg::Config>,
 }
 
 impl PcConfig {
@@ -173,6 +177,7 @@ impl PcConfig {
         let mut config = PcConfig {
             ty,
             amg: None,
+            mg: None,
             precision: opts.read_optional("pc_precision", "same", precision)?,
             sub_ty: sub.read_optional("pc_type", "ilu", "block preconditioner of bjacobi")?,
             sub_precision: sub.read_optional(
@@ -181,17 +186,34 @@ impl PcConfig {
                 "precision of the block preconditioner",
             )?,
         };
-        if ty == Some(PcType::BoomerAmg) {
-            config.amg = Some(crate::boomeramg::Config::default().read(opts)?);
+        match ty {
+            Some(PcType::BoomerAmg) => {
+                config.amg = Some(crate::boomeramg::Config::default().read(opts)?);
+            }
+            Some(PcType::Mg) => config.mg = Some(crate::mg::Config::default().read(opts)?),
+            _ => {}
         }
         Ok(config)
     }
 
-    /// Builds the preconditioner, with `default` as the type if none was given.
+    /// Builds the preconditioner, with `default` as the type if none was given. Multigrid takes
+    /// its levels from `hierarchy`.
     #[track_caller]
-    pub(crate) fn build<T: Scalar>(&self, comm: &Comm, default: PcType) -> Result<Box<dyn Pc<T>>> {
+    pub(crate) fn build<T: Scalar>(
+        &self,
+        comm: &Comm,
+        default: PcType,
+        hierarchy: Option<&Arc<dyn crate::Hierarchy<T>>>,
+    ) -> Result<Box<dyn Pc<T>>> {
         let precision = self.precision.unwrap_or(Precision::Same);
         let local = match self.ty.unwrap_or(default) {
+            PcType::Mg => {
+                let mut mg = crate::Mg::new(self.mg.unwrap_or_default());
+                if let Some(h) = hierarchy {
+                    mg.set_hierarchy(h.clone());
+                }
+                return Ok(Box::new(mg));
+            }
             #[cfg(feature = "hypre")]
             PcType::BoomerAmg => {
                 let config = self.amg.unwrap_or_default();
@@ -251,6 +273,7 @@ fn local<T: Scalar>(ty: PcType) -> Result<Box<dyn LocalPc<T>>> {
             Unsupported,
             "pc_type boomeramg needs oxpetsc built with the hypre feature"
         ),
+        PcType::Mg => bail!(Unsupported, "mg is not a block preconditioner"),
     })
 }
 

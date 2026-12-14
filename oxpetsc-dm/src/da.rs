@@ -159,6 +159,10 @@ pub struct DaBuilder {
     procs: Vec<Option<usize>>,
     // The number of refinements and the factor in each direction, applied by `build`.
     refine: (usize, [GlobalIndex; 3]),
+    // The first point of each process in each direction, as `Da::coarsen` sets them.
+    starts: Option<[Vec<GlobalIndex>; 3]>,
+    // How many times the grid was refined from the one the user gave.
+    level: usize,
 }
 
 impl DaBuilder {
@@ -173,6 +177,8 @@ impl DaBuilder {
             stencil: Stencil::Star,
             procs: vec![None; dim],
             refine: (0, [2; 3]),
+            starts: None,
+            level: 0,
         }
     }
 
@@ -308,11 +314,16 @@ impl DaBuilder {
             }
         }
         ensure!(self.dof >= 1, ArgWrong, "dof must be at least 1");
-        let mut given = [None; 3];
-        given[..dim].copy_from_slice(&self.procs);
-        let procs = process_grid(dim, sizes, size, given)?;
+        let (procs, starts) = match self.starts {
+            Some(starts) => (starts.clone().map(|s| s.len() - 1), starts),
+            None => {
+                let mut given = [None; 3];
+                given[..dim].copy_from_slice(&self.procs);
+                let procs = process_grid(dim, sizes, size, given)?;
+                (procs, [0, 1, 2].map(|d| split(sizes[d], procs[d])))
+            }
+        };
         let s = self.width as GlobalIndex;
-        let starts = [0, 1, 2].map(|d| split(sizes[d], procs[d]));
         for d in 0..dim {
             let (m, p, a) = (sizes[d], procs[d], AXES[d]);
             ensure!(
@@ -376,6 +387,8 @@ impl DaBuilder {
             five_point,
             ghost_sf: None,
             ghost_positions: Vec::new(),
+            factors,
+            level: self.level + times,
         };
         da.setup_ghosts()?;
         Ok(da)
@@ -479,6 +492,144 @@ fn process_grid(
             .join(" x ")
     );
     Ok([m, n, p])
+}
+
+impl<T: Scalar> oxpetsc_ksp::Hierarchy<T> for Da {
+    /// The grids from the one first given to this one: [`Da::refine_level`] plus one.
+    fn default_levels(&self) -> usize {
+        self.level + 1
+    }
+
+    /// Coarsens `levels - 1` times and interpolates between the grids.
+    fn interpolations(&self, levels: usize) -> Result<Vec<CsrMat<T>>> {
+        let mut ps = Vec::with_capacity(levels.saturating_sub(1));
+        let mut fine: Option<Da> = None;
+        for _ in 1..levels {
+            let f = fine.as_ref().unwrap_or(self);
+            let coarse = f.coarsen()?;
+            ps.push(f.interpolation(&coarse)?);
+            fine = Some(coarse);
+        }
+        ps.reverse();
+        Ok(ps)
+    }
+}
+
+/// The coarse points of each process in one direction, from its fine points `fine`, so that each
+/// process's coarse points lie under its fine points within the stencil width `s` (PETSc's
+/// `DMDACoarsenOwnershipRanges()`).
+#[track_caller]
+fn coarsen_counts(
+    fine: &[GlobalIndex],
+    periodic: bool,
+    s: GlobalIndex,
+    r: GlobalIndex,
+) -> Result<Vec<GlobalIndex>> {
+    if r == 1 {
+        return Ok(fine.to_vec());
+    }
+    let m = fine.len();
+    let edge = GlobalIndex::from(!periodic);
+    let total: GlobalIndex = fine.iter().sum();
+    let mut remaining = edge + (total - edge) / r;
+    let (mut startc, mut startf) = (0, 0);
+    let mut coarse = Vec::with_capacity(m);
+    for (i, &f) in fine.iter().enumerate() {
+        let left = (m - i) as GlobalIndex;
+        let mut want = remaining / left + GlobalIndex::from(remaining % left != 0);
+        if i + 1 < m {
+            let nextf = startf + f;
+            // The next process's first coarse point stays within a stencil width of its first
+            // fine point, and this process's last coarse point within one of its last.
+            while nextf / r < startc + want - s {
+                want -= 1;
+            }
+            while (nextf - 1 + r - 1) / r > startc + want - 1 + s {
+                want += 1;
+            }
+            ensure!(
+                want >= 0
+                    && want <= remaining
+                    && nextf / r >= startc + want - s
+                    && (nextf - 1 + r - 1) / r <= startc + want - 1 + s,
+                OutOfRange,
+                "no coarse ownership fits the fine ownership"
+            );
+        }
+        coarse.push(want);
+        startc += want;
+        startf += f;
+        remaining -= want;
+    }
+    Ok(coarse)
+}
+
+/// The coarse points around a fine point and their Q1 weights, as offsets from the coarse point
+/// at or below it. `t` is the fine point's position in its coarse cell and `off[d]` whether it
+/// lies strictly inside the cell in direction `d`. The formulas are PETSc's, so the weights
+/// round alike.
+fn q1_weights(
+    dim: usize,
+    t: [f64; 3],
+    off: [bool; 3],
+    cols: &mut Vec<[GlobalIndex; 3]>,
+    weights: &mut Vec<f64>,
+) {
+    cols.clear();
+    weights.clear();
+    let [x, y, z] = t;
+    let mut push = |c: [GlobalIndex; 3], w: f64| {
+        cols.push(c);
+        weights.push(w);
+    };
+    match dim {
+        1 => {
+            push([0, 0, 0], -x + 1.0);
+            if off[0] {
+                push([1, 0, 0], x);
+            }
+        }
+        2 => {
+            push([0, 0, 0], x * y - x - y + 1.0);
+            if off[0] {
+                push([1, 0, 0], -x * y + x);
+            }
+            if off[1] {
+                push([0, 1, 0], -x * y + y);
+            }
+            if off[0] && off[1] {
+                push([1, 1, 0], x * y);
+            }
+        }
+        _ => {
+            let (a, b, c) = (2.0 * x - 1.0, 2.0 * y - 1.0, 2.0 * z - 1.0);
+            let w = |sa: f64, sb: f64, sc: f64| {
+                0.125 * (1.0 + sa * a) * (1.0 + sb * b) * (1.0 + sc * c)
+            };
+            push([0, 0, 0], w(-1.0, -1.0, -1.0));
+            if off[0] {
+                push([1, 0, 0], w(1.0, -1.0, -1.0));
+            }
+            if off[1] {
+                push([0, 1, 0], w(-1.0, 1.0, -1.0));
+            }
+            if off[2] {
+                push([0, 0, 1], w(-1.0, -1.0, 1.0));
+            }
+            if off[0] && off[1] {
+                push([1, 1, 0], w(1.0, 1.0, -1.0));
+            }
+            if off[1] && off[2] {
+                push([0, 1, 1], w(-1.0, 1.0, 1.0));
+            }
+            if off[0] && off[2] {
+                push([1, 0, 1], w(1.0, -1.0, 1.0));
+            }
+            if off[0] && off[1] && off[2] {
+                push([1, 1, 1], w(1.0, 1.0, 1.0));
+            }
+        }
+    }
 }
 
 /// The first point of each of `parts` parts of `0..n`, and `n`: the first `n % parts` parts get
@@ -585,6 +736,10 @@ pub struct Da {
     // Ghost update: leaves are the ghost values, stored at `ghost_positions` in a local vector.
     ghost_sf: Option<Sf>,
     ghost_positions: Vec<usize>,
+    // The refinement factor in each direction, which coarsening divides by.
+    factors: [GlobalIndex; 3],
+    // How many times the grid was refined from the one the user gave.
+    level: usize,
 }
 
 impl Da {
@@ -874,6 +1029,145 @@ impl Da {
             }
         }
         builder.assemble()
+    }
+
+    /// How many times the grid was refined from the one first given ([`DaBuilder::refine`],
+    /// `-da_refine`). Coarsening lowers it by one.
+    pub fn refine_level(&self) -> usize {
+        self.level
+    }
+
+    /// The grid coarsened once by the refinement factors (PETSc's `DMCoarsen()`): `m` points
+    /// become `(m - 1) / r + 1`, or `m / r` in a periodic direction. Each process owns the
+    /// coarse points under its fine points, within a stencil width. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `OutOfRange` if no ownership fits, or the coarse grid is too small for the processes.
+    /// - Errors of [`DaBuilder::build`].
+    #[track_caller]
+    pub fn coarsen(&self) -> Result<Da> {
+        let mut sizes = self.sizes;
+        let mut starts = self.starts.clone();
+        for d in 0..self.dim {
+            let (m, r) = (self.sizes[d], self.factors[d]);
+            let periodic = self.boundary[d] == Boundary::Periodic;
+            sizes[d] = if periodic { m / r } else { 1 + (m - 1) / r };
+            let counts: Vec<GlobalIndex> = self.starts[d].windows(2).map(|w| w[1] - w[0]).collect();
+            let coarse = coarsen_counts(&counts, periodic, self.width as GlobalIndex, r)?;
+            starts[d] = std::iter::once(0)
+                .chain(coarse.iter().scan(0, |s, &c| {
+                    *s += c;
+                    Some(*s)
+                }))
+                .collect();
+        }
+        let mut b = DaBuilder::new(&self.comm, self.dim, sizes)
+            .dof(self.dof)
+            .stencil_width(self.width)
+            .stencil(self.stencil)
+            .boundary(&self.boundary[..self.dim]);
+        b.refine = (0, self.factors);
+        b.starts = Some(starts);
+        b.level = self.level.saturating_sub(1);
+        b.build()
+    }
+
+    /// The interpolation from `coarse` to this grid by multilinear (Q1) functions, as PETSc's
+    /// `DMCreateInterpolation()` for `DMDA`. Each degree of freedom interpolates from the same
+    /// degree of freedom. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if the grids differ in dimension, degrees of freedom, or boundaries, or
+    ///   the sizes are not in an integer ratio: `m - 1 = r (M - 1)`, or `m = r M` periodic.
+    /// - Errors of [`MatBuilder::assemble`].
+    #[track_caller]
+    pub fn interpolation<T: Scalar>(&self, coarse: &Da) -> Result<CsrMat<T>> {
+        ensure!(
+            self.dim == coarse.dim && self.dof == coarse.dof && self.boundary == coarse.boundary,
+            Incompatible,
+            "the coarse grid needs the dimension, degrees of freedom, and boundaries of the fine grid"
+        );
+        let mut ratio = [1; 3];
+        for d in 0..self.dim {
+            let (m, mc) = (self.sizes[d], coarse.sizes[d]);
+            let r = match self.boundary[d] {
+                Boundary::Periodic if mc > 0 => m / mc,
+                Boundary::None if mc > 1 => (m - 1) / (mc - 1),
+                _ => 0,
+            };
+            let exact = match self.boundary[d] {
+                Boundary::Periodic => r * mc == m,
+                Boundary::None => r * (mc - 1) == m - 1,
+            };
+            ensure!(
+                r >= 1 && exact,
+                Incompatible,
+                "{m} fine points in {} are not an integer refinement of {mc} coarse points",
+                AXES[d]
+            );
+            ratio[d] = r;
+        }
+        let _e = log_event!("DMCreateInterp");
+        // Per direction: each owned fine coordinate's coarse coordinate below (relative to the
+        // first), offset, and whether it lies between coarse points; and each coarse
+        // coordinate's process, offset in that process, and length there.
+        let o = self.owned;
+        let (lo, hi) = ([o.xs, o.ys, o.zs], [o.xe, o.ye, o.ze]);
+        let mut fine: [Vec<(usize, f64, bool)>; 3] = Default::default();
+        let mut axes: [Vec<(usize, GlobalIndex, GlobalIndex)>; 3] = Default::default();
+        for d in 0..3 {
+            let r = ratio[d];
+            let first = lo[d] / r;
+            fine[d] = (lo[d]..hi[d])
+                .map(|p| {
+                    let pc = p / r;
+                    (
+                        (pc - first) as usize,
+                        (p - pc * r) as f64 / r as f64,
+                        p != pc * r,
+                    )
+                })
+                .collect();
+            let mut last = (hi[d] - 1) / r + 1;
+            if coarse.boundary[d] == Boundary::None {
+                last = last.min(coarse.sizes[d] - 1);
+            }
+            axes[d] = (first..=last)
+                .map(|q| {
+                    let q = q.rem_euclid(coarse.sizes[d]);
+                    let s = &coarse.starts[d];
+                    let k = s.partition_point(|&x| x <= q) - 1;
+                    (k, q - s[k], s[k + 1] - s[k])
+                })
+                .collect();
+        }
+        let [p0, p1, _] = coarse.procs;
+        let (ranges, dof) = (coarse.layout.ranges(), self.dof as GlobalIndex);
+        let mut b = MatBuilder::new(&self.layout, &coarse.layout)?;
+        let (mut cols, mut weights) = (Vec::with_capacity(8), Vec::with_capacity(8));
+        let mut row = self.layout.start();
+        for fz in &fine[2] {
+            for fy in &fine[1] {
+                for fx in &fine[0] {
+                    let (base, t, off) =
+                        ([fx.0, fy.0, fz.0], [fx.1, fy.1, fz.1], [fx.2, fy.2, fz.2]);
+                    q1_weights(self.dim, t, off, &mut cols, &mut weights);
+                    for c in 0..dof {
+                        for (o, &w) in cols.iter().zip(&weights) {
+                            let a = |d: usize| axes[d][base[d] + o[d] as usize];
+                            let (x, y, z) = (a(0), a(1), a(2));
+                            let start = ranges[x.0 + p0 * (y.0 + p1 * z.0)];
+                            let col = start + ((z.1 * y.2 + y.1) * x.2 + x.1) * dof + c;
+                            b.insert(row + c, col, T::from_f64(w))?;
+                        }
+                    }
+                    row += dof;
+                }
+            }
+        }
+        b.assemble()
     }
 
     /// Colors the owned degrees of freedom so that no two columns of the same color share a row

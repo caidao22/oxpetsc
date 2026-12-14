@@ -192,7 +192,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
 | M3 | time integrators with discrete adjoints (decision 10); models for SNES and TS (decision 11) | `ex20adj`, then `ex5adj`, match C PETSc's gradients |
 | M4 | sparse direct solvers through faer (done); unstructured simplicial meshes from Gmsh, P1 and P2 Lagrange, models at quadrature points (decision 12) | `-pc_type lu` and `cholesky` match C PETSc; SNES ex12, ex17, and TS ex45 match C PETSc on DMPlex |
-| M5 | hypre's BoomerAMG (done); native multigrid, geometric and p-multigrid, smoothed aggregation (decision 14); TAO; quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); the rest to be planned |
+| M5 | hypre's BoomerAMG (done); native multigrid, geometric (Galerkin on `Da` done) and p-multigrid, smoothed aggregation (decision 14); TAO; quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
 
@@ -527,6 +527,24 @@ G1 and G2 come before M3.
   difference. On this 2-D problem hypre's defaults set up 1.13 to 1.25 times slower than
   PCHYPRE's and solve 0.65 to 1.07 times as long; the 2000x2000 CG total is 1.12 times
   PCHYPRE's on one process and 0.89 on four.
+- Geometric multigrid (decision 15): `-pc_type mg` with a `Hierarchy`, implemented by `Da`
+  (`Ksp::set_hierarchy`), or explicit interpolations. Coarse grids, ownership, and Q1
+  interpolation follow `DMCoarsen` and `DMCreateInterpolation` for `DMDA`; coarse operators are
+  Galerkin products (`CsrMat::ptap`, new parallel sparse products); smoothers are Chebyshev
+  with Jacobi, bounds from a GMRES estimate of the largest eigenvalue as in PCMG; the coarsest
+  level is solved by LU (redundant in parallel). ex29 (variable-coefficient Poisson) matches
+  PCMG, given Galerkin operators and Jacobi smoothing, in 126 configurations (14 settings on
+  three grids and 1, 2, and 4 processes): iterations and residual histories to 13 digits.
+- Timing against `arch-leapfrog-double-opt` (`scripts/bench.py ex29`, 513x513 and 1025x1025
+  grids with 9 and 10 levels, GMRES and CG with V-cycles and CG with W-cycles, on 1, 2, and 4
+  processes). The total takes 0.69 to 0.92 of C's time, PCSetUp 0.63 to 1.01, KSPSolve 0.82
+  to 1.04, and PCApply 0.81 to 1.15 (1.15 for four GMRES iterations on one process, where the
+  first application touches the work vectors' pages). Setup took 1.13 to 1.24 of C's time on
+  one process at first: interpolation now uses per-direction tables in place of a grid lookup
+  per entry, transposes sort the diagonal block in place rather than reassembling, products
+  reserve their storage, and Chebyshev from a zero guess skips two copies, bit for bit. C's
+  MatMult is counted with its MatMultTranspose (restriction), which oxpetsc does as a product
+  with the stored transpose.
 
 ## 14. Decisions
 
@@ -676,6 +694,19 @@ G1 and G2 come before M3.
     issue 1495), native AMG alone (years to match BoomerAMG's robustness and GPU support), a
     port of GAMG (C tied to PETSc's matrix internals), and bindgen (libclang at build time for
     a small interface).
+15. **Decided: multigrid takes its grids through a `Hierarchy` trait** (2026-12-14). A
+    `Hierarchy` gives a default number of levels and the interpolations between them, coarsest
+    first. `Da` implements it; `Ksp::set_hierarchy` passes one to the preconditioner, and SNES
+    will take it from the problem trait (decision 13). `Mg` also takes explicit interpolations,
+    and the `Pc` trait is unchanged. The trait plays the part of the DM that PETSc's
+    `KSPSetDM` attaches, reduced to what multigrid uses. The options are oxpetsc's (`-mg_cycle`,
+    `-mg_levels`, `-mg_sweeps`, `-mg_smoother`, `-mg_coarse_solver`), with names shared with
+    BoomerAMG, rather than PCMG's per-level KSP prefixes. The defaults differ from PCMG's where
+    PCMG's are weak in parallel or need a discretization: coarse operators are Galerkin products
+    (rediscretization through the problem traits comes next), the smoother is two Chebyshev
+    steps with Jacobi rather than SOR, and the coarsest level is solved by LU even with one
+    level. The alternatives were a method per discretization on `Ksp` (`set_da`), a full DM
+    object, and passing the hierarchy through the `Pc` trait.
 
 ## 15. GPUs
 

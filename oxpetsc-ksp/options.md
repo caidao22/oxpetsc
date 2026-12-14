@@ -19,9 +19,9 @@ Preconditioner (PC):
 
 | Option | Values | Default | Description |
 | --- | --- | --- | --- |
-| `-pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky\|boomeramg)` | `ilu on one process, bjacobi on more` | preconditioner |
+| `-pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky\|boomeramg\|mg)` | `ilu on one process, bjacobi on more` | preconditioner |
 | `-pc_precision` | `(same\|single)` | `same` | precision of the preconditioner inside the solve |
-| `-sub_pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky\|boomeramg)` | `ilu` | block preconditioner of bjacobi |
+| `-sub_pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky\|boomeramg\|mg)` | `ilu` | block preconditioner of bjacobi |
 | `-sub_pc_precision` | `(same\|single)` | `the -pc_precision value` | precision of the block preconditioner |
 
 BoomerAMG:
@@ -50,3 +50,18 @@ BoomerAMG:
 | `-boomeramg_outer_weight` | `real` | `1` | outer weight of hybrid symmetric smoothers |
 | `-boomeramg_components` | `int` | `1` | unknowns per point, coarsened separately |
 | `-boomeramg_print_level` | `int` | `0` | hypre statistics (0 none, 1 setup, 3 also cycles) |
+
+Multigrid (MG):
+
+| Option | Values | Default | Description |
+| --- | --- | --- | --- |
+| `-mg_cycle` | `(v\|w)` | `v` | cycle |
+| `-mg_cycles` | `int` | `1` | cycles in each application |
+| `-mg_levels` | `int` | `the grid hierarchy's` | number of levels, the finest included |
+| `-mg_coarse_operators` | `(galerkin)` | `galerkin` | coarse operators |
+| `-mg_smoother` | `(chebyshev)` | `chebyshev` | smoother |
+| `-mg_sweeps` | `int` | `2` | smoother iterations before and after each coarse correction |
+| `-mg_coarse_solver` | `(lu)` | `lu` | solver on the coarsest level |
+| `-mg_chebyshev_min` | `real` | `0.1` | lower end of the Chebyshev interval, relative to the largest eigenvalue |
+| `-mg_chebyshev_max` | `real` | `1.1` | upper end of the Chebyshev interval, relative to the largest eigenvalue |
+| `-mg_estimate_steps` | `int` | `10` | GMRES iterations that estimate the largest eigenvalue |

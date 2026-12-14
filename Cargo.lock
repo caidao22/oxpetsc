@@ -620,6 +620,7 @@ name = "oxpetsc-dm"
 version = "0.1.0"
 dependencies = [
  "oxpetsc-core",
+ "oxpetsc-ksp",
  "oxpetsc-mat",
  "oxpetsc-snes",
  "oxpetsc-vec",

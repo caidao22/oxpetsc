@@ -15,6 +15,7 @@ mpi = ["oxpetsc-core/mpi", "oxpetsc-vec/mpi", "oxpetsc-mat/mpi", "oxpetsc-snes/m
 oxpetsc-core.workspace = true
 oxpetsc-vec.workspace = true
 oxpetsc-mat.workspace = true
+oxpetsc-ksp.workspace = true
 oxpetsc-snes.workspace = true
 
 [lints]

@@ -496,6 +496,28 @@ impl<T: Scalar> Vector<T> {
         Ok(())
     }
 
+    /// `self = a * x + b * y + c * self`.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `x` or `y` has a different layout.
+    #[track_caller]
+    pub fn axpbypcz(&mut self, a: T, b: T, c: T, x: &Vector<T>, y: &Vector<T>) -> Result<()> {
+        self.check(x)?;
+        self.check(y)?;
+        let _e = log_event!("VecAXPBYPCZ");
+        flops(5 * self.local_len());
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &mut self.dev {
+            d.axpbypcz(a, b, c, dev(x), dev(y));
+            return Ok(());
+        }
+        for ((s, &xi), &yi) in self.data.iter_mut().zip(&x.data).zip(&y.data) {
+            *s = a * xi + b * yi + c * *s;
+        }
+        Ok(())
+    }
+
     /// `self = a * x + y`.
     ///
     /// # Errors
@@ -870,6 +892,9 @@ mod tests {
         assert_eq!(x.norm(NormType::One)?, 6.0);
         assert_eq!(x.norm(NormType::Infinity)?, 3.0);
         assert_eq!(x.sum()?, 6.0);
+        let mut z = w.clone();
+        z.axpbypcz(1.0, 2.0, -1.0, &w, &y)?;
+        assert_eq!(z.as_slice(), [-1.0, -1.0, -1.0]);
         let n = x.normalize()?;
         assert_eq!(n, 14.0_f64.sqrt());
         assert!((x.norm(NormType::Two)? - 1.0).abs() < 1e-15);

@@ -138,7 +138,8 @@ impl<T: Scalar> CsrMat<T> {
 
     /// The transpose, distributed by the column layout. Collective.
     ///
-    /// Each entry moves to the process that owns its column, so this costs about one assembly.
+    /// The diagonal block transposes in place; off-diagonal entries move to the processes that
+    /// own their columns.
     ///
     /// # Errors
     ///
@@ -148,22 +149,83 @@ impl<T: Scalar> CsrMat<T> {
     #[track_caller]
     pub fn transpose(&self) -> Result<CsrMat<T>> {
         let _e = log_event!("MatTranspose");
-        let mut b = MatBuilder::new(&self.cols, &self.rows)?;
-        b.entries.reserve(self.local_nnz());
-        let (rstart, cstart) = (self.rows.start(), self.cols.start());
+        let comm = self.comm().clone();
+        let (size, rstart, cstart) = (comm.size(), self.rows.start(), self.cols.start());
+        // Entries (column, row, value) for the owner of each off-process column.
+        let mut outgoing: Vec<Vec<(GlobalIndex, GlobalIndex, T)>> = vec![Vec::new(); size];
         for i in 0..self.rows.local_size() {
-            let row = rstart + i as GlobalIndex;
-            let (dc, dv) = self.diag.row(i);
-            for (&c, &v) in dc.iter().zip(dv) {
-                b.entries.push((cstart + c as GlobalIndex, row, v));
-            }
             let (oc, ov) = self.offd.row(i);
             for (&c, &v) in oc.iter().zip(ov) {
-                b.entries.push((self.garray[c as usize], row, v));
+                let g = self.garray[c as usize];
+                let owner = self.cols.owner(g).expect("columns have owners");
+                outgoing[owner].push((g, rstart + i as GlobalIndex, v));
             }
         }
-        b.inserted = true;
-        b.assemble()
+        let counts: Vec<u64> = outgoing.iter().map(|o| o.len() as u64).collect();
+        let incoming = comm.all_to_all(&counts)?;
+        let recvs: Vec<(usize, usize)> = (0..size)
+            .filter(|&r| incoming[r] > 0)
+            .map(|r| (r, incoming[r] as usize))
+            .collect();
+        let targets: Vec<usize> = (0..size).filter(|&r| !outgoing[r].is_empty()).collect();
+        let pick = |f: fn(&(GlobalIndex, GlobalIndex, T)) -> GlobalIndex| -> Vec<(usize, Vec<GlobalIndex>)> {
+            targets.iter().map(|&r| (r, outgoing[r].iter().map(f).collect())).collect()
+        };
+        let rows_in = comm.exchange(pick(|e| e.0), &recvs)?;
+        let cols_in = comm.exchange(pick(|e| e.1), &recvs)?;
+        let values: Vec<(usize, Vec<T>)> = targets
+            .iter()
+            .map(|&r| (r, outgoing[r].iter().map(|e| e.2).collect()))
+            .collect();
+        let values_in = comm.exchange(values, &recvs)?;
+        let (rows_in, cols_in, values_in) = (
+            rows_in.wait()?.concat(),
+            cols_in.wait()?.concat(),
+            values_in.wait()?.concat(),
+        );
+
+        // Senders come in rank order and send their rows in order, so a stable bucket sort by
+        // row leaves each row's columns increasing.
+        let n = self.cols.local_size();
+        let mut garray = cols_in.clone();
+        garray.sort_unstable();
+        garray.dedup();
+        let mut optr = vec![0; n + 1];
+        for &r in &rows_in {
+            optr[(r - cstart) as usize + 1] += 1;
+        }
+        for i in 0..n {
+            optr[i + 1] += optr[i];
+        }
+        let mut next = optr.clone();
+        let mut ocol = vec![0 as LocalIndex; rows_in.len()];
+        let mut oval = vec![T::zero(); rows_in.len()];
+        for ((&r, &c), &v) in rows_in.iter().zip(&cols_in).zip(&values_in) {
+            let slot = &mut next[(r - cstart) as usize];
+            ocol[*slot] = garray.binary_search(&c).expect("a received column") as LocalIndex;
+            oval[*slot] = v;
+            *slot += 1;
+        }
+        let too_many = garray.len() > LocalIndex::MAX as usize;
+        comm.all_ok(if too_many {
+            Err(oxpetsc_core::Error::new(
+                oxpetsc_core::ErrorKind::OutOfRange,
+                format!(
+                    "{} off-process columns exceed the local index limit",
+                    garray.len()
+                ),
+            ))
+        } else {
+            Ok(())
+        })?;
+        let offd = Csr::from_parts(n, garray.len(), optr, ocol, oval);
+        CsrMat::from_blocks(
+            self.cols.clone(),
+            self.rows.clone(),
+            self.diag.transpose(),
+            offd,
+            garray,
+        )
     }
 
     #[track_caller]
@@ -215,6 +277,84 @@ impl<T: Scalar> CsrMat<T> {
             .mult_add_groups_unchecked(&self.offd_groups, ghosts.cpu()?, y);
         log::add_flops(flops);
         Ok(())
+    }
+
+    /// Computes `y = y + A x`. Collective.
+    ///
+    /// # Errors
+    ///
+    /// As [`CsrMat::mult`].
+    #[track_caller]
+    pub fn mult_add(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        self.check_vectors(x, y)?;
+        #[cfg(feature = "cuda")]
+        if self.comm().device().cuda().is_some() {
+            let mut t = y.duplicate();
+            self.mult(x, &mut t)?;
+            return y.axpy(T::one(), &t);
+        }
+        let _e = log_event!("MatMultAdd");
+        let (x, y) = (x.cpu()?, y.cpu_mut()?);
+        let pending = self.sf.bcast_begin(x)?;
+        self.diag.mult_add_unchecked(x, y);
+        let mut ghosts = self.cols.buffer::<T>(self.garray.len());
+        pending.end(ghosts.cpu_mut()?)?;
+        self.offd
+            .mult_add_groups_unchecked(&self.offd_groups, ghosts.cpu()?, y);
+        log::add_flops((2 * self.local_nnz()) as f64);
+        Ok(())
+    }
+
+    /// Creates a matrix from its blocks: `offd` numbers its columns by `garray`, which must be
+    /// increasing and hold no owned column. Columns of `garray` that no entry uses are dropped.
+    /// Collective.
+    #[track_caller]
+    pub(crate) fn from_blocks(
+        rows: Arc<Layout>,
+        cols: Arc<Layout>,
+        diag: Csr<T>,
+        offd: Csr<T>,
+        garray: Vec<GlobalIndex>,
+    ) -> Result<CsrMat<T>> {
+        let mut used = vec![false; garray.len()];
+        for &c in offd.col_indices() {
+            used[c as usize] = true;
+        }
+        let (offd, garray) = if used.iter().all(|&u| u) {
+            (offd, garray)
+        } else {
+            let mut new = vec![0 as LocalIndex; garray.len()];
+            let mut kept = Vec::new();
+            for (k, &g) in garray.iter().enumerate() {
+                if used[k] {
+                    new[k] = kept.len() as LocalIndex;
+                    kept.push(g);
+                }
+            }
+            let ocols = offd
+                .col_indices()
+                .iter()
+                .map(|&c| new[c as usize])
+                .collect();
+            let rowptr = offd.rowptr().to_vec();
+            let values = offd.values().to_vec();
+            let offd = Csr::from_parts(offd.nrows(), kept.len(), rowptr, ocols, values);
+            (offd, kept)
+        };
+        let sf = Sf::from_global_indices(&cols, &garray)?;
+        Ok(CsrMat {
+            offd_groups: offd.nonempty_groups(),
+            diag,
+            offd,
+            rows,
+            cols,
+            garray,
+            sf: Arc::new(sf),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            state: 0,
+            #[cfg(feature = "cuda")]
+            device: Default::default(),
+        })
     }
 
     #[track_caller]

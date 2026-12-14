@@ -1,0 +1,98 @@
+//! Solves the 2-D Laplacian with a variable coefficient, -div(rho grad u) = f, on the unit square
+//! with Dirichlet conditions, as PETSc's src/ksp/ksp/tutorials/ex29.c. The source is
+//! f = exp(-x^2 / nu) exp(-y^2 / nu), and rho is `-rho` in the middle ninth and 1 elsewhere.
+//!
+//! The grid gives multigrid its levels: start from 3 by 3 points (`-da_grid_x`, `-da_grid_y`)
+//! and refine with `-da_refine`. For example:
+//!
+//!   mpiexec -n 2 ex29 -da_refine 5 -pc_type mg -ksp_monitor
+
+use oxpetsc::{Da, DaBuilder, Env, GlobalIndex, Ksp, MatBuilder, Result, Vector};
+use std::sync::Arc;
+
+fn main() -> Result<()> {
+    let env = Env::init()?;
+    let options = env.options();
+    options.section("ex29");
+    let rho = options.read("rho", 1.0, "conductivity in the middle")?;
+    let nu = options.read("nu", 0.1, "width of the Gaussian source")?;
+    let comm = env.world();
+    let da = DaBuilder::new_2d(comm, 3, 3)
+        .set_from_options(options)?
+        .build()?;
+    let da = Arc::new(da);
+    let a = MatBuilder::assemble(matrix(&da, rho)?)?;
+    let b = rhs(&da, nu)?;
+    let mut ksp = Ksp::new(comm);
+    ksp.set_hierarchy(da.clone())?;
+    ksp.set_from_options(options)?;
+    let mut x = da.global_vector();
+    ksp.solve(&a, &b, &mut x)?;
+    env.finalize()
+}
+
+/// The spacing in x and y, and their ratios.
+fn spacing(da: &Da) -> (f64, f64, f64, f64) {
+    let hx = 1.0 / (da.mx() - 1) as f64;
+    let hy = 1.0 / (da.my() - 1) as f64;
+    (hx, hy, hx / hy, hy / hx)
+}
+
+/// The five-point operator, scaled by the cell area, with rows of the boundary points holding
+/// only their diagonal.
+fn matrix(da: &Da, center: f64) -> Result<MatBuilder<f64>> {
+    let (mx, my) = (da.mx(), da.my());
+    let (_, _, hxdhy, hydhx) = spacing(da);
+    let inside = |i: GlobalIndex, m: GlobalIndex| {
+        i as f64 > m as f64 / 3.0 && (i as f64) < 2.0 * m as f64 / 3.0
+    };
+    let mut b = MatBuilder::square(da.layout());
+    let r = da.owned();
+    for j in r.ys..r.ye {
+        for i in r.xs..r.xe {
+            let rho = if inside(i, mx) && inside(j, my) {
+                center
+            } else {
+                1.0
+            };
+            let row = da.global_index((i, j), 0);
+            if i == 0 || j == 0 || i == mx - 1 || j == my - 1 {
+                b.insert(row, row, 2.0 * rho * (hxdhy + hydhx))?;
+                continue;
+            }
+            for ((di, dj), v) in [
+                ((0, -1), -rho * hxdhy),
+                ((-1, 0), -rho * hydhx),
+                ((0, 0), 2.0 * rho * (hxdhy + hydhx)),
+                ((1, 0), -rho * hydhx),
+                ((0, 1), -rho * hxdhy),
+            ] {
+                b.insert(row, da.global_index((i + di, j + dj), 0), v)?;
+            }
+        }
+    }
+    Ok(b)
+}
+
+/// The source scaled by the cell area, and the boundary values scaled as the boundary rows.
+fn rhs(da: &Da, nu: f64) -> Result<Vector<f64>> {
+    let (mx, my) = (da.mx(), da.my());
+    let (hx, hy, hxdhy, hydhx) = spacing(da);
+    let mut b = da.global_vector();
+    let r = da.owned();
+    {
+        let mut v = da.owned_view_mut::<f64, 1>(&mut b)?;
+        for j in r.ys..r.ye {
+            for i in r.xs..r.xe {
+                let (x, y) = (i as f64 * hx, j as f64 * hy);
+                let f = (-x * x / nu).exp() * (-y * y / nu).exp();
+                v[(i, j)] = if i == 0 || j == 0 || i == mx - 1 || j == my - 1 {
+                    [f * 2.0 * (hxdhy + hydhx)]
+                } else {
+                    [f * hx * hy]
+                };
+            }
+        }
+    }
+    Ok(b)
+}

@@ -43,11 +43,11 @@ published.
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (162), ex14 (90), ex78 (30), ex12 (156), ex17 (144), ex20adj (29), ex5adj (57), ex9adj (14), ex45 (172)
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (162), ex14 (90), ex78 (30), ex12 (156), ex17 (144), ex20adj (29), ex5adj (57), ex9adj (14), ex45 (172), ex29 (126)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 on the GPU (108) against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
-PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19|ex5adj|ex12|ex17|ex45; GMSH names gmsh); C_OPTS adds options to the C runs only
+PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19|ex5adj|ex12|ex17|ex45|ex29; GMSH names gmsh); C_OPTS adds options to the C runs only
 GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing; GPU_TIME=1 adds -log_view_gpu_time
 HYPRE=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # BoomerAMG timing
 python3 scripts/readme_figures.py                              # README figures from the bench logs
@@ -122,3 +122,8 @@ selects the launcher.
   which the compare scripts translate); ex2 matches PCHYPRE in 126
   configurations on 1, 2, and 4 processes. PCSetUp takes 0.84 to 0.96 of C's time, PCApply
   0.98 to 1.03 (hypre works on oxpetsc's arrays through `HYPRE_IJVectorSetData`, hypre 2.33+).
+- Geometric multigrid on `Da` is done (`-pc_type mg`, decision 15): a `Hierarchy` trait,
+  Galerkin coarse operators from parallel sparse products, Chebyshev with Jacobi, LU on the
+  coarsest level. ex29 matches PCMG in 126 configurations on 1, 2, and 4 processes and takes
+  0.69 to 0.92 of C's time (PCSetUp 0.63 to 1.01, PCApply 0.81 to 1.15). Rediscretized coarse
+  operators and SNES integration are next.

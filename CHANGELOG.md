@@ -26,13 +26,19 @@ Changes that users see. oxpetsc has not had a release yet.
   on by default), on one process or as block Jacobi blocks (`-sub_pc_type lu`), for `f32`,
   `f64`, and their complex types. The analysis of a pattern is reused.
 
-### Algebraic multigrid (M5)
+### Multigrid (M5)
 
 - hypre's BoomerAMG (`-pc_type boomeramg`, feature `hypre`), linked from `HYPRE_DIR`, for real
   scalars on any number of processes. `boomeramg::Config` holds the settings, which the
   `-boomeramg_*` options fill; the defaults are hypre's. hypre works on the vectors' arrays
   without copies; it needs hypre 2.33 or later. `ErrorKind::Library` reports errors from
   external libraries.
+- Geometric multigrid (`-pc_type mg`, `Mg`) with V- and W-cycles, Galerkin coarse operators,
+  Chebyshev smoothing with Jacobi, and LU on the coarsest level. Grids come through the
+  `Hierarchy` trait, which `Da` implements (`Ksp::set_hierarchy`), or as explicit
+  interpolations.
+- `Da::coarsen` and `Da::interpolation`; `CsrMat::matmul`, `CsrMat::ptap`, and
+  `CsrMat::mult_add`; `Vector::axpbypcz`.
 
 ### Unstructured meshes (M4)
 

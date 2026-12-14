@@ -15,16 +15,7 @@ pub use amg::BoomerAmg;
 
 use oxpetsc_core::{Prefixed, Result, ensure, option_choices};
 
-/// The multigrid cycle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cycle {
-    /// One coarse correction per level.
-    V,
-    /// Two coarse corrections per level.
-    W,
-}
-
-option_choices!(Cycle { "v" => Cycle::V, "w" => Cycle::W });
+pub use crate::mg::Cycle;
 
 /// How BoomerAMG chooses the coarse points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

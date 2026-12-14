@@ -11,6 +11,7 @@ mod cg;
 mod direct;
 mod gmres;
 mod ksp;
+pub mod mg;
 mod pc;
 
 #[cfg(feature = "hypre")]
@@ -18,6 +19,7 @@ pub use boomeramg::BoomerAmg;
 #[cfg(feature = "faer")]
 pub use direct::{Direct, Factorization};
 pub use ksp::{ConvergedReason, Ksp, KspType, SolveInfo};
+pub use mg::{Hierarchy, Mg};
 pub use pc::{BlockPc, Ilu0, Jacobi, LocalPc, Pc, PcNone, PcType, Precision, SinglePrecision};
 
 #[cfg(test)]
@@ -35,6 +37,13 @@ mod tests {
         crate::pc::PcConfig::read(&hypre.with_prefix("")).unwrap();
         let amg = hypre.table(&["BoomerAMG"]);
         table.push_str(amg.trim_start_matches("# Options\n"));
+        let mg = oxpetsc_core::Options::new();
+        mg.parse_str("-pc_type mg");
+        crate::pc::PcConfig::read(&mg.with_prefix("")).unwrap();
+        table.push_str(
+            mg.table(&["Multigrid (MG)"])
+                .trim_start_matches("# Options\n"),
+        );
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/options.md");
         if std::env::var_os("OXPETSC_BLESS").is_some() {
             std::fs::write(path, &table).unwrap();
