@@ -2,7 +2,8 @@
 //! keeps constants, injection undoes it, PtAP agrees with three products, and CG with multigrid
 //! converges in a few iterations from a grid hierarchy or from explicit interpolations, with
 //! Gauss-Seidel, and with rediscretized coarse operators. Newton with rediscretized coarse
-//! Jacobians agrees with Galerkin ones. Run it with any number of processes.
+//! Jacobians, by AD or finite differences, agrees with Galerkin ones. Run it with any number
+//! of processes.
 
 use oxpetsc::mg::{CoarseOperators, Config, Cycle, Smoother};
 use oxpetsc::{
@@ -244,7 +245,8 @@ fn main() -> Result<()> {
         );
     }
 
-    // Newton with coarse Jacobians from the same function agrees with Galerkin ones.
+    // Newton with coarse Jacobians of the same function, by AD or finite differences, agrees
+    // with Galerkin ones.
     let bratu = DaBuilder::new_2d(comm, 5, 5).refine(2, [2; 3]).build()?;
     let newton = |coarse: &str| -> Result<Vector<f64>> {
         let options = Options::new();
@@ -258,12 +260,15 @@ fn main() -> Result<()> {
         ensure!(info.reason.converged(), NotConverged, "Bratu with {coarse}");
         Ok(x)
     };
-    let err = rel_diff(&newton("rediscretize")?, &newton("galerkin")?)?;
-    ensure!(
-        err < 1e-9,
-        NotConverged,
-        "Bratu solutions differ by {err:e}"
-    );
+    let galerkin = newton("galerkin")?;
+    for coarse in ["rediscretize", "rediscretize -snes_jacobian fd"] {
+        let err = rel_diff(&newton(coarse)?, &galerkin)?;
+        ensure!(
+            err < 1e-9,
+            NotConverged,
+            "Bratu with {coarse} differs by {err:e}"
+        );
+    }
 
     if comm.rank() == 0 {
         println!(

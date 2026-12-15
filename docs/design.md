@@ -564,8 +564,16 @@ G1 and G2 come before M3.
   hierarchies without injections; with it, oxpetsc's coarse Jacobians matched C's finite
   differences to every printed digit in a trial with finite differences on both sides. ex29
   matches PCMG with `-pc_mg_galerkin none` in 27 more configurations (180), each coarse grid
-  assembling its own operator. ex19 matches in 27 more (252), coarse Jacobians by AD here and by
-  finite differences in C, including `-snes_mf_operator`.
+  assembling its own operator. ex19 matches in 36 more (261), including `-snes_mf_operator`:
+  with `-snes_jacobian fd` the coarse Jacobians are finite differences, as in C, to about 12
+  digits; otherwise AD against C's finite differences.
+- Where AD cannot see through code, such as a library call in `f64`, `Scalar::with_derivatives`
+  takes the function's value and first and second derivatives and applies the chain rule, so
+  Jacobians, adjoints, and Hessian products stay exact; converting to `f64` and back would drop
+  the derivatives silently. Otherwise Jacobians come from finite differences
+  (`-snes_jacobian fd`, also on coarse grids), matrix-free products (`-snes_mf_operator`, with
+  an approximate matrix), or by hand: `CsrMat::set_block` and `zero_entries` fill an
+  assembled matrix in place by global indices (`Da::global_index`), keeping its pattern.
 
 ## 14. Decisions
 

@@ -67,6 +67,29 @@ pub trait Scalar:
         let _ = tangent;
         Self::from_f64(value)
     }
+    /// `g(self)` for a real function `g` that automatic differentiation cannot see through, such
+    /// as a library call or a table: `g` returns its value and first and second derivatives at
+    /// the real value. Dual numbers get exact derivatives by the chain rule, nested dual numbers
+    /// exact second derivatives; other types take the value, complex types its real part.
+    ///
+    /// Converting to `f64` and back instead gives a correct value but silently drops the
+    /// derivatives.
+    ///
+    /// ```
+    /// use oxpetsc_core::{Dual, Scalar};
+    ///
+    /// // exp through its derivatives, as for a function only known in f64.
+    /// fn f<S: Scalar>(x: S) -> S {
+    ///     x.with_derivatives(|t| [t.exp(), t.exp(), t.exp()])
+    /// }
+    /// let x = Dual::<f64, 1>::variable(0.5, 0);
+    /// assert_eq!(f(x), x.exp());
+    /// assert_eq!(f(0.5), 0.5_f64.exp());
+    /// ```
+    #[inline(always)]
+    fn with_derivatives(self, g: impl FnOnce(f64) -> [f64; 3]) -> Self {
+        Self::from_f64(g(self.re().to_f64())[0])
+    }
     /// The real part.
     fn re(self) -> Self::Real;
     /// The imaginary part. Zero for real types.

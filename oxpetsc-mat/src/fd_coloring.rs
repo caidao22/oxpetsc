@@ -140,6 +140,16 @@ impl<T: Scalar> FdColoring<T> {
         &self.mat
     }
 
+    /// How the step is chosen.
+    pub fn step(&self) -> FdStep {
+        self.step
+    }
+
+    /// The relative error of the function and the smallest `|x_j|` of the `ds` step.
+    pub fn parameters(&self) -> (f64, f64) {
+        (self.error_rel, self.umin)
+    }
+
     /// Sets how the step is chosen. The default is [`FdStep::Wp`].
     pub fn set_step(&mut self, step: FdStep) -> &mut Self {
         self.step = step;

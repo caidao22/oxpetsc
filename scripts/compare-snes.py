@@ -60,9 +60,10 @@ EX19_MG = [
     "-pc_type mg | -snes_jacobian ad",
     "-pc_type mg | -snes_jacobian fd -mg_smoother gauss-seidel "
     "| -mg_levels_ksp_type richardson -mg_levels_pc_type sor -mat_no_inode",
-    # Coarse Jacobians of the same function on the coarse grids, by AD here and by finite
-    # differences in C, at the injected solution.
+    # Coarse Jacobians of the same function on the coarse grids at the injected solution, by
+    # finite differences as the fine one, or by AD here against finite differences in C.
     "-pc_type mg | -snes_jacobian fd -mg_coarse_operators rediscretize | -pc_mg_galerkin none",
+    "-pc_type mg | -mg_coarse_operators rediscretize | -pc_mg_galerkin none",
     "-pc_type mg -grashof 1e4 -lidvelocity 10 "
     "| -snes_jacobian fd -mg_coarse_operators rediscretize | -pc_mg_galerkin none",
     "-pc_type mg -snes_mf_operator "

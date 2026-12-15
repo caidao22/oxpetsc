@@ -3,8 +3,8 @@
 use crate::{AdJacobian, AdProduct, Da, PointFunction};
 use oxpetsc_core::{RealScalar, Result, ensure};
 use oxpetsc_ksp::Hierarchy;
-use oxpetsc_mat::CsrMat;
-use oxpetsc_snes::NonlinearProblem;
+use oxpetsc_mat::{CsrMat, FdColoring};
+use oxpetsc_snes::{JacobianMethod, NonlinearProblem};
 use oxpetsc_vec::{Layout, Vector};
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -17,7 +17,8 @@ use std::sync::Arc;
 /// so a problem solved repeatedly sets up once.
 ///
 /// The grid is the hierarchy for multigrid. With `-mg_coarse_operators rediscretize`, the
-/// Jacobians of the coarse levels are those of the same function on the coarse grids, so the
+/// Jacobians of the coarse levels are those of the same function on the coarse grids, by AD or,
+/// with `-snes_jacobian fd`, by finite differences, so the
 /// function must take the grid size from the patch ([`Patch::mx`](crate::Patch::mx)).
 ///
 /// # Examples
@@ -55,7 +56,13 @@ pub struct GridResidual<'a, T: RealScalar, F, const D: usize> {
     ad: Option<AdJacobian<T>>,
     product: RefCell<Option<AdProduct<T>>>,
     // The coarse grids of multigrid, coarsest first, with their Jacobians' work space.
-    coarse: Vec<AdJacobian<T>>,
+    coarse: Vec<Coarse<T>>,
+}
+
+/// A coarse grid's Jacobian work space: AD, or finite differences with `F` at the state.
+struct Coarse<T: RealScalar> {
+    ad: AdJacobian<T>,
+    fd: Option<(FdColoring<T>, Vector<T>, Vec<T>)>,
 }
 
 impl<'a, T: RealScalar, F: PointFunction<D>, const D: usize> GridResidual<'a, T, F, D> {
@@ -135,13 +142,14 @@ impl<T: RealScalar, F: PointFunction<D>, const D: usize> NonlinearProblem<T>
     fn coarse_jacobians(
         &mut self,
         states: &[Vector<T>],
+        method: JacobianMethod,
         jacobians: &mut Vec<CsrMat<T>>,
     ) -> Result<()> {
-        let fits = |c: &[AdJacobian<T>]| {
+        let fits = |c: &[Coarse<T>]| {
             c.len() == states.len()
                 && c.iter()
                     .zip(states)
-                    .all(|(a, s)| a.da().layout().same(s.layout()))
+                    .all(|(c, s)| c.ad.da().layout().same(s.layout()))
         };
         if !fits(&self.coarse) {
             let mut grids = Vec::with_capacity(states.len());
@@ -149,7 +157,11 @@ impl<T: RealScalar, F: PointFunction<D>, const D: usize> NonlinearProblem<T>
                 grids.push(grids.last().unwrap_or(self.da).coarsen()?);
             }
             grids.reverse();
-            self.coarse = grids.iter().map(AdJacobian::new).collect();
+            let coarse = |g: &Da| Coarse {
+                ad: AdJacobian::new(g),
+                fd: None,
+            };
+            self.coarse = grids.iter().map(coarse).collect();
             ensure!(
                 fits(&self.coarse),
                 Incompatible,
@@ -163,12 +175,35 @@ impl<T: RealScalar, F: PointFunction<D>, const D: usize> NonlinearProblem<T>
                 .any(|(j, s)| !j.rows().same(s.layout()))
         {
             jacobians.clear();
-            for ad in &self.coarse {
-                jacobians.push(ad.da().create_matrix()?);
+            for c in &self.coarse {
+                jacobians.push(c.ad.da().create_matrix()?);
             }
         }
-        for ((ad, s), j) in self.coarse.iter_mut().zip(states).zip(jacobians) {
-            ad.compute(self.fun, s, j)?;
+        for ((c, s), j) in self.coarse.iter_mut().zip(states).zip(jacobians) {
+            let JacobianMethod::Fd {
+                step,
+                error_rel,
+                umin,
+            } = method
+            else {
+                c.ad.compute(self.fun, s, j)?;
+                continue;
+            };
+            let da = c.ad.da();
+            if c.fd.is_none() {
+                let fd = FdColoring::new(da.create_matrix()?, &da.coloring())?;
+                c.fd = Some((fd, da.global_vector(), da.local_vec()));
+            }
+            let (fd, fx, local) = c.fd.as_mut().expect("created above");
+            fd.set_step(step).set_parameters(error_rel, umin)?;
+            da.eval_points(self.fun, s, fx, local)?;
+            let mut f = |a: &Vector<T>, b: &mut Vector<T>| da.eval_points(self.fun, a, b, local);
+            fd.compute(&mut f, s, fx)?;
+            let (diag, offd) = j.blocks_mut();
+            diag.values_mut()
+                .copy_from_slice(fd.matrix().diag_block().values());
+            offd.values_mut()
+                .copy_from_slice(fd.matrix().offd_block().values());
         }
         Ok(())
     }

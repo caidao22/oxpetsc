@@ -13,6 +13,9 @@ use std::ops::Index;
 /// library chooses the loop: [`Da::eval_points`] on the CPU, one thread per point on a GPU.
 /// Because it is generic over the scalar, the same code gives the exact Jacobian with
 /// [`AdJacobian`](crate::AdJacobian).
+/// A part only available in `f64`, such as a library call, goes through
+/// [`Scalar::with_derivatives`](oxpetsc_core::Scalar::with_derivatives) with its derivatives,
+/// or the Jacobian comes from finite differences (`-snes_jacobian fd`).
 ///
 /// # Examples
 ///

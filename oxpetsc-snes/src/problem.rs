@@ -2,9 +2,28 @@
 
 use oxpetsc_core::{Result, Scalar, bail};
 use oxpetsc_ksp::Hierarchy;
-use oxpetsc_mat::CsrMat;
+use oxpetsc_mat::{CsrMat, FdStep};
 use oxpetsc_vec::{Layout, Vector};
 use std::sync::Arc;
+
+/// How the solver computes the Jacobian, which [`NonlinearProblem::coarse_jacobians`] follows
+/// on the coarse grids.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum JacobianMethod {
+    /// Exact derivatives, as by AD.
+    Exact,
+    /// Finite differences with coloring (`-snes_jacobian fd`), with the fine Jacobian's step
+    /// rule, relative error of the function, and smallest `|x_j|` of the `ds` step.
+    Fd {
+        /// The step rule.
+        step: FdStep,
+        /// The relative error of the function.
+        error_rel: f64,
+        /// The smallest `|x_j|` of the `ds` step.
+        umin: f64,
+    },
+}
 
 /// A nonlinear problem `F(x) = 0` as [`Snes::solve`](crate::Snes::solve) sees it: the residual
 /// and the ways it offers to get the Jacobian.
@@ -86,8 +105,8 @@ pub trait NonlinearProblem<T: Scalar> {
 
     /// Sets `jacobians` to the Jacobians on the coarse grids of [`NonlinearProblem::hierarchy`],
     /// coarsest first, at `states`, the solution restricted to each grid, for multigrid with
-    /// `-mg_coarse_operators rediscretize`. `jacobians` holds the matrices of the previous call,
-    /// to fill again. Collective.
+    /// `-mg_coarse_operators rediscretize`. `method` is how the solver computes the fine
+    /// Jacobian. `jacobians` holds the matrices of the previous call, to fill again. Collective.
     ///
     /// # Errors
     ///
@@ -95,9 +114,10 @@ pub trait NonlinearProblem<T: Scalar> {
     fn coarse_jacobians(
         &mut self,
         states: &[Vector<T>],
+        method: JacobianMethod,
         jacobians: &mut Vec<CsrMat<T>>,
     ) -> Result<()> {
-        let _ = (states, jacobians);
+        let _ = (states, method, jacobians);
         bail!(
             Unsupported,
             "the problem has no coarse Jacobians; use -mg_coarse_operators galerkin"

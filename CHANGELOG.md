@@ -6,6 +6,10 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ### Core (M0)
 
+- `Scalar::with_derivatives` applies a function known only in `f64`, such as a library call,
+  through its first and second derivatives, so AD Jacobians, adjoints, and Hessian products
+  stay exact.
+
 - Communicators over MPI, or serial without system libraries (`--no-default-features`).
 - An options database read from the command line and `OXPETSC_OPTIONS`. `-help` lists each
   option as it is read, and unused options get a warning with the closest known name.
@@ -17,6 +21,8 @@ Changes that users see. oxpetsc has not had a release yet.
 
 - Layouts, distributed vectors, and star forests for ghost communication.
 - Distributed CSR matrices, assembled from entries given on any process without preallocation.
+  `CsrMat::set_block` and `CsrMat::zero_entries` change owned entries in place, keeping the
+  pattern, as for a Jacobian filled by hand.
 - CG, GMRES, and FGMRES; no preconditioner, Jacobi, ILU(0), and block Jacobi.
 - Preconditioners in single precision inside a double-precision solve (`-pc_precision single`).
 
@@ -43,7 +49,9 @@ Changes that users see. oxpetsc has not had a release yet.
   solution into each coarse grid (`Mg::restrict_state`, `Hierarchy::injections`) and asks the
   problem for the coarse Jacobians (`NonlinearProblem::coarse_jacobians`); `GridResidual` gives
   the AD Jacobians of its function on the coarse grids. Linear solves take operators from
-  `Mg::set_operators`, reached through `Ksp::mg_mut`. Point functions read the grid size from
+  `Mg::set_operators`, reached through `Ksp::mg_mut`. With `-snes_jacobian fd` the coarse
+  Jacobians are finite differences too (`JacobianMethod`; `FdColoring::step`, `parameters`).
+  Point functions read the grid size from
   the patch (`Patch::mx`, `my`, `mz`). `AdJacobian` and `AdProduct` keep a copy of their grid
   and no longer have a lifetime parameter. `Da::injection` builds PETSc's DMDA injection.
 - `Da::coarsen` and `Da::interpolation`; `CsrMat::matmul`, `CsrMat::ptap`,

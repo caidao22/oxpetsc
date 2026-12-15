@@ -468,6 +468,96 @@ impl<T: Scalar> CsrMat<T> {
         Ok(())
     }
 
+    /// Sets every stored entry to zero, keeping the pattern.
+    pub fn zero_entries(&mut self) {
+        self.diag.values_mut().fill(T::zero());
+        self.offd.values_mut().fill(T::zero());
+        self.state += 1;
+    }
+
+    /// Adds or sets a dense block of entries in place, given row by row, as when filling a
+    /// Jacobian by hand. Rows are global and owned by this process, entries must be in the
+    /// pattern, and nothing is communicated. Marks the values as changed.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `values` does not hold `rows.len() * cols.len()` values.
+    /// - `OutOfRange` if a row is not owned or an entry is not in the pattern. Entries before
+    ///   it are already changed.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxpetsc_core::Comm;
+    /// use oxpetsc_mat::{InsertMode, MatBuilder};
+    /// use oxpetsc_vec::Layout;
+    ///
+    /// # fn main() -> oxpetsc_core::Result<()> {
+    /// let layout = Layout::from_global(&Comm::serial(), 2)?;
+    /// let mut b = MatBuilder::<f64>::square(&layout);
+    /// b.set_block(InsertMode::Insert, &[0, 1], &[0, 1], &[0.0; 4])?;
+    /// let mut a = b.assemble()?;
+    /// a.set_block(InsertMode::Insert, &[1], &[0, 1], &[-1.0, 2.0])?;
+    /// a.set_block(InsertMode::Add, &[1], &[1], &[1.0])?;
+    /// assert_eq!(a.diag_block().row(1).1, [-1.0, 3.0]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[track_caller]
+    pub fn set_block(
+        &mut self,
+        mode: InsertMode,
+        rows: &[GlobalIndex],
+        cols: &[GlobalIndex],
+        values: &[T],
+    ) -> Result<()> {
+        ensure!(
+            values.len() == rows.len() * cols.len(),
+            Incompatible,
+            "a {}x{} block needs {} values, not {}",
+            rows.len(),
+            cols.len(),
+            rows.len() * cols.len(),
+            values.len()
+        );
+        self.state += 1;
+        let (rstart, rend) = (self.rows.start(), self.rows.end());
+        let (cstart, cend) = (self.cols.start(), self.cols.end());
+        for (i, &r) in rows.iter().enumerate() {
+            ensure!(
+                (rstart..rend).contains(&r),
+                OutOfRange,
+                "row {r} is not owned by this process ({rstart}..{rend})"
+            );
+            let lr = (r - rstart) as usize;
+            for (j, &c) in cols.iter().enumerate() {
+                let (block, local) = if (cstart..cend).contains(&c) {
+                    (&mut self.diag, Some(c - cstart))
+                } else {
+                    let k = self.garray.binary_search(&c).ok();
+                    (&mut self.offd, k.map(|k| k as GlobalIndex))
+                };
+                let (rowptr, cols_of, vals) = block.pattern_values_mut();
+                let (lo, hi) = (rowptr[lr], rowptr[lr + 1]);
+                let at = local.and_then(|l| {
+                    cols_of[lo..hi]
+                        .binary_search(&(l as LocalIndex))
+                        .ok()
+                        .map(|p| lo + p)
+                });
+                let Some(at) = at else {
+                    oxpetsc_core::bail!(OutOfRange, "entry ({r}, {c}) is not in the pattern");
+                };
+                let v = values[i * cols.len() + j];
+                match mode {
+                    InsertMode::Insert => vals[at] = v,
+                    InsertMode::Add => vals[at] += v,
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Multiplies all entries by `a`.
     pub fn scale(&mut self, a: T) {
         self.diag.values_mut().iter_mut().for_each(|v| *v *= a);

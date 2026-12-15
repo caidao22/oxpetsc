@@ -258,6 +258,14 @@ impl<T: RealScalar, const N: usize> Scalar for Dual<T, N> {
         self.chain(e, e)
     }
     #[inline(always)]
+    fn with_derivatives(self, g: impl FnOnce(f64) -> [f64; 3]) -> Self {
+        let [g0, g1, g2] = g(self.to_f64());
+        // g and g' at the value, itself a dual number when nested; third derivatives are dropped.
+        let v = self.v.with_derivatives(|_| [g0, g1, g2]);
+        let dv = self.v.with_derivatives(|_| [g1, g2, 0.0]);
+        self.chain(v, dv)
+    }
+    #[inline(always)]
     fn ln(self) -> Self {
         self.chain_singular(self.v.ln(), T::one() / self.v)
     }
@@ -329,6 +337,26 @@ mod tests {
             "{} {dy}",
             z.d[1]
         );
+    }
+
+    #[test]
+    fn known_derivatives_match_ad() {
+        let g = |t: f64| [t.sin(), t.cos(), -t.sin()];
+        let x = D2::new(0.7, [1.5, -2.0]);
+        let (a, b) = (x.with_derivatives(g), x.sin());
+        assert_eq!((a.v, a.d), (b.v, b.d));
+        // Second derivatives through nested dual numbers.
+        type N = Dual<Dual<f64, 1>, 2>;
+        let y = N::new(
+            Dual::new(0.7, [0.3]),
+            [Dual::new(1.5, [0.2]), Dual::new(-2.0, [0.0])],
+        );
+        let (a, b) = (y.with_derivatives(g), y.sin());
+        assert!((a.v.v - b.v.v).abs() < 1e-15 && (a.v.d[0] - b.v.d[0]).abs() < 1e-15);
+        for k in 0..2 {
+            assert!((a.d[k].v - b.d[k].v).abs() < 1e-15);
+            assert!((a.d[k].d[0] - b.d[k].d[0]).abs() < 1e-15, "{k}");
+        }
     }
 
     #[test]

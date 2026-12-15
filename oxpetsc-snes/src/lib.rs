@@ -16,7 +16,7 @@ mod problem;
 mod snes;
 
 pub use linesearch::LineSearchType;
-pub use problem::NonlinearProblem;
+pub use problem::{JacobianMethod, NonlinearProblem};
 pub use snes::{JacobianSource, Snes, SnesConvergedReason, SnesInfo};
 
 #[cfg(test)]

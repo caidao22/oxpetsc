@@ -2,7 +2,7 @@
 
 use crate::linesearch::{LineSearch, LineSearchReason, Problem, Vectors};
 use crate::mffd::{Mffd, MffdParams, Residual};
-use crate::problem::NonlinearProblem;
+use crate::problem::{JacobianMethod, NonlinearProblem};
 use oxpetsc_core::{Comm, Options, RealScalar, Result, Scalar, bail, cfmt, ensure, log_event};
 use oxpetsc_ksp::mg::CoarseOperators;
 use oxpetsc_ksp::{Ksp, PcType};
@@ -588,8 +588,20 @@ impl<T: Scalar> Snes<T> {
                     mg.config().coarse_operators == CoarseOperators::Rediscretize
                 });
                 if rediscretize && let Some(mg) = self.ksp.mg_mut() {
+                    let method = match &*mode {
+                        Mode::Coloring(fd) => {
+                            let (error_rel, umin) = fd.parameters();
+                            let step = fd.step();
+                            JacobianMethod::Fd {
+                                step,
+                                error_rel,
+                                umin,
+                            }
+                        }
+                        _ => JacobianMethod::Exact,
+                    };
                     mg.restrict_state(x, &mut self.coarse_states)?;
-                    problem.coarse_jacobians(&self.coarse_states, mg.operators_mut())?;
+                    problem.coarse_jacobians(&self.coarse_states, method, mg.operators_mut())?;
                 }
             }
             // The rest of the iteration only reads the problem.

@@ -1,6 +1,8 @@
-//! Checks structured grids, ghost updates, Jacobians by finite differences and automatic
-//! differentiation, and Newton's method. Run it with any number of processes.
+//! Checks structured grids, ghost updates, Jacobians by finite differences, automatic
+//! differentiation (with a function given by its derivatives), and by hand in place, and
+//! Newton's method. Run it with any number of processes.
 
+use oxpetsc::InsertMode::Insert;
 use oxpetsc::{
     AdJacobian, Boundary, CsrMat, Da, DaBuilder, Device, Env, GhostedView, GlobalIndex,
     GridResidual, Layout, MemSpace, NonlinearProblem, Options, Patch, PointFunction, Result,
@@ -191,6 +193,7 @@ fn main() -> Result<()> {
         lambda: 6.0,
         mx: da.mx(),
         my: da.my(),
+        known_exp: false,
     };
 
     // The AD Jacobian equals the exact one to roundoff.
@@ -203,10 +206,19 @@ fn main() -> Result<()> {
     bratu_jacobian(&da, &bratu, &x, &mut exact)?;
     let mut ad = da.create_matrix()?;
     AdJacobian::new(&da).compute(&bratu, &x, &mut ad)?;
+    // exp given by its derivatives gives the same Jacobian.
+    let known = Bratu {
+        known_exp: true,
+        ..bratu
+    };
+    let mut ad_known = da.create_matrix()?;
+    AdJacobian::new(&da).compute(&known, &x, &mut ad_known)?;
     for i in 0..da.layout().local_size() {
+        assert_eq!(ad.row(i), ad_known.row(i), "row {i}");
         let mut ad_row = ad.row(i);
         ad_row.retain(|&(_, v)| v != 0.0);
-        let exact_row = exact.row(i);
+        let mut exact_row = exact.row(i);
+        exact_row.retain(|&(_, v)| v != 0.0);
         assert_eq!(ad_row.len(), exact_row.len(), "row {i}");
         for ((ca, va), (ce, ve)) in ad_row.into_iter().zip(exact_row) {
             assert!(ca == ce && (va - ve).abs() <= 1e-14 * ve.abs(), "row {i}");
@@ -263,11 +275,14 @@ fn main() -> Result<()> {
     env.finalize()
 }
 
-/// The Bratu residual, scaled by the cell area.
+/// The Bratu residual, scaled by the cell area, with exp given by its derivatives if
+/// `known_exp`.
+#[derive(Clone, Copy)]
 struct Bratu {
     lambda: f64,
     mx: GlobalIndex,
     my: GlobalIndex,
+    known_exp: bool,
 }
 
 impl PointFunction<1> for Bratu {
@@ -287,7 +302,12 @@ impl PointFunction<1> for Bratu {
         );
         let uxx = (two * c - u[(-1, 0)][0] - u[(1, 0)][0]) * sx;
         let uyy = (two * c - u[(0, -1)][0] - u[(0, 1)][0]) * sy;
-        [uxx + uyy - sl * c.exp()]
+        let e = if self.known_exp {
+            c.with_derivatives(|t| [t.exp(); 3])
+        } else {
+            c.exp()
+        };
+        [uxx + uyy - sl * e]
     }
 }
 
@@ -297,32 +317,23 @@ fn bratu_jacobian(da: &Da, p: &Bratu, x: &Vector<f64>, j: &mut CsrMat<f64>) -> R
     let u = da.ghosted_view::<f64, 1>(&local)?;
     let (mx, my) = (p.mx, p.my);
     let (hx, hy) = (1.0 / (mx - 1) as f64, 1.0 / (my - 1) as f64);
-    let mut builder = oxpetsc::MatBuilder::square(da.layout());
+    // In place, on the grid's pattern; boundary rows keep zeros off the diagonal.
+    j.zero_entries();
     let r = da.owned();
     for jj in r.ys..r.ye {
         for i in r.xs..r.xe {
             let row = da.global_index((i, jj), 0);
             if i == 0 || jj == 0 || i == mx - 1 || jj == my - 1 {
-                builder.insert(row, row, 1.0)?;
+                j.set_block(Insert, &[row], &[row], &[1.0])?;
                 continue;
             }
-            builder.insert(
-                row,
-                row,
-                2.0 * (hy / hx + hx / hy) - hx * hy * p.lambda * u[(i, jj)][0].exp(),
-            )?;
-            for (di, dj, w) in [
-                (-1, 0, hy / hx),
-                (1, 0, hy / hx),
-                (0, -1, hx / hy),
-                (0, 1, hx / hy),
-            ] {
-                builder.insert(row, da.global_index((i + di, jj + dj), 0), -w)?;
-            }
+            let diag = 2.0 * (hy / hx + hx / hy) - hx * hy * p.lambda * u[(i, jj)][0].exp();
+            let cols = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)]
+                .map(|(di, dj)| da.global_index((i + di, jj + dj), 0));
+            let (wx, wy) = (hy / hx, hx / hy);
+            j.set_block(Insert, &[row], &cols, &[diag, -wx, -wx, -wy, -wy])?;
         }
     }
-    // Boundary rows store only the diagonal, so the rebuilt matrix replaces the pattern.
-    *j = builder.assemble()?;
     Ok(())
 }
 
