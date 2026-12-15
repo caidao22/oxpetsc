@@ -4,9 +4,10 @@
 //! as a structured grid's, or from a list of matrices. The coarse operators are Galerkin
 //! products `R A P` with `R = P^T`. The defaults are two Chebyshev iterations with Jacobi on each
 //! level, targeting `[0.1, 1.1]` times the largest eigenvalue that ten GMRES iterations estimate,
-//! and an LU factorization of the coarsest level. The cycle uses only matrix products and
-//! vector operations above the coarsest level, so it does not depend on how the levels are
-//! divided among processes.
+//! and an LU factorization of the coarsest level. With Chebyshev, the cycle uses only matrix
+//! products and vector operations above the coarsest level, so it does not depend on how the
+//! levels are divided among processes. Symmetric Gauss-Seidel on each process is the other
+//! smoother.
 
 mod chebyshev;
 mod coarse;
@@ -16,7 +17,7 @@ use crate::Pc;
 use chebyshev::Chebyshev;
 use coarse::CoarseLu;
 use oxpetsc_core::{MemSpace, Prefixed, Result, Scalar, bail, ensure, log_event, option_choices};
-use oxpetsc_mat::CsrMat;
+use oxpetsc_mat::{CsrMat, GaussSeidel};
 use oxpetsc_vec::{Layout, Vector};
 use std::sync::{Arc, Mutex};
 
@@ -37,9 +38,14 @@ option_choices!(Cycle { "v" => Cycle::V, "w" => Cycle::W });
 pub enum Smoother {
     /// Chebyshev polynomials of the first kind with a Jacobi preconditioner.
     Chebyshev,
+    /// Symmetric Gauss-Seidel on each process, a forward then a backward sweep per iteration.
+    GaussSeidel,
 }
 
-option_choices!(Smoother { "chebyshev" => Smoother::Chebyshev });
+option_choices!(Smoother {
+    "chebyshev" => Smoother::Chebyshev,
+    "gauss-seidel" => Smoother::GaussSeidel,
+});
 
 /// The solver on the coarsest level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,7 +193,34 @@ struct Level<T: Scalar> {
     a: CsrMat<T>,
     p: Arc<CsrMat<T>>,
     r: Arc<CsrMat<T>>,
-    smoother: Chebyshev<T>,
+    smoother: LevelSmoother<T>,
+}
+
+/// A level's smoother.
+enum LevelSmoother<T: Scalar> {
+    Chebyshev(Chebyshev<T>),
+    GaussSeidel(GaussSeidel<T>, usize),
+}
+
+impl<T: Scalar> LevelSmoother<T> {
+    fn smooth(
+        &self,
+        a: &CsrMat<T>,
+        b: &Vector<T>,
+        x: &mut Vector<T>,
+        zero: bool,
+        w: &mut [Vector<T>],
+    ) -> Result<()> {
+        match self {
+            LevelSmoother::Chebyshev(c) => {
+                let w = w
+                    .try_into()
+                    .expect("Chebyshev levels have three work vectors");
+                c.smooth(a, b, x, zero, w)
+            }
+            LevelSmoother::GaussSeidel(g, sweeps) => g.sweep(a, b, x, zero, *sweeps),
+        }
+    }
 }
 
 /// Vectors of one level.
@@ -196,7 +229,8 @@ struct Work<T: Scalar> {
     b: Option<Vector<T>>,
     x: Option<Vector<T>>,
     r: Vector<T>,
-    smooth: [Vector<T>; 3],
+    // The smoother's: three for Chebyshev, none for Gauss-Seidel.
+    smooth: Vec<Vector<T>>,
 }
 
 struct State<T: Scalar> {
@@ -248,11 +282,16 @@ impl<T: Scalar> Mg<T> {
         &self.config
     }
 
-    /// The Chebyshev interval of each level above the coarsest, coarsest first, after setup.
+    /// The Chebyshev interval of each level above the coarsest, coarsest first, after setup;
+    /// empty with another smoother.
     pub fn chebyshev_intervals(&self) -> Vec<(f64, f64)> {
-        self.state.as_ref().map_or_else(Vec::new, |s| {
-            s.levels.iter().map(|l| l.smoother.interval()).collect()
-        })
+        let interval = |l: &Level<T>| match &l.smoother {
+            LevelSmoother::Chebyshev(c) => Some(c.interval()),
+            LevelSmoother::GaussSeidel(..) => None,
+        };
+        self.state
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.levels.iter().filter_map(interval).collect())
     }
 
     /// The interpolations and restrictions for the levels the settings ask for.
@@ -356,12 +395,15 @@ impl<T: Scalar> Pc<T> for Mg<T> {
         let mut levels = Vec::with_capacity(transfers.len());
         for (a, (p, r)) in ops.zip(transfers) {
             let smoother = match config.smoother {
-                Smoother::Chebyshev => Chebyshev::new(
+                Smoother::Chebyshev => LevelSmoother::Chebyshev(Chebyshev::new(
                     &a,
                     config.sweeps as usize,
                     range,
                     config.estimate_steps as usize,
-                )?,
+                )?),
+                Smoother::GaussSeidel => {
+                    LevelSmoother::GaussSeidel(GaussSeidel::new(&a)?, config.sweeps as usize)
+                }
             };
             levels.push(Level {
                 a,
@@ -371,15 +413,19 @@ impl<T: Scalar> Pc<T> for Mg<T> {
             });
         }
         let mut work = Vec::with_capacity(levels.len() + 1);
-        let new = |l: &Arc<Layout>| Work {
+        let new = |l: &Arc<Layout>, smooth: usize| Work {
             b: Some(Vector::new(l)),
             x: Some(Vector::new(l)),
             r: Vector::new(l),
-            smooth: [Vector::new(l), Vector::new(l), Vector::new(l)],
+            smooth: (0..smooth).map(|_| Vector::new(l)).collect(),
         };
-        work.push(new(coarse_op.rows()));
+        work.push(new(coarse_op.rows(), 0));
         for l in &levels {
-            work.push(new(l.a.rows()));
+            let smooth = match l.smoother {
+                LevelSmoother::Chebyshev(_) => 3,
+                LevelSmoother::GaussSeidel(..) => 0,
+            };
+            work.push(new(l.a.rows(), smooth));
         }
         if let Some(w) = work.last_mut() {
             (w.b, w.x) = (None, None);

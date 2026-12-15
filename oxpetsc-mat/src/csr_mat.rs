@@ -305,6 +305,60 @@ impl<T: Scalar> CsrMat<T> {
         Ok(())
     }
 
+    /// Creates a matrix from the rows this process owns, in order: row `i` holds the global
+    /// columns `cols[rowptr[i]..rowptr[i + 1]]`, strictly increasing, and their values. Faster
+    /// than a [`MatBuilder`] when the rows are known locally (PETSc's
+    /// `MatCreateMPIAIJWithArrays`). Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if the layouts have different communicators.
+    /// - `ArgWrong` if `rowptr` does not have one entry per owned row plus one, starting at 0,
+    ///   nondecreasing, and ending at the number of columns and values given, or a row's
+    ///   columns are not strictly increasing within the column layout.
+    /// - `OutOfRange` if the off-process columns of a process exceed the local index limit.
+    /// - `Remote` if an error happens on another process.
+    #[track_caller]
+    pub fn from_rows(
+        rows: &Arc<Layout>,
+        cols: &Arc<Layout>,
+        rowptr: Vec<usize>,
+        columns: Vec<GlobalIndex>,
+        values: Vec<T>,
+    ) -> Result<CsrMat<T>> {
+        ensure!(
+            rows.comm().is_same(cols.comm()),
+            Incompatible,
+            "row and column layouts must share a communicator"
+        );
+        let n = rows.local_size();
+        let ncols = cols.global_size();
+        let valid = rowptr.len() == n + 1
+            && rowptr[0] == 0
+            && rowptr[n] == columns.len()
+            && columns.len() == values.len()
+            && rowptr.windows(2).all(|w| {
+                w[0] <= w[1]
+                    && columns[w[0]..w[1]].windows(2).all(|c| c[0] < c[1])
+                    && columns[w[0]..w[1]].iter().all(|&c| (0..ncols).contains(&c))
+            });
+        rows.comm().all_ok(if valid {
+            Ok(())
+        } else {
+            Err(oxpetsc_core::Error::new(
+                oxpetsc_core::ErrorKind::ArgWrong,
+                format!(
+                    "rows need {} row pointers from 0 to the number of entries, and strictly \
+                     increasing columns in 0..{ncols}",
+                    n + 1
+                ),
+            ))
+        })?;
+        let _e = log_event!("MatAssembly");
+        let entries: Vec<(GlobalIndex, T)> = columns.into_iter().zip(values).collect();
+        build(rows.clone(), cols.clone(), &rowptr, &entries, |&e| e)
+    }
+
     /// Creates a matrix from its blocks: `offd` numbers its columns by `garray`, which must be
     /// increasing and hold no owned column. Columns of `garray` that no entry uses are dropped.
     /// Collective.

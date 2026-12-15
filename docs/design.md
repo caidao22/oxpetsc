@@ -535,16 +535,30 @@ G1 and G2 come before M3.
   level is solved by LU (redundant in parallel). ex29 (variable-coefficient Poisson) matches
   PCMG, given Galerkin operators and Jacobi smoothing, in 126 configurations (14 settings on
   three grids and 1, 2, and 4 processes): iterations and residual histories to 13 digits.
+- Symmetric Gauss-Seidel on each process (`-mg_smoother gauss-seidel`, `GaussSeidel` in
+  oxpetsc-mat) is PETSc's point SOR (`-mg_levels_ksp_type richardson -mg_levels_pc_type sor`),
+  digit for digit. C uses it only without inodes (`-mat_no_inode`): with them, rows that share
+  columns, as on a process holding a 2x2 corner of a coarse grid, get block Gauss-Seidel. ex29
+  matches in 27 more configurations (153 in all), ex19 in 9 more (225).
 - Timing against `arch-leapfrog-double-opt` (`scripts/bench.py ex29`, 513x513 and 1025x1025
-  grids with 9 and 10 levels, GMRES and CG with V-cycles and CG with W-cycles, on 1, 2, and 4
-  processes). The total takes 0.69 to 0.92 of C's time, PCSetUp 0.63 to 1.01, KSPSolve 0.82
-  to 1.04, and PCApply 0.81 to 1.15 (1.15 for four GMRES iterations on one process, where the
-  first application touches the work vectors' pages). Setup took 1.13 to 1.24 of C's time on
+  grids with 9 and 10 levels, GMRES and CG with V-cycles, CG with W-cycles, and CG with
+  Gauss-Seidel, on 1, 2, and 4 processes). The total takes 0.67 to 0.91 of C's time, PCSetUp
+  0.57 to 1.16 (above 1 only for Gauss-Seidel on one process, whose setup is mostly the
+  Galerkin products), KSPSolve 0.82 to 1.07, and PCApply 0.82 to 1.17 (1.17 for four GMRES
+  iterations on one process, where the first application touches the work vectors' pages). Setup took 1.13 to 1.24 of C's time on
   one process at first: interpolation now uses per-direction tables in place of a grid lookup
   per entry, transposes sort the diagonal block in place rather than reassembling, products
-  reserve their storage, and Chebyshev from a zero guess skips two copies, bit for bit. C's
+  reserve their storage, and Chebyshev from a zero guess skips two copies, bit for bit. Later,
+  interpolation rows go straight to `CsrMat::from_rows`, without assembly. C's
   MatMult is counted with its MatMultTranspose (restriction), which oxpetsc does as a product
   with the stored transpose.
+- SNES asks the problem for its hierarchy (`NonlinearProblem::hierarchy`, `None` by default)
+  once per layout; `GridResidual` gives its `Da`. ex19 matches PCMG with Galerkin operators in
+  63 configurations (7 settings on three grids, 1, 2, and 4 processes, one with Gauss-Seidel),
+  with finite-difference and AD Jacobians, next to its 162 others. TS stage solves on grids give it too: ex5adj matches
+  on its periodic grid in 6 more configurations, the adjoint with tight solves, since C's
+  adjoint applies the transpose of the forward preconditioner and oxpetsc's builds multigrid
+  for `J^T`, whose Chebyshev bounds differ.
 
 ## 14. Decisions
 
@@ -697,10 +711,11 @@ G1 and G2 come before M3.
 15. **Decided: multigrid takes its grids through a `Hierarchy` trait** (2026-12-14). A
     `Hierarchy` gives a default number of levels and the interpolations between them, coarsest
     first. `Da` implements it; `Ksp::set_hierarchy` passes one to the preconditioner, and SNES
-    will take it from the problem trait (decision 13). `Mg` also takes explicit interpolations,
+    takes it from the problem trait (decision 13, `NonlinearProblem::hierarchy`). `Mg` also takes explicit interpolations,
     and the `Pc` trait is unchanged. The trait plays the part of the DM that PETSc's
     `KSPSetDM` attaches, reduced to what multigrid uses. The options are oxpetsc's (`-mg_cycle`,
-    `-mg_levels`, `-mg_sweeps`, `-mg_smoother`, `-mg_coarse_solver`), with names shared with
+    `-mg_levels`, `-mg_sweeps`, `-mg_smoother chebyshev|gauss-seidel`, `-mg_coarse_solver`),
+    with names shared with
     BoomerAMG, rather than PCMG's per-level KSP prefixes. The defaults differ from PCMG's where
     PCMG's are weak in parallel or need a discretization: coarse operators are Galerkin products
     (rediscretization through the problem traits comes next), the smoother is two Chebyshev

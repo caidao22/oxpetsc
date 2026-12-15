@@ -1,9 +1,9 @@
 //! Checks parallel matrix products, grid interpolation, and geometric multigrid: interpolation
 //! keeps constants, PtAP agrees with three products, and CG with multigrid converges in a few
-//! iterations from a grid hierarchy or from explicit interpolations.
+//! iterations from a grid hierarchy or from explicit interpolations, and with Gauss-Seidel.
 //! Run it with any number of processes.
 
-use oxpetsc::mg::{Config, Cycle};
+use oxpetsc::mg::{Config, Cycle, Smoother};
 use oxpetsc::{
     Boundary, CsrMat, Da, DaBuilder, Env, ErrorKind, Ksp, MatBuilder, Mg, NormType, Options,
     Result, Vector, ensure,
@@ -157,6 +157,22 @@ fn main() -> Result<()> {
     ksp.set_rtol(1e-10)?.set_pc(Box::new(mg));
     let its_w = solve(&mut ksp, &a)?;
     ensure!(its_w <= its, NotConverged, "W-cycle: {its_w} iterations");
+
+    // Gauss-Seidel sweeps are local to each process, so iterations depend on their number.
+    let mut config = Config::default();
+    config.smoother = Smoother::GaussSeidel;
+    let mut mg = Mg::new(config);
+    mg.set_hierarchy(da.clone());
+    let mut ksp = Ksp::<f64>::new(comm);
+    ksp.set_type(oxpetsc::KspType::Cg)
+        .set_rtol(1e-10)?
+        .set_pc(Box::new(mg));
+    let its_gs = solve(&mut ksp, &a)?;
+    ensure!(
+        its_gs <= 12,
+        NotConverged,
+        "Gauss-Seidel: {its_gs} iterations"
+    );
 
     if comm.rank() == 0 {
         println!(

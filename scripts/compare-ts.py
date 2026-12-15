@@ -55,6 +55,7 @@ EX20ADJ = [
     "-imexform -ts_trajectory_solution_only",
 ]
 G20 = "-da_grid_x 20 -da_grid_y 20"
+MG_C = "-pc_mg_galerkin pmat -mg_levels_pc_type jacobi"
 EX5ADJ = [
     f"-ts_max_steps 10 {G20}",
     f"-ts_max_steps 10 -ts_time_step 10 {G20}",
@@ -79,6 +80,12 @@ EX5ADJ = [
     f"-ts_max_steps 10 {G20} | -snes_jacobian fd | -snes_fd_color",
     f"-ts_max_steps 20 {G20} | -ts_trajectory_max_cps_ram 4",
     "-ts_max_steps 4",
+    # Multigrid on the periodic grid, coarsened to 10x10 and 5x5. C's adjoint applies the
+    # transpose of the forward preconditioner, and oxpetsc's builds one for J^T, with its own
+    # Chebyshev bounds; tight solves give both the same gradient.
+    f"-ts_max_steps 10 -pc_type mg -ksp_rtol 1e-10 {G20} | -mg_levels 3 | -pc_mg_levels 3 {MG_C}",
+    f"-forwardonly -ts_max_steps 15 -ts_type bdf -pc_type mg {G20} | -mg_levels 3 -mg_cycle w "
+    f"| -pc_mg_levels 3 -pc_mg_cycle_type w {MG_C}",
 ]
 # Integral costs.
 EX9ADJ = [

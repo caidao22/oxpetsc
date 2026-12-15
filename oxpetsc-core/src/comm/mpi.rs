@@ -178,10 +178,12 @@ impl MpiComm {
         self.raw
     }
 
+    #[inline]
     pub(crate) fn rank(&self) -> usize {
         self.rank
     }
 
+    #[inline]
     pub(crate) fn size(&self) -> usize {
         self.size
     }

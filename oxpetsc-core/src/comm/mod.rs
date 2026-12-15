@@ -160,11 +160,13 @@ impl Comm {
     }
 
     /// The device of the communicator's vectors and matrices.
+    #[inline]
     pub fn device(&self) -> &Device {
         &self.device
     }
 
     /// The rank of this process, from 0 to `size() - 1`.
+    #[inline]
     pub fn rank(&self) -> usize {
         match &self.backend {
             Backend::Serial => 0,
@@ -174,6 +176,7 @@ impl Comm {
     }
 
     /// The number of processes.
+    #[inline]
     pub fn size(&self) -> usize {
         match &self.backend {
             Backend::Serial => 1,

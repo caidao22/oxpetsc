@@ -15,6 +15,8 @@ example oxpetsc's exact Jacobian by AD against C's finite-difference Jacobian. A
 without "|" gives oxpetsc the example's default options, which choose the Jacobian C uses. Configurations
 with such options also allow JAC_RTOL relative to the previous norm, since the truncation error of
 the finite differences changes each Newton step by that much.
+With -pc_type mg, C also gets oxpetsc's multigrid defaults: Galerkin coarse operators and Jacobi
+inside Chebyshev.
 """
 
 import os
@@ -47,6 +49,19 @@ EX19 = [
     "| -snes_jacobian ad_product | -snes_mf",
     "-grashof 1e4 -lidvelocity 10 | -snes_jacobian ad_product | -snes_mf",
 ]
+# Multigrid on grids that coarsen to the 4x4 or 5x9 grid; the Jacobians of the coarse levels are
+# Galerkin products of the fine one.
+EX19_MG = [
+    "-pc_type mg",
+    "-pc_type mg -ksp_type fgmres",
+    "-pc_type mg -grashof 1e4 -lidvelocity 10",
+    "-pc_type mg -snes_linesearch_type basic",
+    "-pc_type mg | -snes_jacobian fd -mg_cycle w | -pc_mg_cycle_type w",
+    "-pc_type mg | -snes_jacobian ad",
+    "-pc_type mg | -snes_jacobian fd -mg_smoother gauss-seidel "
+    "| -mg_levels_ksp_type richardson -mg_levels_pc_type sor -mat_no_inode",
+]
+MG_C = "-pc_mg_galerkin pmat -mg_levels_pc_type jacobi"
 EX14 = [
     "",
     "-snes_linesearch_type basic",
@@ -114,8 +129,9 @@ EX17 = [(EX17_ALL, EX17_LU, [1]), (EX17_COARSE, EX17_CG, [1, 2, 4])]
 # C's ex19 uses finite differences with coloring, and ex14, ex78, and ex12 an exact Jacobian like
 # AD. Each example: configurations, grids, oxpetsc's default options, C's options, processes.
 EXAMPLES = {
-    "ex19": (EX19, ["", "-da_refine 2", "-da_grid_x 20 -da_grid_y 11"], "-snes_jacobian fd", "",
-             [1, 2, 4]),
+    "ex19": ([(["", "-da_refine 2", "-da_grid_x 20 -da_grid_y 11"], EX19, [1, 2, 4]),
+              (["-da_refine 2", "-da_refine 3", "-da_grid_x 5 -da_grid_y 9 -da_refine 2"], EX19_MG,
+               [1, 2, 4])], None, "-snes_jacobian fd", "", [1, 2, 4]),
     "ex14": (EX14, ["", "-da_refine 1", "-da_grid_x 9 -da_grid_y 7 -da_grid_z 6"], "", "",
              [1, 2, 4]),
     "ex78": (EX78, ["-da_refine 3", "-n 7 -da_refine 2"], "", "", [1, 2, 4]),
@@ -184,6 +200,8 @@ def main():
             common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
             if "|" not in cfg:
                 ox_only = ox_default
+            if "-pc_type mg" in common:
+                c_only = MG_C + " " + c_only
             options = f"{grid} {common} {MONITOR}"
             c_norms, c_initial, c_lines = parse(run(out / example, np,
                                                     f"{options} {c_only} {c_default}"))

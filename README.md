@@ -111,8 +111,8 @@ this figure from its logs.
   equation take 0.13 to 0.29. Solves on one process take 0.86 to 1.14.
 - With hypre's BoomerAMG, preconditioner setup takes 0.84 to 0.96 of C's time and
   applications 0.98 to 1.03; whole ex2 runs take 0.65 to 0.95.
-- With geometric multigrid (ex29), whole runs take 0.69 to 0.92 of C's time, preconditioner
-  setup 0.63 to 1.01, and applications 0.81 to 1.15.
+- With geometric multigrid (ex29), whole runs take 0.67 to 0.91 of C's time, preconditioner
+  setup 0.57 to 1.16, and applications 0.82 to 1.17.
 - Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. Matrix products have no
   inodes, so elasticity solves take up to 1.12 times C's time. On the CPU, VecNorm and
   VecMDot are up to 1.3 times slower than OpenBLAS.
@@ -125,16 +125,16 @@ and requires the same iteration counts and matching error or function norms.
 | Tutorial | Problem | Configurations | What matches |
 | --- | --- | ---: | --- |
 | [`ex2`](oxpetsc/examples/ex2.rs) | Poisson, linear solve | 162 on the CPU, 108 on the GPU, 126 with hypre's BoomerAMG | iterations; error norms; residual histories to about 1e-11 |
-| [`ex19`](oxpetsc/examples/ex19.rs) | driven cavity, Newton | 162 | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians |
+| [`ex19`](oxpetsc/examples/ex19.rs) | driven cavity, Newton | 225 | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians, and with multigrid |
 | [`ex14`](oxpetsc/examples/ex14.rs) | Bratu problem in 3-D | 90 | all steps, with exact, finite-difference, AD, and matrix-free Jacobians |
 | [`ex78`](oxpetsc/examples/ex78.rs) | `u'' = f` on a periodic 1-D grid | 30 | all steps; periodic coupling and colorings |
 | [`ex20adj`](oxpetsc/examples/ex20adj.rs) | van der Pol, sensitivities | 29 | time steps, including adaptive RK and ARKIMEX; gradients for the initial state and `mu`, with every checkpoint schedule |
-| [`ex5adj`](oxpetsc/examples/ex5adj.rs) | Gray-Scott on a periodic 2-D grid | 57 | time steps, including adaptive DIRK and BDF; the gradient for the initial state at every grid point |
+| [`ex5adj`](oxpetsc/examples/ex5adj.rs) | Gray-Scott on a periodic 2-D grid | 63 | time steps, including adaptive DIRK and BDF and multigrid stage solves; the gradient for the initial state at every grid point |
 | [`ex9adj`](oxpetsc/examples/ex9adj.rs) | generator swing equation with a fault | 14 | an integral cost and its gradients for the initial state and a parameter |
 | [`ex12`](oxpetsc/examples/ex12.rs) | Poisson on unstructured meshes, P1 and P2 | 156 | Newton and linear steps; error and residual at the exact solution |
 | [`ex17`](oxpetsc/examples/ex17.rs) | linear elasticity on unstructured meshes | 144 | linear steps; error, residual, and Taylor test at the exact solution |
 | [`ex45`](oxpetsc/examples/ex45.rs) | heat equation on unstructured meshes | 172 | time steps with implicit and explicit methods, lumped and consistent mass; errors at each step |
-| [`ex29`](oxpetsc/examples/ex29.rs) | variable-coefficient Poisson, geometric multigrid | 126 | iterations; residual histories to 13 digits, V- and W-cycles |
+| [`ex29`](oxpetsc/examples/ex29.rs) | variable-coefficient Poisson, geometric multigrid | 153 | iterations; residual histories to 13 digits, V- and W-cycles, Chebyshev and Gauss-Seidel |
 
 ## Quick start
 

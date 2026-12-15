@@ -84,6 +84,9 @@ EXAMPLES = {
             ("cg+mg", "-ksp_type cg -pc_type mg -ksp_converged_reason", f"-ksp_type cg {MG_C}"),
             ("cg+mg(w)", "-ksp_type cg -pc_type mg -mg_cycle w -ksp_converged_reason",
              f"-ksp_type cg -pc_mg_cycle_type w {MG_C}"),
+            ("cg+mg(gs)", "-ksp_type cg -pc_type mg -mg_smoother gauss-seidel -ksp_converged_reason",
+             f"-ksp_type cg {MG_C} -mg_levels_ksp_type richardson -mg_levels_pc_type sor "
+             "-mat_no_inode"),
         ],
         "grids": [("513x513", "-da_refine 8"), ("1025x1025", "-da_refine 9")],
         "iterations": r"iterations (\d+)",

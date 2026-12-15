@@ -75,36 +75,43 @@ impl Layout {
     }
 
     /// The communicator.
+    #[inline]
     pub fn comm(&self) -> &Comm {
         &self.comm
     }
 
     /// The global size `N`.
+    #[inline]
     pub fn global_size(&self) -> GlobalIndex {
         *self.ranges.last().expect("a layout has at least one range")
     }
 
     /// The number of indices this process owns.
+    #[inline]
     pub fn local_size(&self) -> usize {
         (self.end() - self.start()) as usize
     }
 
     /// The first index this process owns.
+    #[inline]
     pub fn start(&self) -> GlobalIndex {
         self.ranges[self.comm.rank()]
     }
 
     /// One past the last index this process owns.
+    #[inline]
     pub fn end(&self) -> GlobalIndex {
         self.ranges[self.comm.rank() + 1]
     }
 
     /// The ownership ranges of all processes: `size + 1` values starting with 0.
+    #[inline]
     pub fn ranges(&self) -> &[GlobalIndex] {
         &self.ranges
     }
 
     /// The process that owns a global index, or `None` when the index is out of range.
+    #[inline]
     pub fn owner(&self, global: GlobalIndex) -> Option<usize> {
         if global < 0 || global >= self.global_size() {
             return None;
@@ -114,6 +121,7 @@ impl Layout {
     }
 
     /// Whether this process owns a global index.
+    #[inline]
     pub fn owns(&self, global: GlobalIndex) -> bool {
         (self.start()..self.end()).contains(&global)
     }

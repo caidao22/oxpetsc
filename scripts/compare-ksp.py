@@ -9,7 +9,9 @@ reasons and iteration counts agree and each residual norm agrees to RTOL relativ
 KSP_RTOL relative to the initial norm, which allows roundoff below the solver's tolerance.
 A configuration "common | ox | c" gives options to both runs, to oxpetsc only, and to C only.
 With -pc_type mg, C also gets the settings oxpetsc's multigrid defaults to: Galerkin coarse
-operators and Jacobi inside Chebyshev (PCMG's defaults are rediscretization and SOR).
+operators and Jacobi inside Chebyshev (PCMG's defaults are rediscretization and SOR); options
+for C only come after them. oxpetsc's Gauss-Seidel is PETSc's point SOR, which C uses only
+without inodes (-mat_no_inode): with them, rows that share columns get block Gauss-Seidel.
 """
 
 import os
@@ -23,6 +25,7 @@ KSP_RTOL = 1e-10
 MONITOR = "-ksp_monitor -ksp_converged_reason"
 MG_C = "-pc_mg_galerkin pmat -mg_levels_pc_type jacobi"
 MG = "-pc_type mg"
+SOR_C = "-mg_levels_ksp_type richardson -mg_levels_pc_type sor -mat_no_inode"
 EX29 = [
     MG,
     f"{MG} -ksp_type cg",
@@ -39,6 +42,10 @@ EX29 = [
     f"{MG} -nu 0.01 -ksp_type cg",
     f"{MG} -ksp_rtol 1e-10",
     f"{MG} -ksp_type cg | -mg_cycle w -mg_sweeps 1 | -pc_mg_cycle_type w -mg_levels_ksp_max_it 1",
+    f"{MG} | -mg_smoother gauss-seidel | {SOR_C}",
+    f"{MG} -ksp_type cg | -mg_smoother gauss-seidel | {SOR_C}",
+    f"{MG} | -mg_smoother gauss-seidel -mg_cycle w -mg_sweeps 3 "
+    f"| {SOR_C} -pc_mg_cycle_type w -mg_levels_ksp_max_it 3",
 ]
 # Each example: configurations, grids, processes.
 EXAMPLES = {
@@ -91,7 +98,7 @@ def main():
             for cfg in configs:
                 common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
                 if "-pc_type mg" in common:
-                    c_only += " " + MG_C
+                    c_only = MG_C + " " + c_only
                 options = f"{grid} {common} {MONITOR}"
                 c_norms, c_lines = parse(run(out / example, np, f"{options} {c_only}"))
                 o_norms, o_lines = parse(run(ox, np, f"{options} {ox_only}"))

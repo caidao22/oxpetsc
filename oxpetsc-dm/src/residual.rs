@@ -2,6 +2,7 @@
 
 use crate::{AdJacobian, AdProduct, Da, PointFunction};
 use oxpetsc_core::{RealScalar, Result, ensure};
+use oxpetsc_ksp::Hierarchy;
 use oxpetsc_mat::CsrMat;
 use oxpetsc_snes::NonlinearProblem;
 use oxpetsc_vec::{Layout, Vector};
@@ -118,6 +119,10 @@ impl<T: RealScalar, F: PointFunction<D>, const D: usize> NonlinearProblem<T>
             .borrow_mut()
             .get_or_insert_with(|| AdProduct::new(da))
             .apply(self.fun, x, a, y)
+    }
+
+    fn hierarchy(&self) -> Option<Arc<dyn Hierarchy<T>>> {
+        Some(Arc::new(self.da.clone()))
     }
 }
 

@@ -197,6 +197,8 @@ pub struct Snes<T: Scalar> {
     // f, y, w, g: the function, the Newton step, and the line search's trial point and function.
     // For matrix-free products also u, F(u), and the perturbed point.
     work: Vec<Vector<T>>,
+    // The layout whose problem gave the linear solver its multigrid hierarchy.
+    hierarchy_layout: Option<Arc<Layout>>,
 }
 
 impl<T: Scalar> Snes<T> {
@@ -232,6 +234,7 @@ impl<T: Scalar> Snes<T> {
             jacobian: JacobianSource::Ad,
             fd: None,
             work: Vec::new(),
+            hierarchy_layout: None,
         }
     }
 
@@ -430,6 +433,15 @@ impl<T: Scalar> Snes<T> {
                 Incompatible,
                 "x and the Jacobian matrix need the same square layout"
             );
+        }
+        if self
+            .hierarchy_layout
+            .as_ref()
+            .is_none_or(|l| !Arc::ptr_eq(l, problem.layout()))
+            && let Some(h) = problem.hierarchy()
+        {
+            self.ksp.set_hierarchy(h)?;
+            self.hierarchy_layout = Some(problem.layout().clone());
         }
         let key = |m: &CsrMat<T>| (m.diag_block().pattern_id(), m.offd_block().pattern_id());
         let mut fd = self.fd.take();

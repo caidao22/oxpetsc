@@ -1,6 +1,7 @@
 //! What a nonlinear solver needs from a problem.
 
 use oxpetsc_core::{Result, Scalar, bail};
+use oxpetsc_ksp::Hierarchy;
 use oxpetsc_mat::CsrMat;
 use oxpetsc_vec::{Layout, Vector};
 use std::sync::Arc;
@@ -75,5 +76,11 @@ pub trait NonlinearProblem<T: Scalar> {
             Unsupported,
             "the problem has no Jacobian products; use -snes_jacobian ad or -snes_mf"
         )
+    }
+
+    /// The grids multigrid (`-pc_type mg`) coarsens to, or `None` (the default). The solver asks
+    /// once for each layout it solves on.
+    fn hierarchy(&self) -> Option<Arc<dyn Hierarchy<T>>> {
+        None
     }
 }

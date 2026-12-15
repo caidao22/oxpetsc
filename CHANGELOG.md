@@ -34,11 +34,15 @@ Changes that users see. oxpetsc has not had a release yet.
   without copies; it needs hypre 2.33 or later. `ErrorKind::Library` reports errors from
   external libraries.
 - Geometric multigrid (`-pc_type mg`, `Mg`) with V- and W-cycles, Galerkin coarse operators,
-  Chebyshev smoothing with Jacobi, and LU on the coarsest level. Grids come through the
+  Chebyshev smoothing with Jacobi or symmetric Gauss-Seidel (`-mg_smoother gauss-seidel`), and
+  LU on the coarsest level. Grids come through the
   `Hierarchy` trait, which `Da` implements (`Ksp::set_hierarchy`), or as explicit
-  interpolations.
-- `Da::coarsen` and `Da::interpolation`; `CsrMat::matmul`, `CsrMat::ptap`, and
-  `CsrMat::mult_add`; `Vector::axpbypcz`.
+  interpolations. SNES takes it from the problem (`NonlinearProblem::hierarchy`), so
+  `GridResidual` problems such as ex19 run with `-pc_type mg`. `Da` is now `Clone`.
+- `Da::coarsen` and `Da::interpolation`; `CsrMat::matmul`, `CsrMat::ptap`,
+  `CsrMat::mult_add`, and `CsrMat::from_rows` (owned rows with global columns, without
+  assembly); `GaussSeidel` sweeps; `Vector::axpbypcz`. `CsrMat::transpose` no longer
+  reassembles.
 
 ### Unstructured meshes (M4)
 

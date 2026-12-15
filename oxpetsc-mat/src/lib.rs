@@ -9,6 +9,7 @@ mod csr_mat;
 #[cfg(feature = "cuda")]
 mod cuda;
 mod fd_coloring;
+mod gauss_seidel;
 mod operator;
 mod product;
 mod transpose;
@@ -16,5 +17,6 @@ mod transpose;
 pub use csr::Csr;
 pub use csr_mat::{CsrMat, InsertMode, MatBuilder};
 pub use fd_coloring::{FdColoring, FdStep, VectorFn};
+pub use gauss_seidel::GaussSeidel;
 pub use operator::Operator;
 pub use transpose::Transposer;

@@ -386,7 +386,7 @@ impl DaBuilder {
             periods,
             five_point,
             ghost_sf: None,
-            ghost_positions: Vec::new(),
+            ghost_positions: Arc::new(Vec::new()),
             factors,
             level: self.level + times,
         };
@@ -717,7 +717,7 @@ fn color_periods(
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Da {
     comm: Comm,
     dim: usize,
@@ -734,8 +734,8 @@ pub struct Da {
     periods: [GlobalIndex; 3],
     five_point: bool,
     // Ghost update: leaves are the ghost values, stored at `ghost_positions` in a local vector.
-    ghost_sf: Option<Sf>,
-    ghost_positions: Vec<usize>,
+    ghost_sf: Option<Arc<Sf>>,
+    ghost_positions: Arc<Vec<usize>>,
     // The refinement factor in each direction, which coarsening divides by.
     factors: [GlobalIndex; 3],
     // How many times the grid was refined from the one the user gave.
@@ -831,24 +831,28 @@ impl Da {
 
     /// The point in the grid of `p`: wraps periodic directions and checks the others.
     pub(crate) fn wrap(&self, p: [GlobalIndex; 3]) -> [GlobalIndex; 3] {
-        [0, 1, 2].map(|d| {
+        let mut q = p;
+        for d in 0..3 {
             let m = self.sizes[d];
-            let q = match self.boundary[d] {
-                Boundary::Periodic => p[d].rem_euclid(m),
-                Boundary::None => p[d],
-            };
-            assert!((0..m).contains(&q), "point {p:?} is outside the grid");
-            q
-        })
+            if self.boundary[d] == Boundary::Periodic {
+                q[d] = p[d].rem_euclid(m);
+            }
+            assert!((0..m).contains(&q[d]), "point {p:?} is outside the grid");
+        }
+        q
     }
 
     pub(crate) fn index_of(&self, p: [GlobalIndex; 3], c: usize) -> GlobalIndex {
         let q = self.wrap(p);
-        let r = [0, 1, 2].map(|d| self.starts[d].partition_point(|&s| s <= q[d]) - 1);
-        let lo = |d: usize| self.starts[d][r[d]];
-        let len = |d: usize| self.starts[d][r[d] + 1] - lo(d);
+        // Per direction: the process coordinate, the offset in its box, and the box's length.
+        let (mut r, mut off, mut len) = ([0; 3], [0; 3], [0; 3]);
+        for d in 0..3 {
+            let s = &self.starts[d];
+            let k = s.partition_point(|&x| x <= q[d]) - 1;
+            (r[d], off[d], len[d]) = (k, q[d] - s[k], s[k + 1] - s[k]);
+        }
         let rank = r[0] + self.procs[0] * (r[1] + self.procs[1] * r[2]);
-        let point = ((q[2] - lo(2)) * len(1) + q[1] - lo(1)) * len(0) + q[0] - lo(0);
+        let point = (off[2] * len[1] + off[1]) * len[0] + off[0];
         self.layout.ranges()[rank] + point * self.dof as GlobalIndex + c as GlobalIndex
     }
 
@@ -882,8 +886,8 @@ impl Da {
                 positions.push(at * dof + c);
             }
         }
-        self.ghost_sf = Some(Sf::from_global_indices(&self.layout, &leaves)?);
-        self.ghost_positions = positions;
+        self.ghost_sf = Some(Arc::new(Sf::from_global_indices(&self.layout, &leaves)?));
+        self.ghost_positions = Arc::new(positions);
         Ok(())
     }
 
@@ -1047,6 +1051,7 @@ impl Da {
     /// - Errors of [`DaBuilder::build`].
     #[track_caller]
     pub fn coarsen(&self) -> Result<Da> {
+        let _e = log_event!("DMCoarsen");
         let mut sizes = self.sizes;
         let mut starts = self.starts.clone();
         for d in 0..self.dim {
@@ -1145,9 +1150,12 @@ impl Da {
         }
         let [p0, p1, _] = coarse.procs;
         let (ranges, dof) = (coarse.layout.ranges(), self.dof as GlobalIndex);
-        let mut b = MatBuilder::new(&self.layout, &coarse.layout)?;
+        let n = self.layout.local_size();
+        let mut rowptr = Vec::with_capacity(n + 1);
+        rowptr.push(0);
+        let (mut columns, mut values) = (Vec::with_capacity(4 * n), Vec::with_capacity(4 * n));
         let (mut cols, mut weights) = (Vec::with_capacity(8), Vec::with_capacity(8));
-        let mut row = self.layout.start();
+        let mut row: Vec<(GlobalIndex, f64)> = Vec::with_capacity(8);
         for fz in &fine[2] {
             for fy in &fine[1] {
                 for fx in &fine[0] {
@@ -1155,19 +1163,32 @@ impl Da {
                         ([fx.0, fy.0, fz.0], [fx.1, fy.1, fz.1], [fx.2, fy.2, fz.2]);
                     q1_weights(self.dim, t, off, &mut cols, &mut weights);
                     for c in 0..dof {
+                        row.clear();
                         for (o, &w) in cols.iter().zip(&weights) {
                             let a = |d: usize| axes[d][base[d] + o[d] as usize];
                             let (x, y, z) = (a(0), a(1), a(2));
                             let start = ranges[x.0 + p0 * (y.0 + p1 * z.0)];
-                            let col = start + ((z.1 * y.2 + y.1) * x.2 + x.1) * dof + c;
-                            b.insert(row + c, col, T::from_f64(w))?;
+                            row.push((start + ((z.1 * y.2 + y.1) * x.2 + x.1) * dof + c, w));
                         }
+                        // Owners of different coarse points can number them out of order, and a
+                        // periodic direction of one coarse point repeats it.
+                        row.sort_unstable_by_key(|e| e.0);
+                        let mut last = None;
+                        for &(col, w) in &row {
+                            if last == Some(col) {
+                                *values.last_mut().expect("a previous entry") += T::from_f64(w);
+                            } else {
+                                columns.push(col);
+                                values.push(T::from_f64(w));
+                                last = Some(col);
+                            }
+                        }
+                        rowptr.push(columns.len());
                     }
-                    row += dof;
                 }
             }
         }
-        b.assemble()
+        CsrMat::from_rows(&self.layout, &coarse.layout, rowptr, columns, values)
     }
 
     /// Colors the owned degrees of freedom so that no two columns of the same color share a row

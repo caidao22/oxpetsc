@@ -43,7 +43,7 @@ published.
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (162), ex14 (90), ex78 (30), ex12 (156), ex17 (144), ex20adj (29), ex5adj (57), ex9adj (14), ex45 (172), ex29 (126)
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (225), ex14 (90), ex78 (30), ex12 (156), ex17 (144), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (172), ex29 (153)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 on the GPU (108) against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
@@ -82,7 +82,7 @@ selects the launcher.
 - M3 is done: `oxpetsc-ts` with models (decision 11), RK, DIRK, and ARKIMEX tableaux, BDF,
   PETSc's `basic` controller, and discrete adjoints from a per-step tape (decision 10), with
   store-all, revolve, and cams checkpoints. ex20adj matches C PETSc's gradients in 29
-  configurations, ex5adj in 57 (1, 2, and 4 processes; DIRK and BDF forward only, since C's
+  configurations, ex5adj in 63 (1, 2, and 4 processes; DIRK and BDF forward only, since C's
   DIRK adjoint fails and C's BDF has none), and ex9adj (integral costs) in 14. Hessian-vector products (forward over
   reverse) match central differences; C has no comparable example. SNES takes models too
   (`GridResidual`, `-snes_jacobian`). ex5adj (forward and adjoint) takes 0.67 to 0.97 of
@@ -124,6 +124,9 @@ selects the launcher.
   0.98 to 1.03 (hypre works on oxpetsc's arrays through `HYPRE_IJVectorSetData`, hypre 2.33+).
 - Geometric multigrid on `Da` is done (`-pc_type mg`, decision 15): a `Hierarchy` trait,
   Galerkin coarse operators from parallel sparse products, Chebyshev with Jacobi, LU on the
-  coarsest level. ex29 matches PCMG in 126 configurations on 1, 2, and 4 processes and takes
-  0.69 to 0.92 of C's time (PCSetUp 0.63 to 1.01, PCApply 0.81 to 1.15). Rediscretized coarse
-  operators and SNES integration are next.
+  coarsest level, or Gauss-Seidel (PETSc's point SOR). ex29 matches PCMG in 153 configurations
+  on 1, 2, and 4 processes and takes 0.67 to 0.91 of C's time (PCSetUp 0.57 to 1.16, PCApply
+  0.82 to 1.17). SNES takes the
+  hierarchy from the problem (`NonlinearProblem::hierarchy`, `GridResidual`); ex19 matches PCMG
+  in 63 more configurations, and ex5adj's stage solves (TS) in 6. Rediscretized coarse
+  operators are next.

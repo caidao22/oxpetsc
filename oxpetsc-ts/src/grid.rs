@@ -733,6 +733,10 @@ impl<M: Model<D>, T: RealScalar, const D: usize> NonlinearProblem<T>
     fn product(&self, x: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         self.product.borrow_mut().apply(&self.f, x, a, y)
     }
+
+    fn hierarchy(&self) -> Option<Arc<dyn oxpetsc_ksp::Hierarchy<T>>> {
+        Some(Arc::new(self.da.clone()))
+    }
 }
 
 fn stage_kind<T>(s: Stage<'_, T>) -> Kind<'_, T> {
