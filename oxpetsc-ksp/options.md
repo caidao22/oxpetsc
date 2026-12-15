@@ -58,7 +58,7 @@ Multigrid (MG):
 | `-mg_cycle` | `(v\|w)` | `v` | cycle |
 | `-mg_cycles` | `int` | `1` | cycles in each application |
 | `-mg_levels` | `int` | `the grid hierarchy's` | number of levels, the finest included |
-| `-mg_coarse_operators` | `(galerkin)` | `galerkin` | coarse operators |
+| `-mg_coarse_operators` | `(galerkin\|rediscretize)` | `galerkin` | coarse operators |
 | `-mg_smoother` | `(chebyshev\|gauss-seidel)` | `chebyshev` | smoother |
 | `-mg_sweeps` | `int` | `2` | smoother iterations before and after each coarse correction |
 | `-mg_coarse_solver` | `(lu)` | `lu` | solver on the coarsest level |

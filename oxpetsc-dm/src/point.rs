@@ -64,6 +64,7 @@ pub struct Patch<'a, T, const D: usize> {
     center: usize,
     strides: [usize; 3],
     point: [GlobalIndex; 3],
+    sizes: [GlobalIndex; 3],
     reach: Reach,
     star: bool,
     dim: usize,
@@ -104,6 +105,7 @@ impl<'a, T, const D: usize> Patch<'a, T, D> {
             center,
             strides,
             point: p,
+            sizes: walk.sizes,
             reach: walk.reach(p),
             star: walk.star,
             dim: walk.dim,
@@ -131,6 +133,25 @@ impl<'a, T, const D: usize> Patch<'a, T, D> {
     /// The z coordinate of the point, 0 on a 1-D or 2-D grid.
     pub fn k(&self) -> GlobalIndex {
         self.point[2]
+    }
+
+    /// The number of points of the grid in x. A function that takes the spacing from the patch
+    /// works on every grid of a multigrid hierarchy.
+    #[inline(always)]
+    pub fn mx(&self) -> GlobalIndex {
+        self.sizes[0]
+    }
+
+    /// The number of points in y, 1 on a 1-D grid.
+    #[inline(always)]
+    pub fn my(&self) -> GlobalIndex {
+        self.sizes[1]
+    }
+
+    /// The number of points in z, 1 on a 1-D or 2-D grid.
+    #[inline(always)]
+    pub fn mz(&self) -> GlobalIndex {
+        self.sizes[2]
     }
 
     /// The values at the point itself, on a grid of any dimension.

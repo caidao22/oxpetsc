@@ -1,7 +1,8 @@
 //! The Krylov solver object.
 
 use crate::Hierarchy;
-use crate::pc::{self, BlockPc, Ilu0, Pc, PcType};
+use crate::Mg;
+use crate::pc::{self, BlockPc, Built, Ilu0, Pc, PcType};
 use crate::{cg, gmres};
 use oxpetsc_core::{Comm, Options, RealScalar, Result, Scalar, bail, cfmt, ensure, log_event};
 use oxpetsc_mat::{CsrMat, Operator};
@@ -148,7 +149,7 @@ pub struct Ksp<T: Scalar> {
     monitor: bool,
     print_reason: bool,
     tab_level: usize,
-    pc: Box<dyn Pc<T>>,
+    pc: Built<T>,
     pc_from_user: bool,
     pc_default: PcType,
     pc_config: pc::PcConfig,
@@ -175,7 +176,7 @@ impl<T: Scalar> Ksp<T> {
             monitor: false,
             print_reason: false,
             tab_level: 0,
-            pc: Box::new(BlockPc::new(Box::new(Ilu0::new()))),
+            pc: Built::Other(Box::new(BlockPc::new(Box::new(Ilu0::new())))),
             pc_from_user: false,
             pc_default: pc::default_type(comm),
             pc_config: pc::PcConfig::default(),
@@ -287,7 +288,7 @@ impl<T: Scalar> Ksp<T> {
 
     /// Replaces the preconditioner. [`Ksp::set_from_options`] keeps it.
     pub fn set_pc(&mut self, pc: Box<dyn Pc<T>>) -> &mut Self {
-        self.pc = pc;
+        self.pc = Built::Other(pc);
         self.pc_from_user = true;
         self.pc_key = None;
         self
@@ -313,6 +314,27 @@ impl<T: Scalar> Ksp<T> {
     /// The preconditioner.
     pub fn pc(&self) -> &dyn Pc<T> {
         &*self.pc
+    }
+
+    /// The multigrid preconditioner, if the options or the default chose it.
+    pub fn mg(&self) -> Option<&Mg<T>> {
+        match &self.pc {
+            Built::Mg(m) => Some(m),
+            Built::Other(_) => None,
+        }
+    }
+
+    /// The multigrid preconditioner, as [`Ksp::mg`], to change, as with [`Mg::set_operators`].
+    /// The next solve sets it up again. [`Ksp::set_from_options`] and [`Ksp::set_hierarchy`]
+    /// build a new one, without the changes.
+    pub fn mg_mut(&mut self) -> Option<&mut Mg<T>> {
+        match &mut self.pc {
+            Built::Mg(m) => {
+                self.pc_key = None;
+                Some(m)
+            }
+            Built::Other(_) => None,
+        }
     }
 
     /// Reads the KSP options and, unless [`Ksp::set_pc`] was called, the PC options, listed in

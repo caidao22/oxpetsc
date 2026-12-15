@@ -559,6 +559,13 @@ G1 and G2 come before M3.
   on its periodic grid in 6 more configurations, the adjoint with tight solves, since C's
   adjoint applies the transpose of the forward preconditioner and oxpetsc's builds multigrid
   for `J^T`, whose Chebyshev bounds differ.
+- Rediscretized coarse operators (decision 15). PETSc's SNES moves the solution to coarse
+  `DMDA` grids by injection, not by the scaled restriction, which is the fallback for
+  hierarchies without injections; with it, oxpetsc's coarse Jacobians matched C's finite
+  differences to every printed digit in a trial with finite differences on both sides. ex29
+  matches PCMG with `-pc_mg_galerkin none` in 27 more configurations (180), each coarse grid
+  assembling its own operator. ex19 matches in 27 more (252), coarse Jacobians by AD here and by
+  finite differences in C, including `-snes_mf_operator`.
 
 ## 14. Decisions
 
@@ -717,11 +724,21 @@ G1 and G2 come before M3.
     `-mg_levels`, `-mg_sweeps`, `-mg_smoother chebyshev|gauss-seidel`, `-mg_coarse_solver`),
     with names shared with
     BoomerAMG, rather than PCMG's per-level KSP prefixes. The defaults differ from PCMG's where
-    PCMG's are weak in parallel or need a discretization: coarse operators are Galerkin products
-    (rediscretization through the problem traits comes next), the smoother is two Chebyshev
+    PCMG's are weak in parallel or need a discretization: coarse operators are Galerkin products,
+    the smoother is two Chebyshev
     steps with Jacobi rather than SOR, and the coarsest level is solved by LU even with one
     level. The alternatives were a method per discretization on `Ksp` (`set_da`), a full DM
     object, and passing the hierarchy through the `Pc` trait.
+    Rediscretized coarse operators (`-mg_coarse_operators rediscretize`, 2026-12-14) come from
+    the problem: at each Jacobian, SNES moves the solution to the coarse grids with the
+    hierarchy's injections (`Hierarchy::injections`, PETSc's for `DMDA`), and
+    `NonlinearProblem::coarse_jacobians` fills the coarse matrices. `GridResidual` evaluates
+    the AD Jacobian of its point function on each coarse grid, so the function reads the grid
+    size from the patch. Linear solves give `Mg::set_operators` through `Ksp::mg_mut`. Galerkin
+    stays the default: it needs no discretization and suits variable coefficients. The
+    alternative was coarse operators from the `Hierarchy`, which has no state and so works
+    only for linear problems. TS stage solves do not rediscretize yet, since the stage's
+    shifted vector must move to the coarse grids too.
 
 ## 15. GPUs
 

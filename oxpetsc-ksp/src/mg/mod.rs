@@ -2,7 +2,8 @@
 //!
 //! [`Mg`] runs V- or W-cycles over levels whose interpolations come from a [`Hierarchy`], such
 //! as a structured grid's, or from a list of matrices. The coarse operators are Galerkin
-//! products `R A P` with `R = P^T`. The defaults are two Chebyshev iterations with Jacobi on each
+//! products `R A P` with `R = P^T`, or operators the problem computes on each coarse grid
+//! ([`Mg::set_operators`]). The defaults are two Chebyshev iterations with Jacobi on each
 //! level, targeting `[0.1, 1.1]` times the largest eigenvalue that ten GMRES iterations estimate,
 //! and an LU factorization of the coarsest level. With Chebyshev, the cycle uses only matrix
 //! products and vector operations above the coarsest level, so it does not depend on how the
@@ -63,9 +64,15 @@ option_choices!(CoarseSolver { "lu" => CoarseSolver::Lu });
 pub enum CoarseOperators {
     /// The Galerkin product `P^T A P` of the next finer operator.
     Galerkin,
+    /// The problem's operator on each coarse grid, from [`Mg::set_operators`]. A nonlinear
+    /// solver computes them at its state restricted to each grid ([`Mg::restrict_state`]).
+    Rediscretize,
 }
 
-option_choices!(CoarseOperators { "galerkin" => CoarseOperators::Galerkin });
+option_choices!(CoarseOperators {
+    "galerkin" => CoarseOperators::Galerkin,
+    "rediscretize" => CoarseOperators::Rediscretize,
+});
 
 /// The multigrid settings. Start from [`Config::default`] and change fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,6 +185,19 @@ pub trait Hierarchy<T: Scalar>: Send + Sync {
     /// Errors of building the coarse grids or the interpolations, such as a grid that cannot
     /// be coarsened `levels - 1` times.
     fn interpolations(&self, levels: usize) -> Result<Vec<CsrMat<T>>>;
+
+    /// Matrices that inject a state into each coarser grid at the points they share, coarsest
+    /// first, with the coarse grid's rows; or `None` (the default), and states are restricted
+    /// by the transposed interpolations scaled by their row sums ([`Mg::restrict_state`]).
+    /// Collective.
+    ///
+    /// # Errors
+    ///
+    /// As [`Hierarchy::interpolations`].
+    fn injections(&self, levels: usize) -> Result<Option<Vec<CsrMat<T>>>> {
+        let _ = levels;
+        Ok(None)
+    }
 }
 
 /// Where the interpolations come from.
@@ -185,6 +205,12 @@ enum Source<T: Scalar> {
     None,
     Hierarchy(Arc<dyn Hierarchy<T>>),
     Matrices(Vec<CsrMat<T>>),
+}
+
+/// How states move to coarser levels: by injection, or by restriction divided by its row sums.
+enum StateTransfer<T: Scalar> {
+    Inject(Vec<CsrMat<T>>),
+    Scaled(Vec<Vector<T>>),
 }
 
 /// One level above the coarsest: its operator, the interpolation onto it, the restriction from
@@ -248,6 +274,10 @@ pub struct Mg<T: Scalar> {
     // Interpolations and restrictions kept across setups, with the number of levels.
     #[allow(clippy::type_complexity)]
     transfers: Option<(usize, Vec<(Arc<CsrMat<T>>, Arc<CsrMat<T>>)>)>,
+    // How states move to coarser levels, built when first needed.
+    state_transfer: Option<StateTransfer<T>>,
+    // The coarse operators, coarsest first, when they are rediscretized.
+    operators: Vec<CsrMat<T>>,
     state: Option<State<T>>,
 }
 
@@ -259,6 +289,8 @@ impl<T: Scalar> Mg<T> {
             config,
             source: Source::None,
             transfers: None,
+            state_transfer: None,
+            operators: Vec::new(),
             state: None,
         }
     }
@@ -277,9 +309,101 @@ impl<T: Scalar> Mg<T> {
         self
     }
 
+    /// Uses `operators` on the levels below the finest, coarsest first, with
+    /// `-mg_coarse_operators rediscretize`. Each has the layout of the columns of its level's
+    /// interpolation.
+    pub fn set_operators(&mut self, operators: Vec<CsrMat<T>>) -> &mut Self {
+        self.operators = operators;
+        self
+    }
+
+    /// The operators of [`Mg::set_operators`], for the caller to fill again.
+    pub fn operators_mut(&mut self) -> &mut Vec<CsrMat<T>> {
+        &mut self.operators
+    }
+
     /// The settings.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The number of levels, the finest included: from the settings, else the hierarchy's, else
+    /// one more than the interpolations.
+    pub fn levels(&self) -> usize {
+        match (&self.source, self.config.levels) {
+            (_, Some(l)) => l as usize,
+            (Source::Hierarchy(h), None) => h.default_levels(),
+            (Source::Matrices(m), None) => m.len() + 1,
+            (Source::None, None) => 1,
+        }
+    }
+
+    /// Moves the state `x` to each level below the finest, coarsest first, into `states`, as
+    /// PETSc's SNES does: by the hierarchy's injections, else by the transposed interpolations
+    /// scaled by their row sums. Collective.
+    ///
+    /// # Errors
+    ///
+    /// As setup for building the interpolations, and as [`Hierarchy::injections`].
+    #[track_caller]
+    pub fn restrict_state(&mut self, x: &Vector<T>, states: &mut Vec<Vector<T>>) -> Result<()> {
+        let levels = self.levels();
+        self.transfers(x.layout())?;
+        let t = &self.transfers.as_ref().expect("set by transfers").1;
+        if self.state_transfer.is_none() {
+            let injections = match &self.source {
+                Source::Hierarchy(h) if levels > 1 => h.injections(levels)?,
+                _ => None,
+            };
+            self.state_transfer = Some(match injections {
+                Some(ms) => {
+                    ensure!(
+                        ms.len() == t.len()
+                            && ms.iter().zip(t).all(|(m, (p, r))| {
+                                m.rows().same(r.rows()) && m.cols().same(p.rows())
+                            }),
+                        Incompatible,
+                        "the injections do not match the interpolations"
+                    );
+                    StateTransfer::Inject(ms)
+                }
+                None => {
+                    let mut weights = Vec::with_capacity(t.len());
+                    for (p, r) in t {
+                        let mut ones = Vector::new(p.rows());
+                        ones.set(T::one());
+                        let mut w = Vector::new(r.rows());
+                        r.mult(&ones, &mut w)?;
+                        weights.push(w);
+                    }
+                    StateTransfer::Scaled(weights)
+                }
+            });
+        }
+        if states.len() != t.len()
+            || states
+                .iter()
+                .zip(t)
+                .any(|(s, (_, r))| !s.layout().same(r.rows()))
+        {
+            *states = t.iter().map(|(_, r)| Vector::new(r.rows())).collect();
+        }
+        let transfer = self.state_transfer.as_ref().expect("set above");
+        for k in (0..t.len()).rev() {
+            let (coarse, finer) = states.split_at_mut(k + 1);
+            let (fine, coarse) = (finer.first().unwrap_or(x), &mut coarse[k]);
+            match transfer {
+                StateTransfer::Inject(ms) => ms[k].mult(fine, coarse)?,
+                StateTransfer::Scaled(weights) => {
+                    t[k].1.mult(fine, coarse)?;
+                    let w = weights[k].as_slice();
+                    for (v, &w) in coarse.as_mut_slice().iter_mut().zip(w) {
+                        *v /= w;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The Chebyshev interval of each level above the coarsest, coarsest first, after setup;
@@ -298,17 +422,13 @@ impl<T: Scalar> Mg<T> {
     #[track_caller]
     #[allow(clippy::type_complexity)]
     fn transfers(&mut self, fine: &Arc<Layout>) -> Result<&[(Arc<CsrMat<T>>, Arc<CsrMat<T>>)]> {
-        let levels = match (&self.source, self.config.levels) {
-            (_, Some(l)) => l as usize,
-            (Source::Hierarchy(h), None) => h.default_levels(),
-            (Source::Matrices(m), None) => m.len() + 1,
-            (Source::None, None) => 1,
-        };
+        let levels = self.levels();
         let fresh = self.transfers.as_ref().is_none_or(|(n, t)| {
             *n != levels || t.last().is_some_and(|(p, _)| !p.rows().same(fine))
         });
         if fresh {
             self.transfers = None;
+            self.state_transfer = None;
             let ps = match &self.source {
                 _ if levels == 1 => Vec::new(),
                 Source::Hierarchy(h) => h.interpolations(levels)?,
@@ -375,17 +495,40 @@ impl<T: Scalar> Pc<T> for Mg<T> {
         let _e = log_event!("PCSetUp");
         self.state = None;
         let config = self.config;
-        let transfers = self.transfers(pmat.rows())?;
-        // Operators, finest first, then reversed.
-        let mut ops = vec![pmat.clone()];
-        for (p, r) in transfers.iter().rev() {
-            let a = ops.last().expect("the finest is there");
-            let coarse = match config.coarse_operators {
-                CoarseOperators::Galerkin => r.matmul(&a.matmul(p)?)?,
-            };
-            ops.push(coarse);
-        }
-        ops.reverse();
+        self.transfers(pmat.rows())?;
+        let transfers = &self.transfers.as_ref().expect("set by transfers").1;
+        // Operators, coarsest first.
+        let ops = match config.coarse_operators {
+            CoarseOperators::Galerkin => {
+                let mut ops = vec![pmat.clone()];
+                for (p, r) in transfers.iter().rev() {
+                    let a = ops.last().expect("the finest is there");
+                    ops.push(r.matmul(&a.matmul(p)?)?);
+                }
+                ops.reverse();
+                ops
+            }
+            CoarseOperators::Rediscretize => {
+                ensure!(
+                    self.operators.len() == transfers.len(),
+                    ArgWrong,
+                    "{} levels need {} coarse operators, not {}",
+                    transfers.len() + 1,
+                    transfers.len(),
+                    self.operators.len()
+                );
+                for (k, (a, (p, _))) in self.operators.iter().zip(transfers).enumerate() {
+                    ensure!(
+                        a.rows().same(p.cols()) && a.cols().same(p.cols()),
+                        Incompatible,
+                        "coarse operator {k} does not have the layout of its level"
+                    );
+                }
+                let mut ops = self.operators.clone();
+                ops.push(pmat.clone());
+                ops
+            }
+        };
         let mut ops = ops.into_iter();
         let coarse_op = ops.next().expect("at least one level");
         let coarse = match config.coarse_solver {

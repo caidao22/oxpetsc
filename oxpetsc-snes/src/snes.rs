@@ -4,6 +4,7 @@ use crate::linesearch::{LineSearch, LineSearchReason, Problem, Vectors};
 use crate::mffd::{Mffd, MffdParams, Residual};
 use crate::problem::NonlinearProblem;
 use oxpetsc_core::{Comm, Options, RealScalar, Result, Scalar, bail, cfmt, ensure, log_event};
+use oxpetsc_ksp::mg::CoarseOperators;
 use oxpetsc_ksp::{Ksp, PcType};
 use oxpetsc_mat::{CsrMat, FdColoring, FdStep, Operator};
 use oxpetsc_vec::{Layout, NormType, Vector};
@@ -199,6 +200,8 @@ pub struct Snes<T: Scalar> {
     work: Vec<Vector<T>>,
     // The layout whose problem gave the linear solver its multigrid hierarchy.
     hierarchy_layout: Option<Arc<Layout>>,
+    // The solution restricted to the coarse grids of multigrid, coarsest first.
+    coarse_states: Vec<Vector<T>>,
 }
 
 impl<T: Scalar> Snes<T> {
@@ -235,6 +238,7 @@ impl<T: Scalar> Snes<T> {
             fd: None,
             work: Vec::new(),
             hierarchy_layout: None,
+            coarse_states: Vec::new(),
         }
     }
 
@@ -579,6 +583,13 @@ impl<T: Scalar> Snes<T> {
                     Mode::MatrixFree | Mode::Product => {
                         unreachable!("solve() makes a missing matrix pure_mf")
                     }
+                }
+                let rediscretize = self.ksp.mg().is_some_and(|mg| {
+                    mg.config().coarse_operators == CoarseOperators::Rediscretize
+                });
+                if rediscretize && let Some(mg) = self.ksp.mg_mut() {
+                    mg.restrict_state(x, &mut self.coarse_states)?;
+                    problem.coarse_jacobians(&self.coarse_states, mg.operators_mut())?;
                 }
             }
             // The rest of the iteration only reads the problem.

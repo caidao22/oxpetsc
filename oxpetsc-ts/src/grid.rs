@@ -139,8 +139,8 @@ impl<I: Cost<D>, const D: usize> PointFunction<D> for IntegrandFn<'_, I> {
 
 /// The work space of second derivatives: values with tangents, and the Jacobian with its
 /// derivative along the tangent.
-struct SecondWork<'a, T: RealScalar> {
-    ad: AdJacobian<'a, Dual<T, 1>>,
+struct SecondWork<T: RealScalar> {
+    ad: AdJacobian<Dual<T, 1>>,
     jac: CsrMat<Dual<T, 1>>,
     jdot: CsrMat<T>,
     transposer: Option<Transposer<T>>,
@@ -170,11 +170,11 @@ pub struct GridOde<'a, T: RealScalar, M, const D: usize> {
     params: &'a [f64],
     owned: Region,
     local: Vec<T>,
-    ad: AdJacobian<'a, T>,
-    product: AdProduct<'a, T>,
+    ad: AdJacobian<T>,
+    product: AdProduct<T>,
     jac: CsrMat<T>,
     transposer: Option<Transposer<T>>,
-    second: Option<SecondWork<'a, T>>,
+    second: Option<SecondWork<T>>,
     // Function evaluations, for statistics.
     evaluations: usize,
     // A vector for the mass.
@@ -413,7 +413,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> GridOde<'a, T, M, D> {
         Ok(())
     }
 
-    fn second(&mut self) -> Result<&mut SecondWork<'a, T>> {
+    fn second(&mut self) -> Result<&mut SecondWork<T>> {
         if self.second.is_none() {
             let da = self.da;
             self.second = Some(SecondWork {
@@ -700,8 +700,8 @@ struct StageFn<'p, 'a, 'v, M, T: RealScalar, const D: usize> {
     f: PointFn<'a, 'v, M, T>,
     local: RefCell<&'p mut Vec<T>>,
     evaluations: &'p Cell<usize>,
-    ad: &'p mut AdJacobian<'a, T>,
-    product: RefCell<&'p mut AdProduct<'a, T>>,
+    ad: &'p mut AdJacobian<T>,
+    product: RefCell<&'p mut AdProduct<T>>,
     jac: &'p mut CsrMat<T>,
 }
 

@@ -16,6 +16,10 @@ use std::sync::Arc;
 /// The Jacobian matrix and the derivatives' work space are created when first needed and kept,
 /// so a problem solved repeatedly sets up once.
 ///
+/// The grid is the hierarchy for multigrid. With `-mg_coarse_operators rediscretize`, the
+/// Jacobians of the coarse levels are those of the same function on the coarse grids, so the
+/// function must take the grid size from the patch ([`Patch::mx`](crate::Patch::mx)).
+///
 /// # Examples
 ///
 /// Solves `x_i^2 = 2` at every point of a grid.
@@ -48,8 +52,10 @@ pub struct GridResidual<'a, T: RealScalar, F, const D: usize> {
     fun: &'a F,
     local: RefCell<Vec<T>>,
     matrix: Option<CsrMat<T>>,
-    ad: Option<AdJacobian<'a, T>>,
-    product: RefCell<Option<AdProduct<'a, T>>>,
+    ad: Option<AdJacobian<T>>,
+    product: RefCell<Option<AdProduct<T>>>,
+    // The coarse grids of multigrid, coarsest first, with their Jacobians' work space.
+    coarse: Vec<AdJacobian<T>>,
 }
 
 impl<'a, T: RealScalar, F: PointFunction<D>, const D: usize> GridResidual<'a, T, F, D> {
@@ -73,6 +79,7 @@ impl<'a, T: RealScalar, F: PointFunction<D>, const D: usize> GridResidual<'a, T,
             matrix: None,
             ad: None,
             product: RefCell::new(None),
+            coarse: Vec::new(),
         })
     }
 }
@@ -123,6 +130,47 @@ impl<T: RealScalar, F: PointFunction<D>, const D: usize> NonlinearProblem<T>
 
     fn hierarchy(&self) -> Option<Arc<dyn Hierarchy<T>>> {
         Some(Arc::new(self.da.clone()))
+    }
+
+    fn coarse_jacobians(
+        &mut self,
+        states: &[Vector<T>],
+        jacobians: &mut Vec<CsrMat<T>>,
+    ) -> Result<()> {
+        let fits = |c: &[AdJacobian<T>]| {
+            c.len() == states.len()
+                && c.iter()
+                    .zip(states)
+                    .all(|(a, s)| a.da().layout().same(s.layout()))
+        };
+        if !fits(&self.coarse) {
+            let mut grids = Vec::with_capacity(states.len());
+            for _ in states {
+                grids.push(grids.last().unwrap_or(self.da).coarsen()?);
+            }
+            grids.reverse();
+            self.coarse = grids.iter().map(AdJacobian::new).collect();
+            ensure!(
+                fits(&self.coarse),
+                Incompatible,
+                "the states do not have the layouts of the coarsened grids"
+            );
+        }
+        if jacobians.len() != states.len()
+            || jacobians
+                .iter()
+                .zip(states)
+                .any(|(j, s)| !j.rows().same(s.layout()))
+        {
+            jacobians.clear();
+            for ad in &self.coarse {
+                jacobians.push(ad.da().create_matrix()?);
+            }
+        }
+        for ((ad, s), j) in self.coarse.iter_mut().zip(states).zip(jacobians) {
+            ad.compute(self.fun, s, j)?;
+        }
+        Ok(())
     }
 }
 

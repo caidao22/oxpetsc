@@ -502,16 +502,33 @@ impl<T: Scalar> oxpetsc_ksp::Hierarchy<T> for Da {
 
     /// Coarsens `levels - 1` times and interpolates between the grids.
     fn interpolations(&self, levels: usize) -> Result<Vec<CsrMat<T>>> {
-        let mut ps = Vec::with_capacity(levels.saturating_sub(1));
+        self.between_levels(levels, Da::interpolation)
+    }
+
+    /// Coarsens `levels - 1` times and injects between the grids.
+    fn injections(&self, levels: usize) -> Result<Option<Vec<CsrMat<T>>>> {
+        self.between_levels(levels, Da::injection).map(Some)
+    }
+}
+
+impl Da {
+    /// `f(fine, coarse)` for each grid and the next coarser one, `levels - 1` times, coarsest
+    /// first.
+    fn between_levels<T: Scalar>(
+        &self,
+        levels: usize,
+        f: impl Fn(&Da, &Da) -> Result<CsrMat<T>>,
+    ) -> Result<Vec<CsrMat<T>>> {
+        let mut ms = Vec::with_capacity(levels.saturating_sub(1));
         let mut fine: Option<Da> = None;
         for _ in 1..levels {
-            let f = fine.as_ref().unwrap_or(self);
-            let coarse = f.coarsen()?;
-            ps.push(f.interpolation(&coarse)?);
+            let finer = fine.as_ref().unwrap_or(self);
+            let coarse = finer.coarsen()?;
+            ms.push(f(finer, &coarse)?);
             fine = Some(coarse);
         }
-        ps.reverse();
-        Ok(ps)
+        ms.reverse();
+        Ok(ms)
     }
 }
 
@@ -1089,31 +1106,7 @@ impl Da {
     /// - Errors of [`MatBuilder::assemble`].
     #[track_caller]
     pub fn interpolation<T: Scalar>(&self, coarse: &Da) -> Result<CsrMat<T>> {
-        ensure!(
-            self.dim == coarse.dim && self.dof == coarse.dof && self.boundary == coarse.boundary,
-            Incompatible,
-            "the coarse grid needs the dimension, degrees of freedom, and boundaries of the fine grid"
-        );
-        let mut ratio = [1; 3];
-        for d in 0..self.dim {
-            let (m, mc) = (self.sizes[d], coarse.sizes[d]);
-            let r = match self.boundary[d] {
-                Boundary::Periodic if mc > 0 => m / mc,
-                Boundary::None if mc > 1 => (m - 1) / (mc - 1),
-                _ => 0,
-            };
-            let exact = match self.boundary[d] {
-                Boundary::Periodic => r * mc == m,
-                Boundary::None => r * (mc - 1) == m - 1,
-            };
-            ensure!(
-                r >= 1 && exact,
-                Incompatible,
-                "{m} fine points in {} are not an integer refinement of {mc} coarse points",
-                AXES[d]
-            );
-            ratio[d] = r;
-        }
+        let ratio = self.ratio(coarse)?;
         let _e = log_event!("DMCreateInterp");
         // Per direction: each owned fine coordinate's coarse coordinate below (relative to the
         // first), offset, and whether it lies between coarse points; and each coarse
@@ -1189,6 +1182,63 @@ impl Da {
             }
         }
         CsrMat::from_rows(&self.layout, &coarse.layout, rowptr, columns, values)
+    }
+
+    /// The injection of this grid's values into `coarse` at the points they share, as PETSc's
+    /// `DMCreateInjection()` for `DMDA`: each row of a coarse point takes the fine point at the
+    /// same place. Collective.
+    ///
+    /// # Errors
+    ///
+    /// As [`Da::interpolation`].
+    #[track_caller]
+    pub fn injection<T: Scalar>(&self, coarse: &Da) -> Result<CsrMat<T>> {
+        let ratio = self.ratio(coarse)?;
+        let n = coarse.layout.local_size();
+        let mut columns = Vec::with_capacity(n);
+        for p in Self::points(coarse.owned) {
+            let q = [p[0] * ratio[0], p[1] * ratio[1], p[2] * ratio[2]];
+            columns.extend((0..self.dof).map(|c| self.index_of(q, c)));
+        }
+        let rowptr = (0..=n).collect();
+        CsrMat::from_rows(
+            &coarse.layout,
+            &self.layout,
+            rowptr,
+            columns,
+            vec![T::one(); n],
+        )
+    }
+
+    /// The refinement ratio from `coarse` to this grid in each direction.
+    #[track_caller]
+    fn ratio(&self, coarse: &Da) -> Result<[GlobalIndex; 3]> {
+        ensure!(
+            self.dim == coarse.dim && self.dof == coarse.dof && self.boundary == coarse.boundary,
+            Incompatible,
+            "the coarse grid needs the dimension, degrees of freedom, and boundaries of the fine grid"
+        );
+        let mut ratio = [1; 3];
+        for d in 0..self.dim {
+            let (m, mc) = (self.sizes[d], coarse.sizes[d]);
+            let r = match self.boundary[d] {
+                Boundary::Periodic if mc > 0 => m / mc,
+                Boundary::None if mc > 1 => (m - 1) / (mc - 1),
+                _ => 0,
+            };
+            let exact = match self.boundary[d] {
+                Boundary::Periodic => r * mc == m,
+                Boundary::None => r * (mc - 1) == m - 1,
+            };
+            ensure!(
+                r >= 1 && exact,
+                Incompatible,
+                "{m} fine points in {} are not an integer refinement of {mc} coarse points",
+                AXES[d]
+            );
+            ratio[d] = r;
+        }
+        Ok(ratio)
     }
 
     /// Colors the owned degrees of freedom so that no two columns of the same color share a row

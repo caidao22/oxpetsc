@@ -43,7 +43,7 @@ published.
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (225), ex14 (90), ex78 (30), ex12 (156), ex17 (144), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (172), ex29 (153)
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (252), ex14 (90), ex78 (30), ex12 (156), ex17 (144), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (172), ex29 (180)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 on the GPU (108) against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
@@ -124,9 +124,12 @@ selects the launcher.
   0.98 to 1.03 (hypre works on oxpetsc's arrays through `HYPRE_IJVectorSetData`, hypre 2.33+).
 - Geometric multigrid on `Da` is done (`-pc_type mg`, decision 15): a `Hierarchy` trait,
   Galerkin coarse operators from parallel sparse products, Chebyshev with Jacobi, LU on the
-  coarsest level, or Gauss-Seidel (PETSc's point SOR). ex29 matches PCMG in 153 configurations
+  coarsest level, or Gauss-Seidel (PETSc's point SOR). ex29 matches PCMG in 180 configurations
   on 1, 2, and 4 processes and takes 0.67 to 0.91 of C's time (PCSetUp 0.57 to 1.16, PCApply
   0.82 to 1.17). SNES takes the
   hierarchy from the problem (`NonlinearProblem::hierarchy`, `GridResidual`); ex19 matches PCMG
-  in 63 more configurations, and ex5adj's stage solves (TS) in 6. Rediscretized coarse
-  operators are next.
+  in 90 more configurations, and ex5adj's stage solves (TS) in 6. Rediscretized coarse
+  operators (`-mg_coarse_operators rediscretize`): SNES injects the solution into the coarse
+  grids and the problem gives their Jacobians (`NonlinearProblem::coarse_jacobians`, AD in
+  `GridResidual`); linear solves use `Mg::set_operators`. TS stage solves do not rediscretize
+  yet. Point-block Gauss-Seidel (blocks from the grid's dof) is planned.

@@ -21,8 +21,8 @@
 //!   mpiexec -n 2 ex19 -da_refine 3 -snes_monitor -ksp_type fgmres
 
 use oxpetsc::{
-    Comm, Da, DaBuilder, Env, GlobalIndex, GridResidual, Options, Patch, PointFunction, RealScalar,
-    Result, Scalar, Snes, Stencil, Vector, cfmt,
+    Comm, Da, DaBuilder, Env, GridResidual, Options, Patch, PointFunction, RealScalar, Result,
+    Scalar, Snes, Stencil, Vector, cfmt,
 };
 
 const U: usize = 0;
@@ -48,28 +48,22 @@ struct Params {
 }
 
 /// The residual at one point, for any scalar type. The difference formulas are scaled by the cell
-/// area `hx * hy`, so the coefficients are of order one.
+/// area `hx * hy`, so the coefficients are of order one. The spacing comes from the patch, so
+/// the same function gives the coarse grids' Jacobians for multigrid.
 struct Cavity {
-    m: [GlobalIndex; 2],
     lid: f64,
     heated: f64,
     half_grashof: f64,
     prandtl: f64,
-    // 1 / hx, 1 / hy, hx, hy, hx / hy, and hy / hx.
-    h: [f64; 6],
 }
 
 impl Cavity {
-    fn new(p: &Params, da: &Da) -> Self {
-        let (dhx, dhy) = ((da.mx() - 1) as f64, (da.my() - 1) as f64);
-        let (hx, hy) = (1.0 / dhx, 1.0 / dhy);
+    fn new(p: &Params) -> Self {
         Cavity {
-            m: [da.mx(), da.my()],
             lid: p.lid,
             heated: if p.grashof > 0.0 { 1.0 } else { 0.0 },
             half_grashof: 0.5 * p.grashof,
             prandtl: p.prandtl,
-            h: [dhx, dhy, hx, hy, hx * dhy, hy * dhx],
         }
     }
 }
@@ -77,9 +71,11 @@ impl Cavity {
 impl PointFunction<4> for Cavity {
     fn eval<T: Scalar>(&self, x: &Patch<T, 4>) -> [T; 4] {
         let c = T::from_f64;
-        let [dhx, dhy, hx, hy, hxdhy, hydhx] = self.h.map(c);
         let (i, j) = (x.i(), x.j());
-        let [mx, my] = self.m;
+        let (mx, my) = (x.mx(), x.my());
+        let (dhx, dhy) = ((mx - 1) as f64, (my - 1) as f64);
+        let (hx, hy) = (1.0 / dhx, 1.0 / dhy);
+        let [dhx, dhy, hx, hy, hxdhy, hydhx] = [dhx, dhy, hx, hy, hx * dhy, hy * dhx].map(c);
         let q = x[(0, 0)];
         // The x edges come last in PETSc, so they win at the corners.
         if i == 0 {
@@ -183,7 +179,7 @@ fn run<T: RealScalar>(comm: &Comm, options: &Options) -> Result<()> {
 
     let mut x = da.global_vector();
     initial_guess(&params, &da, &mut x)?;
-    let cavity = Cavity::new(&params, &da);
+    let cavity = Cavity::new(&params);
     let info = snes.solve(&mut GridResidual::new(&da, &cavity)?, &mut x)?;
     if comm.rank() == 0 {
         println!("Number of SNES iterations = {}", info.iterations);

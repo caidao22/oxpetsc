@@ -83,4 +83,24 @@ pub trait NonlinearProblem<T: Scalar> {
     fn hierarchy(&self) -> Option<Arc<dyn Hierarchy<T>>> {
         None
     }
+
+    /// Sets `jacobians` to the Jacobians on the coarse grids of [`NonlinearProblem::hierarchy`],
+    /// coarsest first, at `states`, the solution restricted to each grid, for multigrid with
+    /// `-mg_coarse_operators rediscretize`. `jacobians` holds the matrices of the previous call,
+    /// to fill again. Collective.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` by default.
+    fn coarse_jacobians(
+        &mut self,
+        states: &[Vector<T>],
+        jacobians: &mut Vec<CsrMat<T>>,
+    ) -> Result<()> {
+        let _ = (states, jacobians);
+        bail!(
+            Unsupported,
+            "the problem has no coarse Jacobians; use -mg_coarse_operators galerkin"
+        )
+    }
 }

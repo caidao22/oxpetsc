@@ -49,8 +49,8 @@ const NONE: u32 = u32::MAX;
 /// # }
 /// ```
 #[derive(Debug)]
-pub struct AdJacobian<'a, T: RealScalar> {
-    da: &'a Da,
+pub struct AdJacobian<T: RealScalar> {
+    da: Da,
     walk: Walk,
     // The stencil offsets, x fastest.
     offsets: Vec<[GlobalIndex; 3]>,
@@ -77,9 +77,9 @@ enum Work<T> {
     L20(Vec<Dual<T, 20>>),
 }
 
-impl<'a, T: RealScalar> AdJacobian<'a, T> {
+impl<T: RealScalar> AdJacobian<T> {
     /// Prepares to differentiate functions on `da`.
-    pub fn new(da: &'a Da) -> Self {
+    pub fn new(da: &Da) -> Self {
         let s = da.stencil_width() as GlobalIndex;
         let reach = |d: usize| if d < da.dim() { -s..=s } else { 0..=0 };
         let mut offsets = Vec::new();
@@ -107,7 +107,7 @@ impl<'a, T: RealScalar> AdJacobian<'a, T> {
             _ => Work::L20(vec![Dual::default(); nbox]),
         };
         AdJacobian {
-            da,
+            da: da.clone(),
             walk: Walk::new(da),
             offsets,
             box_strides,
@@ -117,6 +117,11 @@ impl<'a, T: RealScalar> AdJacobian<'a, T> {
             pattern: None,
             work,
         }
+    }
+
+    /// The grid.
+    pub fn da(&self) -> &Da {
+        &self.da
     }
 
     /// The number of evaluations of the function per point and Jacobian.
@@ -149,7 +154,7 @@ impl<'a, T: RealScalar> AdJacobian<'a, T> {
         x: &Vector<T>,
         mat: &mut CsrMat<T>,
     ) -> Result<()> {
-        let da = self.da;
+        let da = &self.da;
         ensure!(
             D == da.dof(),
             Incompatible,
@@ -189,7 +194,7 @@ impl<'a, T: RealScalar> AdJacobian<'a, T> {
     /// Finds where the columns of each stencil point start in the rows of each owned point. All
     /// rows of a point hold the `D` columns of a stencil point at the same place.
     fn find_positions<const D: usize>(&mut self, mat: &CsrMat<T>) -> Result<()> {
-        let (da, walk) = (self.da, self.walk);
+        let (da, walk) = (&self.da, self.walk);
         let blocks = [mat.diag_block(), mat.offd_block()];
         let garray = mat.garray();
         let mut positions = Vec::with_capacity(walk.owned.len() * self.offsets.len());
@@ -362,18 +367,18 @@ impl<T: RealScalar> Pass<'_, T> {
 /// # }
 /// ```
 #[derive(Debug)]
-pub struct AdProduct<'a, T: RealScalar> {
-    da: &'a Da,
+pub struct AdProduct<T: RealScalar> {
+    da: Da,
     xa: Vector<Dual<T, 1>>,
     f: Vector<Dual<T, 1>>,
     local: Vec<Dual<T, 1>>,
 }
 
-impl<'a, T: RealScalar> AdProduct<'a, T> {
+impl<T: RealScalar> AdProduct<T> {
     /// Prepares products of functions on `da`.
-    pub fn new(da: &'a Da) -> Self {
+    pub fn new(da: &Da) -> Self {
         AdProduct {
-            da,
+            da: da.clone(),
             xa: da.global_vector(),
             f: da.global_vector(),
             local: da.local_vec(),

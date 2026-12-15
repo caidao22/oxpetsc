@@ -3,10 +3,12 @@
 //! f = exp(-x^2 / nu) exp(-y^2 / nu), and rho is `-rho` in the middle ninth and 1 elsewhere.
 //!
 //! The grid gives multigrid its levels: start from 3 by 3 points (`-da_grid_x`, `-da_grid_y`)
-//! and refine with `-da_refine`. For example:
+//! and refine with `-da_refine`. With `-mg_coarse_operators rediscretize`, each coarse grid
+//! assembles its own operator. For example:
 //!
 //!   mpiexec -n 2 ex29 -da_refine 5 -pc_type mg -ksp_monitor
 
+use oxpetsc::mg::CoarseOperators;
 use oxpetsc::{Da, DaBuilder, Env, GlobalIndex, Ksp, MatBuilder, Result, Vector};
 use std::sync::Arc;
 
@@ -26,6 +28,19 @@ fn main() -> Result<()> {
     let mut ksp = Ksp::new(comm);
     ksp.set_hierarchy(da.clone())?;
     ksp.set_from_options(options)?;
+    if let Some(mg) = ksp.mg_mut()
+        && mg.config().coarse_operators == CoarseOperators::Rediscretize
+    {
+        let mut grids: Vec<Da> = Vec::new();
+        for _ in 1..mg.levels() {
+            grids.push(grids.last().unwrap_or(&da).coarsen()?);
+        }
+        let mut operators = Vec::with_capacity(grids.len());
+        for g in grids.iter().rev() {
+            operators.push(MatBuilder::assemble(matrix(g, rho)?)?);
+        }
+        mg.set_operators(operators);
+    }
     let mut x = da.global_vector();
     ksp.solve(&a, &b, &mut x)?;
     env.finalize()

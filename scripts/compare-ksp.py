@@ -26,6 +26,9 @@ MONITOR = "-ksp_monitor -ksp_converged_reason"
 MG_C = "-pc_mg_galerkin pmat -mg_levels_pc_type jacobi"
 MG = "-pc_type mg"
 SOR_C = "-mg_levels_ksp_type richardson -mg_levels_pc_type sor -mat_no_inode"
+# Each coarse grid assembles its own operator; C's options come after MG_C and override it.
+RE = "-mg_coarse_operators rediscretize"
+RE_C = "-pc_mg_galerkin none"
 EX29 = [
     MG,
     f"{MG} -ksp_type cg",
@@ -46,6 +49,9 @@ EX29 = [
     f"{MG} -ksp_type cg | -mg_smoother gauss-seidel | {SOR_C}",
     f"{MG} | -mg_smoother gauss-seidel -mg_cycle w -mg_sweeps 3 "
     f"| {SOR_C} -pc_mg_cycle_type w -mg_levels_ksp_max_it 3",
+    f"{MG} | {RE} | {RE_C}",
+    f"{MG} -ksp_type cg -rho 100 | {RE} | {RE_C}",
+    f"{MG} | {RE} -mg_smoother gauss-seidel -mg_cycle w | {RE_C} {SOR_C} -pc_mg_cycle_type w",
 ]
 # Each example: configurations, grids, processes.
 EXAMPLES = {

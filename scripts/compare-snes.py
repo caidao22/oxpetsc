@@ -16,7 +16,7 @@ without "|" gives oxpetsc the example's default options, which choose the Jacobi
 with such options also allow JAC_RTOL relative to the previous norm, since the truncation error of
 the finite differences changes each Newton step by that much.
 With -pc_type mg, C also gets oxpetsc's multigrid defaults: Galerkin coarse operators and Jacobi
-inside Chebyshev.
+inside Chebyshev. A configuration's C options come after these, so -pc_mg_galerkin none overrides.
 """
 
 import os
@@ -60,6 +60,13 @@ EX19_MG = [
     "-pc_type mg | -snes_jacobian ad",
     "-pc_type mg | -snes_jacobian fd -mg_smoother gauss-seidel "
     "| -mg_levels_ksp_type richardson -mg_levels_pc_type sor -mat_no_inode",
+    # Coarse Jacobians of the same function on the coarse grids, by AD here and by finite
+    # differences in C, at the injected solution.
+    "-pc_type mg | -snes_jacobian fd -mg_coarse_operators rediscretize | -pc_mg_galerkin none",
+    "-pc_type mg -grashof 1e4 -lidvelocity 10 "
+    "| -snes_jacobian fd -mg_coarse_operators rediscretize | -pc_mg_galerkin none",
+    "-pc_type mg -snes_mf_operator "
+    "| -snes_jacobian fd -mg_coarse_operators rediscretize | -pc_mg_galerkin none",
 ]
 MG_C = "-pc_mg_galerkin pmat -mg_levels_pc_type jacobi"
 EX14 = [

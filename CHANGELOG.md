@@ -39,6 +39,13 @@ Changes that users see. oxpetsc has not had a release yet.
   `Hierarchy` trait, which `Da` implements (`Ksp::set_hierarchy`), or as explicit
   interpolations. SNES takes it from the problem (`NonlinearProblem::hierarchy`), so
   `GridResidual` problems such as ex19 run with `-pc_type mg`. `Da` is now `Clone`.
+- Rediscretized coarse operators (`-mg_coarse_operators rediscretize`). SNES injects the
+  solution into each coarse grid (`Mg::restrict_state`, `Hierarchy::injections`) and asks the
+  problem for the coarse Jacobians (`NonlinearProblem::coarse_jacobians`); `GridResidual` gives
+  the AD Jacobians of its function on the coarse grids. Linear solves take operators from
+  `Mg::set_operators`, reached through `Ksp::mg_mut`. Point functions read the grid size from
+  the patch (`Patch::mx`, `my`, `mz`). `AdJacobian` and `AdProduct` keep a copy of their grid
+  and no longer have a lifetime parameter. `Da::injection` builds PETSc's DMDA injection.
 - `Da::coarsen` and `Da::interpolation`; `CsrMat::matmul`, `CsrMat::ptap`,
   `CsrMat::mult_add`, and `CsrMat::from_rows` (owned rows with global columns, without
   assembly); `GaussSeidel` sweeps; `Vector::axpbypcz`. `CsrMat::transpose` no longer

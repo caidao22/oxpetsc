@@ -204,7 +204,7 @@ impl PcConfig {
         comm: &Comm,
         default: PcType,
         hierarchy: Option<&Arc<dyn crate::Hierarchy<T>>>,
-    ) -> Result<Box<dyn Pc<T>>> {
+    ) -> Result<Built<T>> {
         let precision = self.precision.unwrap_or(Precision::Same);
         let local = match self.ty.unwrap_or(default) {
             PcType::Mg => {
@@ -212,12 +212,14 @@ impl PcConfig {
                 if let Some(h) = hierarchy {
                     mg.set_hierarchy(h.clone());
                 }
-                return Ok(Box::new(mg));
+                return Ok(Built::Mg(Box::new(mg)));
             }
             #[cfg(feature = "hypre")]
             PcType::BoomerAmg => {
                 let config = self.amg.unwrap_or_default();
-                return Ok(Box::new(crate::boomeramg::BoomerAmg::new(config)));
+                return Ok(Built::Other(Box::new(crate::boomeramg::BoomerAmg::new(
+                    config,
+                ))));
             }
             ty @ (PcType::Ilu | PcType::Lu | PcType::Cholesky) if comm.size() > 1 => {
                 let name = oxpetsc_core::FromOption::to_option(&ty);
@@ -237,7 +239,34 @@ impl PcConfig {
             }
             ty => local_in(ty, precision)?,
         };
-        Ok(Box::new(BlockPc::new(local)))
+        Ok(Built::Other(Box::new(BlockPc::new(local))))
+    }
+}
+
+/// A preconditioner a solver holds. Multigrid keeps its type, so that a solver can give it
+/// coarse operators.
+pub(crate) enum Built<T: Scalar> {
+    Mg(Box<crate::Mg<T>>),
+    Other(Box<dyn Pc<T>>),
+}
+
+impl<T: Scalar> std::ops::Deref for Built<T> {
+    type Target = dyn Pc<T>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Built::Mg(m) => &**m,
+            Built::Other(p) => &**p,
+        }
+    }
+}
+
+impl<T: Scalar> std::ops::DerefMut for Built<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Built::Mg(m) => &mut **m,
+            Built::Other(p) => &mut **p,
+        }
     }
 }
 

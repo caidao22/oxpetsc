@@ -1,12 +1,13 @@
-//! Checks parallel matrix products, grid interpolation, and geometric multigrid: interpolation
-//! keeps constants, PtAP agrees with three products, and CG with multigrid converges in a few
-//! iterations from a grid hierarchy or from explicit interpolations, and with Gauss-Seidel.
-//! Run it with any number of processes.
+//! Checks parallel matrix products, grid transfers, and geometric multigrid: interpolation
+//! keeps constants, injection undoes it, PtAP agrees with three products, and CG with multigrid
+//! converges in a few iterations from a grid hierarchy or from explicit interpolations, with
+//! Gauss-Seidel, and with rediscretized coarse operators. Newton with rediscretized coarse
+//! Jacobians agrees with Galerkin ones. Run it with any number of processes.
 
-use oxpetsc::mg::{Config, Cycle, Smoother};
+use oxpetsc::mg::{CoarseOperators, Config, Cycle, Smoother};
 use oxpetsc::{
-    Boundary, CsrMat, Da, DaBuilder, Env, ErrorKind, Ksp, MatBuilder, Mg, NormType, Options,
-    Result, Vector, ensure,
+    Boundary, CsrMat, Da, DaBuilder, Env, ErrorKind, GridResidual, Ksp, MatBuilder, Mg, NormType,
+    Options, Patch, PointFunction, Result, Scalar, Snes, Vector, ensure,
 };
 use std::sync::Arc;
 
@@ -52,10 +53,18 @@ fn check_transfer(fine: &Da, name: &str) -> Result<()> {
     let ones = indexed(fine.layout(), |_| 1.0);
     let err = rel_diff(&y, &ones)?;
     ensure!(err < 1e-14, NotConverged, "{name}: P 1 differs by {err:e}");
+    let x = indexed(coarse.layout(), |r| (0.37 * r).sin() + 1.0);
+    p.mult(&x, &mut y)?;
+    let mut back = coarse.global_vector();
+    fine.injection::<f64>(&coarse)?.mult(&y, &mut back)?;
+    ensure!(
+        back.as_slice() == x.as_slice(),
+        NotConverged,
+        "{name}: injection does not undo interpolation"
+    );
 
     let a = banded(fine.layout())?;
     let pap = a.ptap(&p)?;
-    let x = indexed(coarse.layout(), |r| (0.37 * r).sin() + 1.0);
     let (mut px, mut apx) = (fine.global_vector(), fine.global_vector());
     p.mult(&x, &mut px)?;
     a.mult(&px, &mut apx)?;
@@ -88,6 +97,26 @@ fn laplacian(da: &Da) -> Result<CsrMat<f64>> {
         }
     }
     b.assemble()
+}
+
+/// The Bratu problem `-lap(u) = exp(u)` scaled by the cell area, zero on the boundary, with
+/// the spacing from the patch.
+struct Bratu;
+
+impl PointFunction<1> for Bratu {
+    fn eval<S: Scalar>(&self, x: &Patch<S, 1>) -> [S; 1] {
+        let (i, j, mx, my) = (x.i(), x.j(), x.mx(), x.my());
+        let [u] = x[(0, 0)];
+        if i == 0 || j == 0 || i == mx - 1 || j == my - 1 {
+            return [u];
+        }
+        let (hx, hy) = (1.0 / (mx - 1) as f64, 1.0 / (my - 1) as f64);
+        let (sx, sy) = (S::from_f64(hy / hx), S::from_f64(hx / hy));
+        let two = S::from_f64(2.0);
+        let uxx = (two * u - x[(-1, 0)][0] - x[(1, 0)][0]) * sx;
+        let uyy = (two * u - x[(0, -1)][0] - x[(0, 1)][0]) * sy;
+        [uxx + uyy - S::from_f64(hx * hy) * u.exp()]
+    }
 }
 
 /// Solves A x = A u for a smooth u with CG; returns the iterations.
@@ -172,6 +201,68 @@ fn main() -> Result<()> {
         its_gs <= 12,
         NotConverged,
         "Gauss-Seidel: {its_gs} iterations"
+    );
+
+    // Each coarse grid's own Laplacian.
+    let mut config = Config::default();
+    config.coarse_operators = CoarseOperators::Rediscretize;
+    let mut mg = Mg::new(config);
+    mg.set_hierarchy(da.clone());
+    mg.set_operators(vec![
+        laplacian(&grids[1].coarsen()?)?,
+        laplacian(&grids[1])?,
+        laplacian(&grids[0])?,
+    ]);
+    let mut ksp = Ksp::<f64>::new(comm);
+    ksp.set_type(oxpetsc::KspType::Cg)
+        .set_rtol(1e-10)?
+        .set_pc(Box::new(mg));
+    let its_re = solve(&mut ksp, &a)?;
+    ensure!(
+        its_re <= 16,
+        NotConverged,
+        "rediscretized: {its_re} iterations"
+    );
+
+    // States restricted by injection, or by scaled restriction without a hierarchy, keep
+    // constants.
+    let mut states = Vec::new();
+    let ones = indexed(da.layout(), |_| 1.0);
+    let mut mg = Mg::<f64>::new(Config::default());
+    mg.set_hierarchy(da.clone());
+    mg.restrict_state(&ones, &mut states)?;
+    let mut mg = Mg::<f64>::new(Config::default());
+    mg.set_interpolations(vec![da.interpolation(&grids[0])?]);
+    let mut more = Vec::new();
+    mg.restrict_state(&ones, &mut more)?;
+    for s in states.iter().chain(&more) {
+        let err = rel_diff(s, &indexed(s.layout(), |_| 1.0))?;
+        ensure!(
+            err < 1e-14,
+            NotConverged,
+            "restricted constant differs by {err:e}"
+        );
+    }
+
+    // Newton with coarse Jacobians from the same function agrees with Galerkin ones.
+    let bratu = DaBuilder::new_2d(comm, 5, 5).refine(2, [2; 3]).build()?;
+    let newton = |coarse: &str| -> Result<Vector<f64>> {
+        let options = Options::new();
+        options.parse_str(&format!(
+            "-snes_rtol 1e-12 -ksp_rtol 1e-12 -pc_type mg -mg_coarse_operators {coarse}"
+        ));
+        let mut snes = Snes::<f64>::new(comm);
+        snes.set_from_options(&options)?;
+        let mut x = bratu.global_vector();
+        let info = snes.solve(&mut GridResidual::new(&bratu, &Bratu)?, &mut x)?;
+        ensure!(info.reason.converged(), NotConverged, "Bratu with {coarse}");
+        Ok(x)
+    };
+    let err = rel_diff(&newton("rediscretize")?, &newton("galerkin")?)?;
+    ensure!(
+        err < 1e-9,
+        NotConverged,
+        "Bratu solutions differ by {err:e}"
     );
 
     if comm.rank() == 0 {
