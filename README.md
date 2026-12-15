@@ -134,7 +134,7 @@ and requires the same iteration counts and matching error or function norms.
 | [`ex12`](oxpetsc/examples/ex12.rs) | Poisson on unstructured meshes, P1 and P2 | 156 | Newton and linear steps; error and residual at the exact solution |
 | [`ex17`](oxpetsc/examples/ex17.rs) | linear elasticity on unstructured meshes | 144 | linear steps; error, residual, and Taylor test at the exact solution |
 | [`ex45`](oxpetsc/examples/ex45.rs) | heat equation on unstructured meshes | 172 | time steps with implicit and explicit methods, lumped and consistent mass; errors at each step |
-| [`ex29`](oxpetsc/examples/ex29.rs) | variable-coefficient Poisson, geometric multigrid | 180 | iterations; residual histories to 13 digits, V- and W-cycles, Chebyshev and Gauss-Seidel, Galerkin and rediscretized coarse operators |
+| [`ex29`](oxpetsc/examples/ex29.rs) | variable-coefficient Poisson, geometric multigrid | 252 | iterations; residual histories to 12 digits, V- and W-cycles, Chebyshev and Gauss-Seidel, Galerkin and rediscretized coarse operators, Neumann conditions with a null space |
 
 ## Quick start
 

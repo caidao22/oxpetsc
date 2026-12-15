@@ -1,8 +1,10 @@
 //! The coarse solve: an LU factorization of the whole coarse matrix on every process (PETSc's
-//! `PCREDUNDANT` with `PCLU`), or of the matrix itself on one process.
+//! `PCREDUNDANT` with `PCLU`), or of the matrix itself on one process. A singular matrix is
+//! bordered by a basis `N` of its null space: `[A N; N^T 0]` is nonsingular, and for a
+//! consistent right-hand side its solution solves `A x = b` with `N^T x = 0`.
 
 use crate::LocalPc;
-use oxpetsc_core::{GlobalIndex, LocalIndex, Result, Scalar, ensure};
+use oxpetsc_core::{GlobalIndex, LocalIndex, RealScalar, Result, Scalar, ensure};
 use oxpetsc_mat::{Csr, CsrMat};
 use oxpetsc_vec::{Layout, Vector};
 use std::sync::Arc;
@@ -10,23 +12,48 @@ use std::sync::Arc;
 pub(crate) struct CoarseLu<T: Scalar> {
     lu: Box<dyn LocalPc<T>>,
     layout: Arc<Layout>,
+    // The number of bordering vectors.
+    border: usize,
 }
 
 impl<T: Scalar> CoarseLu<T> {
-    /// Factors `a`, gathered on every process. Collective.
+    /// Factors `a`, gathered on every process, bordered by the null space `border`: whether
+    /// it holds the constants, and other basis vectors. Collective.
     #[track_caller]
-    pub fn new(a: &CsrMat<T>) -> Result<Self> {
+    pub fn new(a: &CsrMat<T>, border: Option<&(bool, Vec<Vector<T>>)>) -> Result<Self> {
         let mut lu = factorization::<T>()?;
         let comm = a.comm();
-        let result = if comm.size() == 1 {
+        let layout = a.rows().clone();
+        let mut columns = Vec::new();
+        if let Some((constant, vectors)) = border {
+            let n = layout.global_size() as usize;
+            if *constant {
+                columns.push(vec![T::one(); n]);
+            }
+            for v in vectors {
+                let mut full = everywhere(v)?;
+                // Entries of order one, as those of the constants.
+                let big = full.iter().map(|x| x.abs().to_f64()).fold(0.0, f64::max);
+                if big > 0.0 {
+                    full.iter_mut().for_each(|x| *x /= T::from_f64(big));
+                }
+                columns.push(full);
+            }
+        }
+        let result = if comm.size() == 1 && columns.is_empty() {
             lu.setup(a.diag_block())
+        } else if comm.size() == 1 {
+            bordered(a.diag_block(), &columns).and_then(|g| lu.setup(&g))
         } else {
-            gather(a).and_then(|g| lu.setup(&g))
+            gather(a)
+                .and_then(|g| bordered(&g, &columns))
+                .and_then(|g| lu.setup(&g))
         };
         comm.all_ok(result)?;
         Ok(CoarseLu {
             lu,
-            layout: a.rows().clone(),
+            layout,
+            border: columns.len(),
         })
     }
 
@@ -34,34 +61,81 @@ impl<T: Scalar> CoarseLu<T> {
     /// Collective.
     pub fn solve(&self, b: &Vector<T>, x: &mut Vector<T>, full: &mut Vec<T>) -> Result<()> {
         let comm = self.layout.comm();
-        if comm.size() == 1 {
+        if comm.size() == 1 && self.border == 0 {
             self.lu.apply(b.cpu()?, x.cpu_mut()?);
             return Ok(());
         }
+        let mut rhs = everywhere(b)?;
+        let n = rhs.len();
+        rhs.resize(n + self.border, T::zero());
+        full.resize(n + self.border, T::zero());
+        self.lu.apply(&rhs, full);
         let ranges = self.layout.ranges();
         let rank = comm.rank();
-        let local = b.cpu()?.to_vec();
-        let sends = (0..comm.size())
-            .filter(|&r| r != rank)
-            .map(|r| (r, local.clone()))
-            .collect();
-        let recvs: Vec<(usize, usize)> = (0..comm.size())
-            .filter(|&r| r != rank)
-            .map(|r| (r, (ranges[r + 1] - ranges[r]) as usize))
-            .collect();
-        let parts = comm.exchange(sends, &recvs)?.wait()?;
-        let n = self.layout.global_size() as usize;
-        let mut rhs = vec![T::zero(); n];
-        let at = |r: usize| ranges[r] as usize..ranges[r + 1] as usize;
-        rhs[at(rank)].copy_from_slice(b.cpu()?);
-        for (&(r, _), part) in recvs.iter().zip(parts) {
-            rhs[at(r)].copy_from_slice(&part);
-        }
-        full.resize(n, T::zero());
-        self.lu.apply(&rhs, full);
-        x.cpu_mut()?.copy_from_slice(&full[at(rank)]);
+        x.cpu_mut()?
+            .copy_from_slice(&full[ranges[rank] as usize..ranges[rank + 1] as usize]);
         Ok(())
     }
+}
+
+/// The whole vector on every process. Collective.
+fn everywhere<T: Scalar>(v: &Vector<T>) -> Result<Vec<T>> {
+    let layout = v.layout();
+    let comm = layout.comm();
+    if comm.size() == 1 {
+        return Ok(v.cpu()?.to_vec());
+    }
+    let ranges = layout.ranges();
+    let rank = comm.rank();
+    let local = v.cpu()?.to_vec();
+    let sends = (0..comm.size())
+        .filter(|&r| r != rank)
+        .map(|r| (r, local.clone()))
+        .collect();
+    let recvs: Vec<(usize, usize)> = (0..comm.size())
+        .filter(|&r| r != rank)
+        .map(|r| (r, (ranges[r + 1] - ranges[r]) as usize))
+        .collect();
+    let parts = comm.exchange(sends, &recvs)?.wait()?;
+    let mut full = vec![T::zero(); layout.global_size() as usize];
+    let at = |r: usize| ranges[r] as usize..ranges[r + 1] as usize;
+    full[at(rank)].copy_from_slice(&local);
+    for (&(r, _), part) in recvs.iter().zip(parts) {
+        full[at(r)].copy_from_slice(&part);
+    }
+    Ok(full)
+}
+
+/// `[A N; N^T 0]` for the columns `N`, each of `A`'s size.
+#[track_caller]
+fn bordered<T: Scalar>(a: &Csr<T>, columns: &[Vec<T>]) -> Result<Csr<T>> {
+    let (n, k) = (a.nrows(), columns.len());
+    ensure!(
+        n + k <= LocalIndex::MAX as usize,
+        OutOfRange,
+        "the bordered coarse matrix of size {} is too large",
+        n + k
+    );
+    let mut rowptr = Vec::with_capacity(n + k + 1);
+    let mut cols = Vec::with_capacity(a.nnz() + 2 * n * k);
+    let mut vals = Vec::with_capacity(a.nnz() + 2 * n * k);
+    rowptr.push(0);
+    for i in 0..n {
+        let (c, v) = a.row(i);
+        cols.extend_from_slice(c);
+        vals.extend_from_slice(v);
+        for (j, col) in columns.iter().enumerate() {
+            cols.push((n + j) as LocalIndex);
+            vals.push(col[i]);
+        }
+        rowptr.push(cols.len());
+    }
+    for col in columns {
+        cols.extend((0..n).map(|c| c as LocalIndex));
+        vals.extend_from_slice(col);
+        rowptr.push(cols.len());
+    }
+    Csr::new(n + k, n + k, rowptr, cols, vals)
 }
 
 #[cfg(feature = "faer")]

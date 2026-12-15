@@ -29,6 +29,12 @@ SOR_C = "-mg_levels_ksp_type richardson -mg_levels_pc_type sor -mat_no_inode"
 # Each coarse grid assembles its own operator; C's options come after MG_C and override it.
 RE = "-mg_coarse_operators rediscretize"
 RE_C = "-pc_mg_galerkin none"
+# Neumann conditions: oxpetsc borders the coarse LU with the null space, C shifts zero pivots (in
+# its redundant solve on several processes). With -rho the matrix is not symmetric, the constants
+# are not its left null space, and there is no solution, so -rho stays 1.
+NEU = "-bc_type neumann"
+NEU_C = ("-mg_coarse_pc_factor_shift_type nonzero -mg_coarse_redundant_pc_factor_shift_type nonzero"
+         " -options_left no")
 EX29 = [
     MG,
     f"{MG} -ksp_type cg",
@@ -52,6 +58,14 @@ EX29 = [
     f"{MG} | {RE} | {RE_C}",
     f"{MG} -ksp_type cg -rho 100 | {RE} | {RE_C}",
     f"{MG} | {RE} -mg_smoother gauss-seidel -mg_cycle w | {RE_C} {SOR_C} -pc_mg_cycle_type w",
+    f"{MG} {NEU} | | {NEU_C}",
+    f"{MG} {NEU} -ksp_type cg | | {NEU_C}",
+    f"{MG} {NEU} -ksp_type fgmres | | {NEU_C}",
+    f"{MG} {NEU} -ksp_rtol 1e-10 | | {NEU_C}",
+    f"{MG} {NEU} | -mg_cycle w -mg_levels 3 | {NEU_C} -pc_mg_cycle_type w -pc_mg_levels 3",
+    f"{MG} {NEU} | -mg_smoother gauss-seidel | {NEU_C} {SOR_C}",
+    f"{MG} {NEU} | {RE} | {NEU_C} {RE_C}",
+    f"{MG} {NEU} -ksp_type cg | {RE} -mg_cycle w | {NEU_C} {RE_C} -pc_mg_cycle_type w",
 ]
 # Each example: configurations, grids, processes.
 EXAMPLES = {

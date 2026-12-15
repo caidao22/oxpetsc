@@ -2,13 +2,15 @@
 //! keeps constants, injection undoes it, PtAP agrees with three products, and CG with multigrid
 //! converges in a few iterations from a grid hierarchy or from explicit interpolations, with
 //! Gauss-Seidel, and with rediscretized coarse operators. Newton with rediscretized coarse
-//! Jacobians, by AD or finite differences, agrees with Galerkin ones. Run it with any number
-//! of processes.
+//! Jacobians, by AD or finite differences, agrees with Galerkin ones. Singular Neumann problems
+//! converge with their null space, given to the linear solver or by the nonlinear problem. Run it
+//! with any number of processes.
 
 use oxpetsc::mg::{CoarseOperators, Config, Cycle, Smoother};
 use oxpetsc::{
-    Boundary, CsrMat, Da, DaBuilder, Env, ErrorKind, GridResidual, Ksp, MatBuilder, Mg, NormType,
-    Options, Patch, PointFunction, Result, Scalar, Snes, Vector, ensure,
+    Boundary, CsrMat, Da, DaBuilder, Env, ErrorKind, GridResidual, Hierarchy, Ksp, Layout,
+    MatBuilder, Mg, NonlinearProblem, NormType, NullSpace, Options, Patch, PointFunction, Result,
+    Scalar, Snes, Vector, ensure,
 };
 use std::sync::Arc;
 
@@ -98,6 +100,79 @@ fn laplacian(da: &Da) -> Result<CsrMat<f64>> {
         }
     }
     b.assemble()
+}
+
+/// The five-point Laplacian with Neumann conditions: the constants are its null space.
+fn neumann(da: &Da) -> Result<CsrMat<f64>> {
+    let (mx, my) = (da.mx(), da.my());
+    let mut b = MatBuilder::<f64>::square(da.layout());
+    let r = da.owned();
+    for j in r.ys..r.ye {
+        for i in r.xs..r.xe {
+            let row = da.global_index((i, j), 0);
+            for (p, q) in [(i - 1, j), (i + 1, j), (i, j - 1), (i, j + 1)] {
+                if (0..mx).contains(&p) && (0..my).contains(&q) {
+                    b.add(row, da.global_index((p, q), 0), -1.0)?;
+                    b.add(row, row, 1.0)?;
+                }
+            }
+        }
+    }
+    b.assemble()
+}
+
+/// Solves the Neumann problem A x = A u + c 1, with the constants removed from the right side
+/// when `c` is not zero; returns the iterations. x is u less its mean.
+fn solve_singular(ksp: &mut Ksp<f64>, a: &CsrMat<f64>, c: f64) -> Result<usize> {
+    let constants = NullSpace::constant(a.rows());
+    let mut u = indexed(a.rows(), |r| (0.01 * r).cos());
+    let mut b = Vector::new(a.rows());
+    a.mult(&u, &mut b)?;
+    b.axpy(c, &indexed(a.rows(), |_| 1.0))?;
+    if c != 0.0 {
+        ksp.set_transpose_null_space(Some(constants.clone()));
+    }
+    let mut x = Vector::new(a.rows());
+    let info = ksp.solve(a, &b, &mut x)?;
+    ensure!(info.reason.converged(), NotConverged, "{:?}", info.reason);
+    constants.remove(&mut u)?;
+    let err = rel_diff(&x, &u)?;
+    ensure!(err < 1e-6, NotConverged, "error {err:e}");
+    Ok(info.iterations)
+}
+
+/// The linear Neumann problem F(x) = A x - b as a nonlinear problem with its null space.
+struct Singular {
+    a: CsrMat<f64>,
+    b: Vector<f64>,
+    da: Arc<Da>,
+}
+
+impl NonlinearProblem<f64> for Singular {
+    fn layout(&self) -> &Arc<Layout> {
+        self.a.rows()
+    }
+
+    fn residual(&self, x: &Vector<f64>, f: &mut Vector<f64>) -> Result<()> {
+        self.a.mult(x, f)?;
+        f.axpy(-1.0, &self.b)
+    }
+
+    fn matrix(&self) -> Option<&CsrMat<f64>> {
+        Some(&self.a)
+    }
+
+    fn jacobian(&mut self, _: &Vector<f64>) -> Result<()> {
+        Ok(())
+    }
+
+    fn hierarchy(&self) -> Option<Arc<dyn Hierarchy<f64>>> {
+        Some(self.da.clone())
+    }
+
+    fn null_space(&self) -> Option<NullSpace<f64>> {
+        Some(NullSpace::constant(self.a.rows()))
+    }
 }
 
 /// The Bratu problem `-lap(u) = exp(u)` scaled by the cell area, zero on the boundary, with
@@ -269,6 +344,68 @@ fn main() -> Result<()> {
             "Bratu with {coarse} differs by {err:e}"
         );
     }
+
+    // Neumann conditions: the constants are removed in the finest smoother and border the
+    // coarse LU, as constants or as a vector, and from an inconsistent right side.
+    let a = neumann(&da)?;
+    let residual = NullSpace::constant(da.layout()).residual(&a)?;
+    ensure!(residual < 1e-14, NotConverged, "A 1 = {residual:e}");
+    let options = Options::new();
+    options.parse_str("-ksp_type cg -ksp_rtol 1e-10 -pc_type mg");
+    let ones = indexed(da.layout(), |_| 1.0);
+    for space in [
+        NullSpace::constant(da.layout()),
+        NullSpace::new(da.layout(), false, vec![ones])?,
+    ] {
+        for c in [0.0, 0.5] {
+            let mut ksp = Ksp::<f64>::new(comm);
+            ksp.set_hierarchy(da.clone())?.set_from_options(&options)?;
+            ksp.set_null_space(Some(space.clone()));
+            let its = solve_singular(&mut ksp, &a, c)?;
+            ensure!(its <= 12, NotConverged, "Neumann: {its} iterations");
+        }
+    }
+    // Rediscretized: each level removes the constants.
+    let mut config = Config::default();
+    config.coarse_operators = CoarseOperators::Rediscretize;
+    let mut mg = Mg::new(config);
+    mg.set_hierarchy(da.clone());
+    mg.set_operators(vec![
+        neumann(&grids[1].coarsen()?)?,
+        neumann(&grids[1])?,
+        neumann(&grids[0])?,
+    ]);
+    let mut ksp = Ksp::<f64>::new(comm);
+    ksp.set_type(oxpetsc::KspType::Cg)
+        .set_rtol(1e-10)?
+        .set_pc(Box::new(mg))
+        .set_null_space(Some(NullSpace::constant(da.layout())));
+    let its = solve_singular(&mut ksp, &a, 0.0)?;
+    ensure!(
+        its <= 16,
+        NotConverged,
+        "Neumann rediscretized: {its} iterations"
+    );
+    // Newton takes the null space from the problem.
+    let mut b = Vector::new(a.rows());
+    a.mult(&indexed(a.rows(), |r| (0.01 * r).sin()), &mut b)?;
+    let mut problem = Singular {
+        a,
+        b,
+        da: da.clone(),
+    };
+    let options = Options::new();
+    options.parse_str("-snes_rtol 1e-10 -ksp_type cg -ksp_rtol 1e-12 -pc_type mg");
+    let mut snes = Snes::<f64>::new(comm);
+    snes.set_from_options(&options)?;
+    let mut x = da.global_vector();
+    let info = snes.solve(&mut problem, &mut x)?;
+    ensure!(
+        info.reason.converged() && snes.ksp().null_space().is_some(),
+        NotConverged,
+        "Newton on the Neumann problem: {:?}",
+        info.reason
+    );
 
     if comm.rank() == 0 {
         println!(

@@ -24,6 +24,11 @@ Changes that users see. oxpetsc has not had a release yet.
   `CsrMat::set_block` and `CsrMat::zero_entries` change owned entries in place, keeping the
   pattern, as for a Jacobian filled by hand.
 - CG, GMRES, and FGMRES; no preconditioner, Jacobi, ILU(0), and block Jacobi.
+- Null spaces of singular operators (`NullSpace`: the constants, vectors, or both).
+  `Ksp::set_null_space` removes one from each preconditioned vector of CG and GMRES, as PETSc
+  does, and `Ksp::set_transpose_null_space` from the right-hand side. SNES takes it from the
+  problem (`NonlinearProblem::null_space`). Multigrid borders its coarse LU with it
+  (`Pc::set_null_space`).
 - Preconditioners in single precision inside a double-precision solve (`-pc_precision single`).
 
 ### Direct solvers (M4)

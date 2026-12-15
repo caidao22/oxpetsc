@@ -2,7 +2,8 @@
 //!
 //! The problem is linear but solved by Newton's method, to show periodic grids: the stencil at
 //! point 0 reads the ghost point -1, which holds point `m - 1`. The source `sin(2 pi x)` has mean
-//! zero, so the singular system is consistent.
+//! zero, so the singular system is consistent; the constants, its null space, are given to the
+//! linear solver as in C.
 //!
 //! Options: -n sets the number of points (default 5), the grid reads the -da_ options, and the
 //! solver reads the -snes_, -ksp_, and -pc_ options. For example:
@@ -10,7 +11,8 @@
 //!   mpiexec -n 2 ex78 -da_refine 3 -pc_type jacobi -snes_monitor
 
 use oxpetsc::{
-    Boundary, DaBuilder, Env, GlobalIndex, GridResidual, Patch, PointFunction, Result, Scalar, Snes,
+    Boundary, DaBuilder, Env, GlobalIndex, GridResidual, NullSpace, Patch, PointFunction, Result,
+    Scalar, Snes,
 };
 use std::f64::consts::PI;
 
@@ -41,6 +43,8 @@ fn main() -> Result<()> {
     let fun = Periodic { m: da.mx() };
     let mut snes = Snes::<f64>::new(comm);
     snes.set_from_options(options)?;
+    snes.ksp_mut()
+        .set_null_space(Some(NullSpace::constant(da.layout())));
 
     let mut x = da.global_vector();
     snes.solve(&mut GridResidual::new(&da, &fun)?, &mut x)?;

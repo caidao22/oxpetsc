@@ -192,7 +192,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
 | M3 | time integrators with discrete adjoints (decision 10); models for SNES and TS (decision 11) | `ex20adj`, then `ex5adj`, match C PETSc's gradients |
 | M4 | sparse direct solvers through faer (done); unstructured simplicial meshes from Gmsh, P1 and P2 Lagrange, models at quadrature points (decision 12) | `-pc_type lu` and `cholesky` match C PETSc; SNES ex12, ex17, and TS ex45 match C PETSc on DMPlex |
-| M5 | hypre's BoomerAMG (done); native multigrid, geometric (Galerkin on `Da` done) and p-multigrid, smoothed aggregation (decision 14); TAO; quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); the rest to be planned |
+| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid, null spaces (done), smoothed aggregation (decision 14); TAO; quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
 
@@ -259,8 +259,8 @@ G1 and G2 come before M3.
   processes) all steps equal C's. `ex78.rs` ports SNES ex78, `u'' = f` on a periodic 1-D grid, in
   30 configurations. Its source is an eigenvector of the operator, so one Krylov step solves each
   system; the comparison checks the periodic coupling and colorings rather than the solvers. C
-  attaches a constant null space, which oxpetsc does not have yet; the system is consistent, so
-  the results agree. When GMRES solves a system in one step, whether its residual estimate is
+  attaches a constant null space; oxpetsc did not have one until M5, and the results agreed
+  since the system is consistent. When GMRES solves a system in one step, whether its residual estimate is
   exactly zero (reported as CONVERGED_ATOL) depends on roundoff, so the comparison counts it as
   CONVERGED_RTOL.
 - A periodic direction whose size `2 s + 1` does not divide gets the smallest larger color period
@@ -291,7 +291,7 @@ G1 and G2 come before M3.
   periodic support. (The factorization, then 2.5 times slower, was fixed in M3.)
 - ex2 after M2: the solve takes 0.95 to 1.04 of the C time and the total 0.95 to 1.02.
 - M2 is complete. Left for later from section 12: the manual with its options index and PETSc
-  guide. Null spaces (`MatNullSpace`) are not done.
+  guide. Null spaces (`MatNullSpace`) came in M5.
 
 ### M3 results
 
@@ -574,6 +574,15 @@ G1 and G2 come before M3.
   (`-snes_jacobian fd`, also on coarse grids), matrix-free products (`-snes_mf_operator`, with
   an approximate matrix), or by hand: `CsrMat::set_block` and `zero_entries` fill an
   assembled matrix in place by global indices (`Da::global_index`), keeping its pattern.
+- Null spaces (decision 16): `NullSpace` holds the constants and orthonormal vectors;
+  `Ksp::set_null_space` removes it from each preconditioned vector of CG and GMRES (left
+  preconditioning, as PETSc's `KSP_RemoveNullSpace`), and `Ksp::set_transpose_null_space` from
+  the right-hand side. In multigrid it is removed in the finest level's Chebyshev iterations,
+  or every level's with rediscretized operators, as in PETSc, and the coarsest level factors
+  the bordered matrix `[A N; N^T 0]`, with N moved down by the injections, where C shifts zero
+  pivots. ex29 with `-bc_type neumann` matches PCMG in 72 more configurations (252): residual
+  histories to 12 digits, Galerkin and rediscretized. ex78 gives the linear solver its constant
+  null space, as C does.
 
 ## 14. Decisions
 
@@ -727,7 +736,7 @@ G1 and G2 come before M3.
     `Hierarchy` gives a default number of levels and the interpolations between them, coarsest
     first. `Da` implements it; `Ksp::set_hierarchy` passes one to the preconditioner, and SNES
     takes it from the problem trait (decision 13, `NonlinearProblem::hierarchy`). `Mg` also takes explicit interpolations,
-    and the `Pc` trait is unchanged. The trait plays the part of the DM that PETSc's
+    and the `Pc` trait is unchanged (until decision 16). The trait plays the part of the DM that PETSc's
     `KSPSetDM` attaches, reduced to what multigrid uses. The options are oxpetsc's (`-mg_cycle`,
     `-mg_levels`, `-mg_sweeps`, `-mg_smoother chebyshev|gauss-seidel`, `-mg_coarse_solver`),
     with names shared with
@@ -747,6 +756,17 @@ G1 and G2 come before M3.
     alternative was coarse operators from the `Hierarchy`, which has no state and so works
     only for linear problems. TS stage solves do not rediscretize yet, since the stage's
     shifted vector must move to the coarse grids too.
+16. **Decided: null spaces belong to the solver and the problem, not the matrix** (2026-12-14).
+    `Ksp::set_null_space` and `set_transpose_null_space` take a `NullSpace`;
+    `NonlinearProblem::null_space` gives one to SNES; `Pc::set_null_space` (ignored by default)
+    passes it to preconditioners such as multigrid. Matrices stay plain data, where PETSc
+    attaches null spaces to the `Mat`. Removal follows PETSc's rules: from the right-hand side
+    only with a transpose null space, and from preconditioned vectors only with left
+    preconditioning (not FGMRES), so results compare with C. Multigrid's coarsest level
+    factors the matrix bordered by the null space, which makes it nonsingular; PETSc shifts
+    zero pivots instead, whose solution depends on roundoff. The alternatives were null spaces
+    on `CsrMat`, which every operator type would need, and removing them in every method
+    (the projected-Krylov approach), which departs from C's iterates.
 
 ## 15. GPUs
 

@@ -1,7 +1,7 @@
 //! What a nonlinear solver needs from a problem.
 
 use oxpetsc_core::{Result, Scalar, bail};
-use oxpetsc_ksp::Hierarchy;
+use oxpetsc_ksp::{Hierarchy, NullSpace};
 use oxpetsc_mat::{CsrMat, FdStep};
 use oxpetsc_vec::{Layout, Vector};
 use std::sync::Arc;
@@ -100,6 +100,14 @@ pub trait NonlinearProblem<T: Scalar> {
     /// The grids multigrid (`-pc_type mg`) coarsens to, or `None` (the default). The solver asks
     /// once for each layout it solves on.
     fn hierarchy(&self) -> Option<Arc<dyn Hierarchy<T>>> {
+        None
+    }
+
+    /// The null space of the Jacobian, or `None` (the default), for a singular problem such as
+    /// one with only Neumann conditions. The linear solver keeps its iterates free of it
+    /// ([`Ksp::set_null_space`](oxpetsc_ksp::Ksp::set_null_space)). The solver asks once for each
+    /// layout it solves on.
+    fn null_space(&self) -> Option<NullSpace<T>> {
         None
     }
 

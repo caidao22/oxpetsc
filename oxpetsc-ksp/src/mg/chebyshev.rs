@@ -3,10 +3,11 @@
 
 use super::eig::hessenberg_eigenvalues;
 use crate::ksp::Context;
-use crate::{BlockPc, Jacobi, Pc, gmres};
+use crate::{BlockPc, Jacobi, NullSpace, Pc, gmres};
 use oxpetsc_core::{GlobalIndex, RealScalar, Result, Scalar, bail};
 use oxpetsc_mat::CsrMat;
 use oxpetsc_vec::Vector;
+use std::sync::Arc;
 
 /// PETSc's noisy right-hand side: a hash of the global index, in about [-1, 1].
 fn noisy(i: GlobalIndex) -> f64 {
@@ -23,13 +24,22 @@ pub(crate) struct Chebyshev<T: Scalar> {
     emin: f64,
     emax: f64,
     sweeps: usize,
+    // Removed after each Jacobi application, on the finest level of a singular operator.
+    null_space: Option<Arc<NullSpace<T>>>,
 }
 
 impl<T: Scalar> Chebyshev<T> {
     /// Sets up Jacobi on `a` and estimates the eigenvalues of the Jacobi-preconditioned `a` with
     /// `steps` GMRES iterations from the noisy right-hand side. The interval is `range` times
-    /// the largest estimate. Collective.
-    pub fn new(a: &CsrMat<T>, sweeps: usize, range: (f64, f64), steps: usize) -> Result<Self> {
+    /// the largest estimate. A null space is removed from the right-hand side and from each
+    /// Jacobi application, here and in the smoothing, as PETSc's level solvers do. Collective.
+    pub fn new(
+        a: &CsrMat<T>,
+        sweeps: usize,
+        range: (f64, f64),
+        steps: usize,
+        null_space: Option<Arc<NullSpace<T>>>,
+    ) -> Result<Self> {
         let mut jacobi = BlockPc::new(Box::new(Jacobi::new()));
         jacobi.setup(a)?;
         let layout = a.rows();
@@ -37,9 +47,13 @@ impl<T: Scalar> Chebyshev<T> {
         let values = (0..layout.local_size())
             .map(|i| T::from_f64(noisy(start + i as GlobalIndex)))
             .collect();
-        let b = Vector::from_vec(layout, values)?;
+        let mut b = Vector::from_vec(layout, values)?;
+        if let Some(ns) = &null_space {
+            ns.remove(&mut b)?;
+        }
         let mut x = Vector::new(layout);
         let mut ctx = Context::new(a, &jacobi, steps, 1e-12);
+        ctx.null_space = null_space.as_deref();
         let (_, n, h) = gmres::solve_hessenberg(&mut ctx, &mut Vec::new(), 30, &b, &mut x)?;
         if n == 0 {
             bail!(
@@ -57,7 +71,17 @@ impl<T: Scalar> Chebyshev<T> {
             emin: range.0 * emax,
             emax: range.1 * emax,
             sweeps,
+            null_space,
         })
+    }
+
+    /// Jacobi, without the null space.
+    fn precondition(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        self.jacobi.apply(x, y)?;
+        match &self.null_space {
+            Some(ns) => ns.remove(y),
+            None => Ok(()),
+        }
     }
 
     /// The interval the polynomial targets.
@@ -96,12 +120,12 @@ impl<T: Scalar> Chebyshev<T> {
         {
             let (km1, k, _) = rotate(&mut p, s);
             if zero {
-                self.jacobi.apply(b, k)?;
+                self.precondition(b, k)?;
                 k.scale(T::from_f64(scale));
             } else {
                 a.mult(km1, r)?;
                 r.aypx(-T::one(), b)?;
-                self.jacobi.apply(r, k)?;
+                self.precondition(r, k)?;
                 k.aypx(T::from_f64(scale), km1)?;
             }
         }
@@ -109,7 +133,7 @@ impl<T: Scalar> Chebyshev<T> {
             let (km1, k, kp1) = rotate(&mut p, s);
             a.mult(k, r)?;
             r.aypx(-T::one(), b)?;
-            self.jacobi.apply(r, kp1)?;
+            self.precondition(r, kp1)?;
             let c_kp1 = 2.0 * mu * c_k - c_km1;
             let omega = omegaprod * c_k / c_kp1;
             let (o, g) = (T::from_f64(omega), T::from_f64(omega * scale));

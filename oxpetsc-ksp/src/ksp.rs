@@ -1,8 +1,8 @@
 //! The Krylov solver object.
 
 use crate::Hierarchy;
-use crate::Mg;
 use crate::pc::{self, BlockPc, Built, Ilu0, Pc, PcType};
+use crate::{Mg, NullSpace};
 use crate::{cg, gmres};
 use oxpetsc_core::{Comm, Options, RealScalar, Result, Scalar, bail, cfmt, ensure, log_event};
 use oxpetsc_mat::{CsrMat, Operator};
@@ -155,6 +155,10 @@ pub struct Ksp<T: Scalar> {
     pc_config: pc::PcConfig,
     pc_key: Option<(u64, u64)>,
     hierarchy: Option<Arc<dyn Hierarchy<T>>>,
+    null_space: Option<Arc<NullSpace<T>>>,
+    transpose_null_space: Option<Arc<NullSpace<T>>>,
+    // b with the transpose null space removed.
+    projected: Option<Vector<T>>,
     // Work vectors, kept across solves with the same layout.
     work: Vec<Vector<T>>,
 }
@@ -182,6 +186,9 @@ impl<T: Scalar> Ksp<T> {
             pc_config: pc::PcConfig::default(),
             pc_key: None,
             hierarchy: None,
+            null_space: None,
+            transpose_null_space: None,
+            projected: None,
             work: Vec::new(),
         }
     }
@@ -309,6 +316,28 @@ impl<T: Scalar> Ksp<T> {
             self.pc_key = None;
         }
         Ok(self)
+    }
+
+    /// Gives the null space of a singular operator, or `None`. With left preconditioning (CG
+    /// and GMRES, not FGMRES), it is removed from each preconditioned vector, as in PETSc, and
+    /// multigrid keeps the coarsest level solvable. The preconditioner is set up again.
+    pub fn set_null_space(&mut self, null_space: Option<NullSpace<T>>) -> &mut Self {
+        self.null_space = null_space.map(Arc::new);
+        self.pc_key = None;
+        self
+    }
+
+    /// Gives the null space of the transposed operator, or `None`: each solve removes it from
+    /// the right-hand side, so that a singular system becomes consistent. For a symmetric
+    /// operator it is the null space.
+    pub fn set_transpose_null_space(&mut self, null_space: Option<NullSpace<T>>) -> &mut Self {
+        self.transpose_null_space = null_space.map(Arc::new);
+        self
+    }
+
+    /// The null space, from [`Ksp::set_null_space`].
+    pub fn null_space(&self) -> Option<&NullSpace<T>> {
+        self.null_space.as_deref()
     }
 
     /// The preconditioner.
@@ -445,6 +474,14 @@ impl<T: Scalar> Ksp<T> {
             Incompatible,
             "the operator, the preconditioner matrix, b, and x need the same square layout"
         );
+        ensure!(
+            [&self.null_space, &self.transpose_null_space]
+                .iter()
+                .all(|n| n.as_ref().is_none_or(|n| n.layout().same(b.layout()))),
+            Incompatible,
+            "the null space does not have the layout of the operator"
+        );
+        self.pc.set_null_space(self.null_space.clone());
         match pmat {
             Some(pmat) => {
                 let key = (pmat.id(), pmat.state());
@@ -460,6 +497,18 @@ impl<T: Scalar> Ksp<T> {
             }
         }
         let _e = log_event!("KSPSolve");
+        let b = match &self.transpose_null_space {
+            Some(ns) => {
+                let p = self.projected.get_or_insert_with(|| b.duplicate());
+                if !p.layout().same(b.layout()) {
+                    *p = b.duplicate();
+                }
+                p.copy_from(b)?;
+                ns.remove(p)?;
+                &*p
+            }
+            None => b,
+        };
         if self
             .work
             .first()
@@ -474,6 +523,9 @@ impl<T: Scalar> Ksp<T> {
             } else {
                 let [z] = work(&mut self.work, b);
                 self.pc.apply(b, z)?;
+                if let Some(ns) = &self.null_space {
+                    ns.remove(z)?;
+                }
                 Some(z.norm(NormType::Two)?.to_f64())
             }
         } else {
@@ -483,6 +535,7 @@ impl<T: Scalar> Ksp<T> {
         let mut ctx = Context {
             op,
             pc: &*self.pc,
+            null_space: self.null_space.as_deref(),
             max_it: self.max_it,
             guess_zero: !self.guess_nonzero,
             monitor: self.monitor && self.comm.rank() == 0,
@@ -546,6 +599,8 @@ impl<T: Scalar> std::fmt::Debug for Ksp<T> {
 pub(crate) struct Context<'a, T: Scalar> {
     pub op: &'a dyn Operator<T>,
     pub pc: &'a dyn Pc<T>,
+    // Removed from each preconditioned vector of left-preconditioned methods.
+    pub null_space: Option<&'a NullSpace<T>>,
     pub max_it: usize,
     pub guess_zero: bool,
     monitor: bool,
@@ -565,6 +620,7 @@ impl<'a, T: Scalar> Context<'a, T> {
         Context {
             op,
             pc,
+            null_space: None,
             max_it,
             guess_zero: true,
             monitor: false,
@@ -615,10 +671,19 @@ impl<'a, T: Scalar> Context<'a, T> {
         }
     }
 
-    /// `y = B A x`, with `t` as workspace.
+    /// `y = B x` for left preconditioning, without the null space.
+    pub fn precondition(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        self.pc.apply(x, y)?;
+        match self.null_space {
+            Some(ns) => ns.remove(y),
+            None => Ok(()),
+        }
+    }
+
+    /// `y = B A x`, without the null space, with `t` as workspace.
     pub fn apply_ba(&self, x: &Vector<T>, y: &mut Vector<T>, t: &mut Vector<T>) -> Result<()> {
         self.op.apply(x, t)?;
-        self.pc.apply(t, y)
+        self.precondition(t, y)
     }
 }
 

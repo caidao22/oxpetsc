@@ -14,7 +14,7 @@ mod chebyshev;
 mod coarse;
 mod eig;
 
-use crate::Pc;
+use crate::{NullSpace, Pc};
 use chebyshev::Chebyshev;
 use coarse::CoarseLu;
 use oxpetsc_core::{MemSpace, Prefixed, Result, Scalar, bail, ensure, log_event, option_choices};
@@ -278,6 +278,9 @@ pub struct Mg<T: Scalar> {
     state_transfer: Option<StateTransfer<T>>,
     // The coarse operators, coarsest first, when they are rediscretized.
     operators: Vec<CsrMat<T>>,
+    // The operator's null space: removed in the Chebyshev iterations, as in PETSc, and
+    // bordering the coarsest level's LU.
+    null_space: Option<Arc<NullSpace<T>>>,
     state: Option<State<T>>,
 }
 
@@ -291,6 +294,7 @@ impl<T: Scalar> Mg<T> {
             transfers: None,
             state_transfer: None,
             operators: Vec::new(),
+            null_space: None,
             state: None,
         }
     }
@@ -473,6 +477,12 @@ impl<T: Scalar> Mg<T> {
 }
 
 impl<T: Scalar> Pc<T> for Mg<T> {
+    /// The null space is removed in the Chebyshev iterations of the finest level, or of every
+    /// level with rediscretized operators, as in PETSc, and borders the coarsest level's LU.
+    fn set_null_space(&mut self, null_space: Option<Arc<NullSpace<T>>>) {
+        self.null_space = null_space;
+    }
+
     #[track_caller]
     fn setup(&mut self, pmat: &CsrMat<T>) -> Result<()> {
         ensure!(
@@ -495,6 +505,31 @@ impl<T: Scalar> Pc<T> for Mg<T> {
         let _e = log_event!("PCSetUp");
         self.state = None;
         let config = self.config;
+        // The null space moved to each level below the finest, coarsest first, by
+        // `restrict_state`: the coarsest borders its LU.
+        let mut moved: Vec<Vec<Vector<T>>> = Vec::new();
+        if let Some(ns) = self.null_space.clone() {
+            ensure!(
+                ns.layout().same(pmat.rows()),
+                Incompatible,
+                "the null space does not have the layout of the matrix"
+            );
+            moved = vec![Vec::new(); self.levels() - 1];
+            let mut states = Vec::new();
+            for v in ns.vectors() {
+                self.restrict_state(v, &mut states)?;
+                for (m, s) in moved.iter_mut().zip(states.drain(..)) {
+                    m.push(s);
+                }
+            }
+        }
+        let border = self.null_space.as_ref().map(|ns| {
+            let coarsest = moved
+                .first()
+                .cloned()
+                .unwrap_or_else(|| ns.vectors().to_vec());
+            (ns.has_constant(), coarsest)
+        });
         self.transfers(pmat.rows())?;
         let transfers = &self.transfers.as_ref().expect("set by transfers").1;
         // Operators, coarsest first.
@@ -532,17 +567,38 @@ impl<T: Scalar> Pc<T> for Mg<T> {
         let mut ops = ops.into_iter();
         let coarse_op = ops.next().expect("at least one level");
         let coarse = match config.coarse_solver {
-            CoarseSolver::Lu => CoarseLu::new(&coarse_op)?,
+            CoarseSolver::Lu => CoarseLu::new(&coarse_op, border.as_ref())?,
         };
         let range = config.chebyshev_range;
         let mut levels = Vec::with_capacity(transfers.len());
-        for (a, (p, r)) in ops.zip(transfers) {
+        let finest = transfers.len();
+        // Each level's null space, for its smoother. As in PETSc, where users attach null spaces
+        // to the operators they rediscretize: every level then, else only the finest.
+        let mut spaces = Vec::with_capacity(finest);
+        for k in 1..=finest {
+            let space = match &self.null_space {
+                Some(ns) if k == finest => Some(ns.clone()),
+                Some(ns) if config.coarse_operators == CoarseOperators::Rediscretize => {
+                    let layout = transfers[k - 1].0.rows();
+                    let vectors = moved[k].clone();
+                    Some(Arc::new(NullSpace::new(
+                        layout,
+                        ns.has_constant(),
+                        vectors,
+                    )?))
+                }
+                _ => None,
+            };
+            spaces.push(space);
+        }
+        for ((a, (p, r)), space) in ops.zip(transfers).zip(spaces) {
             let smoother = match config.smoother {
                 Smoother::Chebyshev => LevelSmoother::Chebyshev(Chebyshev::new(
                     &a,
                     config.sweeps as usize,
                     range,
                     config.estimate_steps as usize,
+                    space,
                 )?),
                 Smoother::GaussSeidel => {
                     LevelSmoother::GaussSeidel(GaussSeidel::new(&a)?, config.sweeps as usize)

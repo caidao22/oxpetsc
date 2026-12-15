@@ -289,12 +289,12 @@ fn iterate<T: Scalar>(
     let mut total = 0;
     loop {
         match (guess_zero, g.flexible) {
-            (true, false) => ctx.pc.apply(b, &mut g.vv[0])?,
+            (true, false) => ctx.precondition(b, &mut g.vv[0])?,
             (true, true) => g.vv[0].copy_from(b)?,
             (false, false) => {
                 ctx.op.apply(x, &mut g.temp)?;
                 t.waxpy(-T::one(), &g.temp, b)?;
-                ctx.pc.apply(t, &mut g.vv[0])?;
+                ctx.precondition(t, &mut g.vv[0])?;
             }
             (false, true) => {
                 ctx.op.apply(x, &mut g.temp)?;

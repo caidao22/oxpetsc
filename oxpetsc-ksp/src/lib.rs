@@ -12,6 +12,7 @@ mod direct;
 mod gmres;
 mod ksp;
 pub mod mg;
+mod null_space;
 mod pc;
 
 #[cfg(feature = "hypre")]
@@ -20,6 +21,7 @@ pub use boomeramg::BoomerAmg;
 pub use direct::{Direct, Factorization};
 pub use ksp::{ConvergedReason, Ksp, KspType, SolveInfo};
 pub use mg::{Hierarchy, Mg};
+pub use null_space::NullSpace;
 pub use pc::{BlockPc, Ilu0, Jacobi, LocalPc, Pc, PcNone, PcType, Precision, SinglePrecision};
 
 #[cfg(test)]

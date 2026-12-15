@@ -38,6 +38,12 @@ pub trait Pc<T: Scalar>: Send + Sync {
             "the preconditioner needs a matrix; use -pc_type none or give a preconditioner matrix"
         )
     }
+    /// Takes the null space of the operator, or `None`, for the next setup, as multigrid does
+    /// to keep its coarsest level solvable. [`Ksp`](crate::Ksp) passes its own before each
+    /// setup. Ignored by default.
+    fn set_null_space(&mut self, null_space: Option<Arc<crate::NullSpace<T>>>) {
+        let _ = null_space;
+    }
 }
 
 /// A preconditioner for a sequential matrix: the diagonal block a process owns.

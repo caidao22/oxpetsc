@@ -198,8 +198,8 @@ pub struct Snes<T: Scalar> {
     // f, y, w, g: the function, the Newton step, and the line search's trial point and function.
     // For matrix-free products also u, F(u), and the perturbed point.
     work: Vec<Vector<T>>,
-    // The layout whose problem gave the linear solver its multigrid hierarchy.
-    hierarchy_layout: Option<Arc<Layout>>,
+    // The layout whose problem gave the linear solver its hierarchy and null space.
+    problem_layout: Option<Arc<Layout>>,
     // The solution restricted to the coarse grids of multigrid, coarsest first.
     coarse_states: Vec<Vector<T>>,
 }
@@ -237,7 +237,7 @@ impl<T: Scalar> Snes<T> {
             jacobian: JacobianSource::Ad,
             fd: None,
             work: Vec::new(),
-            hierarchy_layout: None,
+            problem_layout: None,
             coarse_states: Vec::new(),
         }
     }
@@ -439,13 +439,17 @@ impl<T: Scalar> Snes<T> {
             );
         }
         if self
-            .hierarchy_layout
+            .problem_layout
             .as_ref()
             .is_none_or(|l| !Arc::ptr_eq(l, problem.layout()))
-            && let Some(h) = problem.hierarchy()
         {
-            self.ksp.set_hierarchy(h)?;
-            self.hierarchy_layout = Some(problem.layout().clone());
+            if let Some(h) = problem.hierarchy() {
+                self.ksp.set_hierarchy(h)?;
+            }
+            if let Some(ns) = problem.null_space() {
+                self.ksp.set_null_space(Some(ns));
+            }
+            self.problem_layout = Some(problem.layout().clone());
         }
         let key = |m: &CsrMat<T>| (m.diag_block().pattern_id(), m.offd_block().pattern_id());
         let mut fd = self.fd.take();

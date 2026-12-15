@@ -38,7 +38,7 @@ pub(crate) fn solve<T: Scalar>(
         ctx.op.apply(x, r)?;
         r.aypx(-T::one(), b)?;
     }
-    ctx.pc.apply(r, z)?;
+    ctx.precondition(r, z)?;
     let (mut dp, mut beta) = norm_and_dot(z, r)?;
     ctx.monitor(0, dp);
     let done = |reason, iterations, residual_norm| {
@@ -81,7 +81,7 @@ pub(crate) fn solve<T: Scalar>(
         };
         x.axpy(a, p)?;
         r.axpy(-a, w)?;
-        ctx.pc.apply(r, z)?;
+        ctx.precondition(r, z)?;
         (dp, beta) = norm_and_dot(z, r)?;
         ctx.monitor(i + 1, dp);
         if let Some(reason) = reason.or_else(|| ctx.test(i + 1, dp)) {

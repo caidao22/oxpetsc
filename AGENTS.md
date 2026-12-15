@@ -43,7 +43,7 @@ published.
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (261), ex14 (90), ex78 (30), ex12 (156), ex17 (144), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (172), ex29 (180)
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (261), ex14 (90), ex78 (30), ex12 (156), ex17 (144), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (172), ex29 (252)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 on the GPU (108) against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
@@ -88,7 +88,7 @@ selects the launcher.
   (`GridResidual`, `-snes_jacobian`). ex5adj (forward and adjoint) takes 0.67 to 0.97 of
   C's time. ILU(0) factors rows with the same columns together and keeps its analysis while
   the pattern (`Csr::pattern_id`) stays; its setup takes 0.71 to 1.06 of C's time.
-- Not done: null spaces and the manual (design section 12). `CHANGELOG.md` records changes
+- Not done: the manual (design section 12). `CHANGELOG.md` records changes
   users see.
 - M4 started: sparse LU and Cholesky from the pure-Rust faer crate (`-pc_type lu|cholesky`,
   feature `faer`, on by default), alone on one process or as block Jacobi blocks. Setup takes
@@ -135,3 +135,7 @@ selects the launcher.
   `Mg::set_operators`. Without AD: `Scalar::with_derivatives` (known derivatives),
   `CsrMat::set_block` (hand Jacobians in place). TS stage solves do not rediscretize
   yet. Point-block Gauss-Seidel (blocks from the grid's dof) is planned.
+- Null spaces are done (decision 16): `NullSpace`, `Ksp::set_null_space` and
+  `set_transpose_null_space` (PETSc's removal rules), `NonlinearProblem::null_space`, and
+  `Pc::set_null_space`, with which multigrid borders its coarse LU. ex29 with `-bc_type neumann`
+  matches PCMG in 72 more configurations (252). Next: smoothed aggregation, with near-null spaces.
