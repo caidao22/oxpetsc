@@ -115,7 +115,7 @@ this figure from its logs.
   setup 0.57 to 1.16, and applications 0.82 to 1.17.
 - Smoothed aggregation (`-pc_type sa`) has no settings to tune. Against GAMG's defaults on
   ex12 and ex17 (1, 2, and 4 processes), it takes 0.52 to 0.78 of GAMG's iterations on P2,
-  solves in 0.47 to 1.16 of GAMG's time, and sets up in 0.60 to 1.26 (1.74 to 2.67 on 3-D P2
+  solves in 0.48 to 1.15 of GAMG's time, and sets up in 0.54 to 1.08 (1.28 to 2.11 on 3-D P2
   elasticity, whose first coarse level is three times GAMG's).
 - Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. Matrix products have no
   inodes, so elasticity solves take up to 1.12 times C's time. On the CPU, VecNorm and

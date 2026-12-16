@@ -12,7 +12,7 @@
 use super::chebyshev;
 use crate::NullSpace;
 use oxpetsc_core::{Comm, GlobalIndex, RealScalar, ReduceOp, Result, Scalar, log_event};
-use oxpetsc_mat::CsrMat;
+use oxpetsc_mat::{CsrMat, Product};
 use oxpetsc_vec::{Layout, NormType, Sf, Vector};
 use std::sync::Arc;
 
@@ -34,8 +34,9 @@ const ESTIMATE_STEPS: usize = 10;
 pub(crate) struct Levels<T: Scalar> {
     /// The interpolations and their transposes, coarsest first.
     pub interpolations: Vec<(CsrMat<T>, CsrMat<T>)>,
-    /// The Galerkin operators below the finest, coarsest first.
-    pub operators: Vec<CsrMat<T>>,
+    /// The products `A P` and `P^T (A P)` that form the Galerkin operators below the finest,
+    /// coarsest first.
+    pub products: Vec<(Product<T>, Product<T>)>,
     /// The largest eigenvalue of the Jacobi-preconditioned operator of each level above the
     /// coarsest, coarsest first, as estimated for smoothing.
     pub emax: Vec<f64>,
@@ -75,9 +76,11 @@ pub(crate) fn build<T: Scalar>(
         ptr: detect_nodes(a),
         b,
     };
-    let (mut ps, mut ops, mut emax) = (Vec::new(), Vec::<CsrMat<T>>::new(), Vec::new());
+    let (mut ps, mut products, mut emax) = (Vec::new(), Vec::new(), Vec::new());
     loop {
-        let al = ops.last().unwrap_or(a);
+        let al = products
+            .last()
+            .map_or(a, |(_, rap): &(Product<T>, Product<T>)| &**rap.matrix());
         let nfine = al.rows().global_size();
         if ps.len() + 1 >= max_levels || nfine <= COARSE_ROWS {
             break;
@@ -92,13 +95,18 @@ pub(crate) fn build<T: Scalar>(
         }
         let _e = log_event!("SAGalerkin");
         let r = p.transpose()?;
-        let ac = r.matmul(&al.matmul(&p)?)?;
+        let ap = Product::new(al, &p)?;
+        let rap = Product::new(&r, ap.matrix())?;
         ps.push((p, r));
-        ops.push(ac);
+        products.push((ap, rap));
         emax.push(e);
         nodes = coarse;
     }
-    let layout = ops.last().unwrap_or(a).rows().clone();
+    let layout = products
+        .last()
+        .map_or(a, |(_, rap)| &**rap.matrix())
+        .rows()
+        .clone();
     let null = (0..m)
         .map(|j| {
             let values = nodes.b.iter().skip(j).step_by(k.max(1)).copied().collect();
@@ -106,11 +114,11 @@ pub(crate) fn build<T: Scalar>(
         })
         .collect::<Result<_>>()?;
     ps.reverse();
-    ops.reverse();
+    products.reverse();
     emax.reverse();
     Ok(Levels {
         interpolations: ps,
-        operators: ops,
+        products,
         emax,
         null,
     })

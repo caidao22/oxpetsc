@@ -24,7 +24,7 @@ use crate::{NullSpace, Pc};
 use chebyshev::Chebyshev;
 use coarse::CoarseLu;
 use oxpetsc_core::{MemSpace, Prefixed, Result, Scalar, bail, ensure, log_event, option_choices};
-use oxpetsc_mat::{CsrMat, GaussSeidel};
+use oxpetsc_mat::{CsrMat, GaussSeidel, Product};
 use oxpetsc_vec::{Layout, Vector};
 use std::sync::{Arc, Mutex};
 
@@ -236,7 +236,7 @@ enum StateTransfer<T: Scalar> {
 /// One level above the coarsest: its operator, the interpolation onto it, the restriction from
 /// it, and its smoother.
 struct Level<T: Scalar> {
-    a: CsrMat<T>,
+    a: Arc<CsrMat<T>>,
     p: Arc<CsrMat<T>>,
     r: Arc<CsrMat<T>>,
     smoother: LevelSmoother<T>,
@@ -298,6 +298,9 @@ pub struct Mg<T: Scalar> {
     state_transfer: Option<StateTransfer<T>>,
     // The coarse operators, coarsest first, when they are rediscretized.
     operators: Vec<CsrMat<T>>,
+    // The products `A P` and `P^T (A P)` of the Galerkin operators, coarsest first, kept so
+    // that new values with the same patterns recompute only the values.
+    products: Vec<(Product<T>, Product<T>)>,
     // The operator's null space: removed in the Chebyshev iterations, as in PETSc, and
     // bordering the coarsest level's LU.
     null_space: Option<Arc<NullSpace<T>>>,
@@ -316,6 +319,7 @@ impl<T: Scalar> Mg<T> {
             transfers: None,
             state_transfer: None,
             operators: Vec::new(),
+            products: Vec::new(),
             null_space: None,
             near_null: None,
             state: None,
@@ -565,7 +569,7 @@ impl<T: Scalar> Pc<T> for Mg<T> {
         // Smoothed aggregation builds the interpolations from the matrix, unless the pattern and
         // the null spaces are those of the last build. Its coarse operators and eigenvalue
         // estimates come with them.
-        let (mut fresh_ops, mut fresh_emax, mut sa_border) = (None, Vec::new(), None);
+        let (mut fresh, mut fresh_emax, mut sa_border) = (false, Vec::new(), None);
         if let Source::Aggregation(sa) = &mut self.source {
             ensure!(
                 config.coarse_operators == CoarseOperators::Galerkin,
@@ -600,7 +604,8 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                 self.state_transfer = None;
                 sa.key = Some(key);
                 sa.null = built.null;
-                fresh_ops = Some(built.operators);
+                self.products = built.products;
+                fresh = true;
                 fresh_emax = built.emax;
             }
             sa_border = self.null_space.as_ref().map(|_| (false, sa.null.clone()));
@@ -630,17 +635,36 @@ impl<T: Scalar> Pc<T> for Mg<T> {
         self.transfers(pmat.rows())?;
         let transfers = &self.transfers.as_ref().expect("set by transfers").1;
         // Operators, coarsest first.
-        let ops = match config.coarse_operators {
-            CoarseOperators::Galerkin if fresh_ops.is_some() => {
-                let mut ops = fresh_ops.take().expect("checked");
-                ops.push(pmat.clone());
-                ops
-            }
+        let ops: Vec<Arc<CsrMat<T>>> = match config.coarse_operators {
             CoarseOperators::Galerkin => {
-                let mut ops = vec![pmat.clone()];
-                for (p, r) in transfers.iter().rev() {
-                    let a = ops.last().expect("the finest is there");
-                    ops.push(r.matmul(&a.matmul(p)?)?);
+                if self.products.len() != transfers.len() {
+                    self.products.clear();
+                }
+                // Products from the levels' last setup, or smoothed aggregation's for `pmat`.
+                let kept = !self.products.is_empty();
+                let mut ops = vec![Arc::new(pmat.clone())];
+                let mut made = Vec::new();
+                for (k, (p, r)) in transfers.iter().enumerate().rev() {
+                    let a = ops.last().expect("the finest is there").clone();
+                    let rap = if kept {
+                        let (ap, rap) = &mut self.products[k];
+                        if !fresh {
+                            ap.update(&a, p)?;
+                            rap.update(r, ap.matrix())?;
+                        }
+                        rap.matrix().clone()
+                    } else {
+                        let ap = Product::new(&a, p)?;
+                        let rap = Product::new(r, ap.matrix())?;
+                        let c = rap.matrix().clone();
+                        made.push((ap, rap));
+                        c
+                    };
+                    ops.push(rap);
+                }
+                if !kept {
+                    made.reverse();
+                    self.products = made;
                 }
                 ops.reverse();
                 ops
@@ -661,8 +685,8 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                         "coarse operator {k} does not have the layout of its level"
                     );
                 }
-                let mut ops = self.operators.clone();
-                ops.push(pmat.clone());
+                let mut ops: Vec<_> = self.operators.iter().cloned().map(Arc::new).collect();
+                ops.push(Arc::new(pmat.clone()));
                 ops
             }
         };
@@ -780,7 +804,7 @@ fn view<T: Scalar>(coarse: &CsrMat<T>, levels: &[Level<T>]) -> Result<()> {
     for a in levels
         .iter()
         .rev()
-        .map(|l| &l.a)
+        .map(|l| &*l.a)
         .chain(std::iter::once(coarse))
     {
         let nnz = comm.all_reduce(a.local_nnz() as u64, oxpetsc_core::ReduceOp::Sum)?;

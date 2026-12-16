@@ -1,13 +1,21 @@
 //! Products of distributed sparse matrices.
 
 use crate::{Csr, CsrMat};
-use oxpetsc_core::{GlobalIndex, LocalIndex, Result, Scalar, ensure, log_event};
+use oxpetsc_core::{GlobalIndex, LocalIndex, ReduceOp, Result, Scalar, ensure, log_event};
+use oxpetsc_vec::Layout;
+use std::sync::Arc;
 
-/// Rows of a matrix owned by other processes, with global column indices.
+/// Rows of a matrix owned by other processes, with global column indices, and the exchange
+/// that fetched them.
 struct RemoteRows<T> {
     ptr: Vec<usize>,
     cols: Vec<GlobalIndex>,
     vals: Vec<T>,
+    // The ranks that ask this process for rows, with the rows they ask.
+    asks: Vec<(usize, usize)>,
+    asked: Vec<Vec<GlobalIndex>>,
+    // The ranks this process asks, with the number of entries each sends.
+    sizes: Vec<(usize, usize)>,
 }
 
 impl<T: Scalar> RemoteRows<T> {
@@ -74,7 +82,160 @@ impl<T: Scalar> RemoteRows<T> {
             ptr,
             cols: cols_in.wait()?.concat(),
             vals: vals_in.wait()?.concat(),
+            asks,
+            asked,
+            sizes,
         })
+    }
+
+    /// The values of the same rows of `b`, whose pattern is unchanged. Collective.
+    fn refetch(&self, b: &CsrMat<T>) -> Result<Vec<T>> {
+        let rstart = b.rows().start();
+        let (bd, bo) = (b.diag_block(), b.offd_block());
+        let sends = self
+            .asks
+            .iter()
+            .zip(&self.asked)
+            .map(|(&(r, _), ids)| {
+                let mut v = Vec::new();
+                for &id in ids {
+                    let i = (id - rstart) as usize;
+                    v.extend_from_slice(bd.row(i).1);
+                    v.extend_from_slice(bo.row(i).1);
+                }
+                (r, v)
+            })
+            .collect();
+        Ok(b.comm().exchange(sends, &self.sizes)?.wait()?.concat())
+    }
+}
+
+/// What a product's pattern depends on: the factors' layouts and patterns.
+struct Key {
+    layouts: [Arc<Layout>; 3],
+    patterns: [u64; 4],
+    garrays: [Vec<GlobalIndex>; 2],
+}
+
+impl Key {
+    fn new<T: Scalar>(a: &CsrMat<T>, b: &CsrMat<T>) -> Self {
+        Key {
+            layouts: [a.rows().clone(), b.rows().clone(), b.cols().clone()],
+            patterns: [
+                a.diag_block().pattern_id(),
+                a.offd_block().pattern_id(),
+                b.diag_block().pattern_id(),
+                b.offd_block().pattern_id(),
+            ],
+            garrays: [a.garray().to_vec(), b.garray().to_vec()],
+        }
+    }
+
+    fn matches<T: Scalar>(&self, a: &CsrMat<T>, b: &CsrMat<T>) -> bool {
+        let new = Key::new(a, b);
+        self.layouts
+            .iter()
+            .zip(&new.layouts)
+            .all(|(x, y)| x.same(y))
+            && self.patterns == new.patterns
+            && self.garrays == new.garrays
+    }
+}
+
+/// The product `A B` of distributed sparse matrices, kept with what depends only on the
+/// factors' patterns, so that new values of the factors recompute it without forming its
+/// pattern or fetching remote patterns again (multigrid's Galerkin operators on each Newton
+/// step).
+pub struct Product<T: Scalar> {
+    c: Arc<CsrMat<T>>,
+    remote: RemoteRows<T>,
+    // Each remote entry's column in the product, owned columns first.
+    remote_index: Vec<usize>,
+    // Each of B's off-diagonal columns' column in the product.
+    offd_index: Vec<usize>,
+    // The number of the product's columns, owned and off-process, and each off-diagonal
+    // column of the matrix among them (the matrix keeps only the columns with entries).
+    columns: usize,
+    kept: Vec<usize>,
+    key: Key,
+}
+
+impl<T: Scalar> Product<T> {
+    /// Forms `A B`, as [`CsrMat::matmul`]. Collective.
+    ///
+    /// # Errors
+    ///
+    /// As [`CsrMat::matmul`].
+    #[track_caller]
+    pub fn new(a: &CsrMat<T>, b: &CsrMat<T>) -> Result<Self> {
+        a.product(b)
+    }
+
+    /// The product.
+    pub fn matrix(&self) -> &Arc<CsrMat<T>> {
+        &self.c
+    }
+
+    /// Recomputes the product for new values of `a` and `b`. With the layouts and patterns of
+    /// the last computation, only the values are fetched and summed into the same pattern;
+    /// otherwise the product is formed anew. The matrix is changed in place unless it is
+    /// shared, when it is copied first. Collective.
+    ///
+    /// # Errors
+    ///
+    /// As [`CsrMat::matmul`].
+    #[track_caller]
+    pub fn update(&mut self, a: &CsrMat<T>, b: &CsrMat<T>) -> Result<()> {
+        let stale = u64::from(!self.key.matches(a, b));
+        if a.comm().all_reduce(stale, ReduceOp::Max)? > 0 {
+            *self = a.product(b)?;
+            return Ok(());
+        }
+        let _e = log_event!("MatMatMultNum");
+        let values = self.remote.refetch(b)?;
+        let c = Arc::make_mut(&mut self.c);
+        let mut acc = vec![T::zero(); self.columns];
+        let (ad, ao) = (a.diag_block(), a.offd_block());
+        let (bd, bo) = (b.diag_block(), b.offd_block());
+        let (cd, co) = c.blocks_mut();
+        let (dptr, dcol, dval) = cd.pattern_values_mut();
+        let (optr, ocol, oval) = co.pattern_values_mut();
+        let mut flops = 0;
+        for i in 0..ad.nrows() {
+            let (ac, av) = ad.row(i);
+            for (&col, &x) in ac.iter().zip(av) {
+                let (dc, dv) = bd.row(col as usize);
+                for (&k, &v) in dc.iter().zip(dv) {
+                    acc[k as usize] += x * v;
+                }
+                let (oc, ov) = bo.row(col as usize);
+                for (&k, &v) in oc.iter().zip(ov) {
+                    acc[self.offd_index[k as usize]] += x * v;
+                }
+                flops += dc.len() + oc.len();
+            }
+            let (ac, av) = ao.row(i);
+            for (&col, &x) in ac.iter().zip(av) {
+                let range = self.remote.ptr[col as usize]..self.remote.ptr[col as usize + 1];
+                for (&k, &v) in self.remote_index[range.clone()]
+                    .iter()
+                    .zip(&values[range.clone()])
+                {
+                    acc[k] += x * v;
+                }
+                flops += range.len();
+            }
+            for e in dptr[i]..dptr[i + 1] {
+                let k = dcol[e] as usize;
+                dval[e] = std::mem::replace(&mut acc[k], T::zero());
+            }
+            for e in optr[i]..optr[i + 1] {
+                let k = self.kept[ocol[e] as usize];
+                oval[e] = std::mem::replace(&mut acc[k], T::zero());
+            }
+        }
+        oxpetsc_core::log::add_flops(2.0 * flops as f64);
+        Ok(())
     }
 }
 
@@ -102,6 +263,13 @@ impl<T: Scalar> CsrMat<T> {
     /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn matmul(&self, b: &CsrMat<T>) -> Result<CsrMat<T>> {
+        let c = self.product(b)?.c;
+        Ok(Arc::try_unwrap(c).unwrap_or_else(|c| (*c).clone()))
+    }
+
+    /// The product with what [`Product::update`] needs to recompute it. Collective.
+    #[track_caller]
+    fn product(&self, b: &CsrMat<T>) -> Result<Product<T>> {
         ensure!(
             self.cols().same(b.rows()),
             Incompatible,
@@ -201,7 +369,30 @@ impl<T: Scalar> CsrMat<T> {
         })?;
         let diag = Csr::from_parts(n, nloc, dptr, dcol, dval);
         let offd = Csr::from_parts(n, ghosts.len(), optr, ocol, oval);
-        CsrMat::from_blocks(self.rows().clone(), b.cols().clone(), diag, offd, ghosts)
+        let columns = nloc + ghosts.len();
+        let c = CsrMat::from_blocks(
+            self.rows().clone(),
+            b.cols().clone(),
+            diag,
+            offd,
+            ghosts.clone(),
+        )?;
+        let kept = c.garray().iter().map(|&g| ghost(g)).collect();
+        // Updates fetch values only, in the same order.
+        let remote = RemoteRows {
+            cols: Vec::new(),
+            vals: Vec::new(),
+            ..remote
+        };
+        Ok(Product {
+            c: Arc::new(c),
+            remote,
+            remote_index,
+            offd_index,
+            columns,
+            kept,
+            key: Key::new(self, b),
+        })
     }
 
     /// The Galerkin product `P^T A P` of a square `A`. Collective.
@@ -218,9 +409,11 @@ impl<T: Scalar> CsrMat<T> {
 
 #[cfg(test)]
 mod tests {
+    use super::Product;
     use crate::MatBuilder;
     use oxpetsc_core::{Comm, ErrorKind, Result};
     use oxpetsc_vec::Layout;
+    use std::sync::Arc;
 
     #[test]
     fn products_match_dense() -> Result<()> {
@@ -254,6 +447,47 @@ mod tests {
         assert_eq!(c.row(0), [(0, 2.25), (1, 0.25)]);
         assert_eq!(c.row(1), [(0, 1.75), (1, 4.75)]);
         assert_eq!(p.matmul(&p).unwrap_err().kind(), ErrorKind::Incompatible);
+        Ok(())
+    }
+
+    #[test]
+    fn updates_match_new_products() -> Result<()> {
+        let comm = Comm::serial();
+        let l = Layout::from_global(&comm, 3)?;
+        let build = |entries: &[(i64, i64, f64)]| {
+            let mut m = MatBuilder::square(&l);
+            for &(i, j, v) in entries {
+                m.insert(i, j, v)?;
+            }
+            m.assemble()
+        };
+        let mut a = build(&[(0, 0, 2.0), (0, 2, -1.0), (1, 1, 3.0), (2, 0, 1.0)])?;
+        let b = build(&[(0, 1, 1.0), (1, 1, 2.0), (2, 0, 4.0), (2, 2, 1.0)])?;
+        let mut ab = Product::new(&a, &b)?;
+        // New values in the same pattern: only the values are recomputed.
+        a.blocks_mut()
+            .0
+            .values_mut()
+            .iter_mut()
+            .for_each(|v| *v *= 1.5);
+        let (before, id) = (
+            Arc::as_ptr(ab.matrix()),
+            ab.matrix().diag_block().pattern_id(),
+        );
+        ab.update(&a, &b)?;
+        assert_eq!(Arc::as_ptr(ab.matrix()), before);
+        assert_eq!(ab.matrix().diag_block().pattern_id(), id);
+        let want = a.matmul(&b)?;
+        for i in 0..3 {
+            assert_eq!(ab.matrix().row(i), want.row(i));
+        }
+        // Another pattern forms the product anew.
+        let a2 = build(&[(0, 0, 1.0), (1, 2, 2.0), (2, 1, 3.0)])?;
+        ab.update(&a2, &b)?;
+        let want = a2.matmul(&b)?;
+        for i in 0..3 {
+            assert_eq!(ab.matrix().row(i), want.row(i));
+        }
         Ok(())
     }
 }

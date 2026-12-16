@@ -66,6 +66,9 @@ Changes that users see. oxpetsc has not had a release yet.
   move to fewer processes when small. `-mg_view` prints the levels and operator complexity.
 - `Sf::bcast_blocks` and `Sf::reduce_blocks` move several values per root and combine leaves
   into roots.
+- `Product` keeps a sparse product with what depends on its factors' patterns; `update`
+  recomputes only the values while the patterns stay. Multigrid's Galerkin operators use it,
+  so setups after the first (each Newton step) skip forming the coarse patterns.
 - `Da::coarsen` and `Da::interpolation`; `CsrMat::matmul`, `CsrMat::ptap`,
   `CsrMat::mult_add`, and `CsrMat::from_rows` (owned rows with global columns, without
   assembly); `GaussSeidel` sweeps; `Vector::axpbypcz`. `CsrMat::transpose` no longer

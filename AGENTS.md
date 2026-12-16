@@ -145,4 +145,5 @@ selects the launcher.
   spaces from the problem (rigid-body modes in FE, component constants in `GridResidual`),
   coarse levels on fewer processes, the same hierarchy on any process count for a fixed
   numbering. Against GAMG on 1, 2, and 4 processes: 0.52 to 0.78 of its iterations on P2, solves
-  0.47 to 1.16 of its time, setup 0.60 to 1.26 (1.74 to 2.67 on 3-D P2 elasticity). BoomerAMG comparisons on ex12/ex17 are not done.
+  0.48 to 1.15 of its time, setup 0.54 to 1.08 (1.28 to 2.11 on 3-D P2 elasticity).
+  Galerkin products are kept across setups (`Product`): later setups recompute values only. BoomerAMG comparisons on ex12/ex17 are not done.

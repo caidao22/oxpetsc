@@ -602,14 +602,17 @@ G1 and G2 come before M3.
   points by process, so there the iterations vary slightly with the process count.
 - Against GAMG's defaults (`scripts/bench.py ex12|ex17` with `arch-leapfrog-cuda-opt` for
   ParMETIS, CG to 1e-8) on 1, 2, and 4 processes, SA takes 0.52 to 0.78 of GAMG's iterations
-  on P2 and within one on P1. Its solves take 0.47 to 1.16 of GAMG's time (1.50 on the cube's
-  0.02-second P1 solve on 4 processes), and setup 0.60 to 1.26, except 3-D P2 elasticity at
-  1.74, 2.41, and 2.67. There GAMG squares the graph on the first level and coarsens about
+  on P2 and within one on P1. Its solves take 0.48 to 1.15 of GAMG's time (1.52 on the cube's
+  0.02-second P1 solve on 4 processes), and setup 0.54 to 1.08, except 3-D P2 elasticity at
+  1.28, 1.82, and 2.11. There GAMG squares the graph on the first level and coarsens about
   three times as hard (17016 coarse rows against 54012, operator complexity 1.13 against
   1.78), so its Galerkin product does 0.22 of SA's flops, at half SA's rate (0.46 of the
-  time). On later Newton steps GAMG reuses the product's symbolic phase (`MAT_REUSE_MATRIX`);
-  oxpetsc's product has no such phase yet. SA's iterations stay within one on 1, 2, and 4
-  processes.
+  time). SA's iterations stay within one on 1, 2, and 4 processes.
+- `Product` keeps a sparse product with its remote rows' pattern and column maps; `update`
+  fetches only values and sums them into the same pattern, in the same order, so the result
+  is the same to the bit. Multigrid keeps its Galerkin products across setups, as PETSc's
+  `MAT_REUSE_MATRIX` does: the values-only product takes 0.33 to 0.53 of the time of a full
+  one (ex19, ex17), and SA's second setup on ex17's P2 cube 8.6 seconds instead of 17.6.
 
 ## 14. Decisions
 

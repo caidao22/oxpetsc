@@ -19,4 +19,5 @@ pub use csr_mat::{CsrMat, InsertMode, MatBuilder};
 pub use fd_coloring::{FdColoring, FdStep, VectorFn};
 pub use gauss_seidel::GaussSeidel;
 pub use operator::Operator;
+pub use product::Product;
 pub use transpose::Transposer;
