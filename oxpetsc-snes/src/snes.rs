@@ -198,7 +198,7 @@ pub struct Snes<T: Scalar> {
     // f, y, w, g: the function, the Newton step, and the line search's trial point and function.
     // For matrix-free products also u, F(u), and the perturbed point.
     work: Vec<Vector<T>>,
-    // The layout whose problem gave the linear solver its hierarchy and null space.
+    // The layout whose problem gave the linear solver its hierarchy and null spaces.
     problem_layout: Option<Arc<Layout>>,
     // The solution restricted to the coarse grids of multigrid, coarsest first.
     coarse_states: Vec<Vector<T>>,
@@ -448,6 +448,9 @@ impl<T: Scalar> Snes<T> {
             }
             if let Some(ns) = problem.null_space() {
                 self.ksp.set_null_space(Some(ns));
+            }
+            if let Some(ns) = problem.near_null_space() {
+                self.ksp.set_near_null_space(Some(ns));
             }
             self.problem_layout = Some(problem.layout().clone());
         }

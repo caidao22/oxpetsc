@@ -35,6 +35,8 @@ published.
 - Correctness comparisons: `PETSC_ARCH=arch-leapfrog-double-debug`.
 - Timing: `PETSC_ARCH=arch-leapfrog-double-opt`, built with `-O3` and the system OpenBLAS.
 - GPU comparisons and timing: `PETSC_ARCH=arch-leapfrog-cuda-opt`.
+- Parallel FE timing needs ParMETIS: `PETSC_ARCH=arch-leapfrog-cuda-opt` (the double archs
+  have no partitioner).
 - hypre comparisons and timing: `PETSC_ARCH=arch-leapfrog-cuda-opt` (hypre 3.2.1 built with
   CUDA; oxpetsc runs it on the host). `HYPRE_DIR` is the same directory.
 
@@ -47,7 +49,7 @@ make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 on the GPU (108) against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
-PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19|ex5adj|ex12|ex17|ex45|ex29; GMSH names gmsh); C_OPTS adds options to the C runs only
+PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19|ex5adj|ex12|ex17|ex45|ex29; GMSH names gmsh); C_OPTS adds options to the C runs only; CONFIGS and PROCS select runs
 GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing; GPU_TIME=1 adds -log_view_gpu_time
 HYPRE=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # BoomerAMG timing
 python3 scripts/readme_figures.py                              # README figures from the bench logs
@@ -114,8 +116,8 @@ selects the launcher.
   configurations on 1, 2, and 4 processes.
 - M4 is done. FE residuals take 0.04 to 0.20 of C's time and AD Jacobians 0.08 to 0.54 (ex12,
   ex17, ex45 on 1, 2, and 4 processes); solves on one process 0.86 to 1.14. C's elasticity
-  products use inodes, so ex17's P2 square solve takes 1.12. C's build has no graph
-  partitioner, so parallel solves are not compared.
+  products use inodes, so ex17's P2 square solve takes 1.12. With ParMETIS
+  (`arch-leapfrog-cuda-opt`), parallel CG+Jacobi solves take 0.83 to 1.16 (ex12, ex17).
 - M5 started (decision 14): native multigrid (geometric, p-multigrid, smoothed aggregation)
   with hypre's BoomerAMG beside it. BoomerAMG is done (`-pc_type boomeramg`, feature `hypre`,
   linked from `HYPRE_DIR`; oxpetsc's `-boomeramg_*` options and hypre's defaults, not PCHYPRE's,
@@ -138,4 +140,9 @@ selects the launcher.
 - Null spaces are done (decision 16): `NullSpace`, `Ksp::set_null_space` and
   `set_transpose_null_space` (PETSc's removal rules), `NonlinearProblem::null_space`, and
   `Pc::set_null_space`, with which multigrid borders its coarse LU. ex29 with `-bc_type neumann`
-  matches PCMG in 72 more configurations (252). Next: smoothed aggregation, with near-null spaces.
+  matches PCMG in 72 more configurations (252).
+- Smoothed aggregation is done (`-pc_type sa`, decision 17): no settings to tune, near-null
+  spaces from the problem (rigid-body modes in FE, component constants in `GridResidual`),
+  coarse levels on fewer processes, the same hierarchy on any process count for a fixed
+  numbering. Against GAMG on 1, 2, and 4 processes: 0.52 to 0.78 of its iterations on P2, solves
+  0.47 to 1.16 of its time, setup 0.60 to 1.26 (1.74 to 2.67 on 3-D P2 elasticity). BoomerAMG comparisons on ex12/ex17 are not done.

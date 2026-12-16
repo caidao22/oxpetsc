@@ -59,6 +59,13 @@ Changes that users see. oxpetsc has not had a release yet.
   Point functions read the grid size from
   the patch (`Patch::mx`, `my`, `mz`). `AdJacobian` and `AdProduct` keep a copy of their grid
   and no longer have a lifetime parameter. `Da::injection` builds PETSc's DMDA injection.
+- Smoothed aggregation (`-pc_type sa`, `Mg::set_aggregation`): interpolations from the matrix,
+  fitted to a near-null space (`Ksp::set_near_null_space`, `NonlinearProblem::near_null_space`,
+  `Pc::set_near_null_space`), with no settings to tune. `GridResidual` gives the constants of
+  each component and FE problems the rigid-body modes (`Space::near_null_space`). Coarse levels
+  move to fewer processes when small. `-mg_view` prints the levels and operator complexity.
+- `Sf::bcast_blocks` and `Sf::reduce_blocks` move several values per root and combine leaves
+  into roots.
 - `Da::coarsen` and `Da::interpolation`; `CsrMat::matmul`, `CsrMat::ptap`,
   `CsrMat::mult_add`, and `CsrMat::from_rows` (owned rows with global columns, without
   assembly); `GaussSeidel` sweeps; `Vector::axpbypcz`. `CsrMat::transpose` no longer

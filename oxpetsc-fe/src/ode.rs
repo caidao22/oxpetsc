@@ -1681,6 +1681,10 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> Nonlin
         self.ode.space.layout()
     }
 
+    fn near_null_space(&self) -> Option<oxpetsc_ksp::NullSpace<T>> {
+        self.ode.space.near_null_space().ok()
+    }
+
     fn residual(&self, x: &Vector<T>, f: &mut Vector<T>) -> Result<()> {
         let xl = self.ode.ghost(x)?;
         let v = stage_rate(self.shift, &xl, &self.z);

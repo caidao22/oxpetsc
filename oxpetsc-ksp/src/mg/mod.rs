@@ -9,7 +9,13 @@
 //! products and vector operations above the coarsest level, so it does not depend on how the
 //! levels are divided among processes. Symmetric Gauss-Seidel on each process is the other
 //! smoother.
+//!
+//! Smoothed aggregation (`-pc_type sa`, [`Mg::set_aggregation`]) builds the interpolations from
+//! the matrix instead, fitting a near-null space such as the rigid-body modes of elasticity, and
+//! needs no settings of its own: the strength threshold, the number of levels, and the processes
+//! that hold coarse levels are chosen as it goes. `-mg_view` prints the levels.
 
+mod aggregation;
 mod chebyshev;
 mod coarse;
 mod eig;
@@ -97,6 +103,8 @@ pub struct Config {
     pub chebyshev_range: (f64, f64),
     /// GMRES iterations that estimate the largest eigenvalue.
     pub estimate_steps: u32,
+    /// Print each level's rows and nonzeros and the operator complexity after setup.
+    pub view: bool,
 }
 
 impl Default for Config {
@@ -111,6 +119,7 @@ impl Default for Config {
             coarse_solver: CoarseSolver::Lu,
             chebyshev_range: (0.1, 1.1),
             estimate_steps: 10,
+            view: false,
         }
     }
 }
@@ -145,6 +154,8 @@ impl Config {
         self.chebyshev_range.1 = o.read("chebyshev_max", self.chebyshev_range.1, high)?;
         let steps = "GMRES iterations that estimate the largest eigenvalue";
         self.estimate_steps = o.read("estimate_steps", self.estimate_steps, steps)?;
+        let view = "print the levels and the operator complexity after setup";
+        self.view = o.read("view", self.view, view)?;
         self.check()?;
         Ok(self)
     }
@@ -205,6 +216,15 @@ enum Source<T: Scalar> {
     None,
     Hierarchy(Arc<dyn Hierarchy<T>>),
     Matrices(Vec<CsrMat<T>>),
+    Aggregation(Aggregated<T>),
+}
+
+/// What smoothed aggregation built from: the matrix's layout and pattern, and the null and
+/// near-null spaces. Interpolations are rebuilt when it changes.
+struct Aggregated<T: Scalar> {
+    key: Option<(Arc<Layout>, u64, u64, usize, usize)>,
+    // The null space on the coarsest level.
+    null: Vec<Vector<T>>,
 }
 
 /// How states move to coarser levels: by injection, or by restriction divided by its row sums.
@@ -281,6 +301,8 @@ pub struct Mg<T: Scalar> {
     // The operator's null space: removed in the Chebyshev iterations, as in PETSc, and
     // bordering the coarsest level's LU.
     null_space: Option<Arc<NullSpace<T>>>,
+    // The near-null space of smoothed aggregation.
+    near_null: Option<Arc<NullSpace<T>>>,
     state: Option<State<T>>,
 }
 
@@ -295,6 +317,7 @@ impl<T: Scalar> Mg<T> {
             state_transfer: None,
             operators: Vec::new(),
             null_space: None,
+            near_null: None,
             state: None,
         }
     }
@@ -309,6 +332,19 @@ impl<T: Scalar> Mg<T> {
     /// Uses `interpolations`, coarsest first, for `interpolations.len() + 1` levels.
     pub fn set_interpolations(&mut self, interpolations: Vec<CsrMat<T>>) -> &mut Self {
         self.source = Source::Matrices(interpolations);
+        self.transfers = None;
+        self
+    }
+
+    /// Builds the levels from the matrix by smoothed aggregation (`-pc_type sa`) at setup,
+    /// fitting the near-null space ([`Ksp::set_near_null_space`](crate::Ksp::set_near_null_space),
+    /// else the constants). The interpolations are kept while the matrix's pattern and the null
+    /// spaces stay. The number of levels in the settings is a maximum.
+    pub fn set_aggregation(&mut self) -> &mut Self {
+        self.source = Source::Aggregation(Aggregated {
+            key: None,
+            null: Vec::new(),
+        });
         self.transfers = None;
         self
     }
@@ -335,6 +371,7 @@ impl<T: Scalar> Mg<T> {
     /// one more than the interpolations.
     pub fn levels(&self) -> usize {
         match (&self.source, self.config.levels) {
+            (Source::Aggregation(_), _) => self.transfers.as_ref().map_or(1, |t| t.0),
             (_, Some(l)) => l as usize,
             (Source::Hierarchy(h), None) => h.default_levels(),
             (Source::Matrices(m), None) => m.len() + 1,
@@ -426,6 +463,14 @@ impl<T: Scalar> Mg<T> {
     #[track_caller]
     #[allow(clippy::type_complexity)]
     fn transfers(&mut self, fine: &Arc<Layout>) -> Result<&[(Arc<CsrMat<T>>, Arc<CsrMat<T>>)]> {
+        if let Source::Aggregation(_) = self.source {
+            ensure!(
+                self.transfers.is_some(),
+                ArgWrong,
+                "smoothed aggregation builds its levels at setup"
+            );
+            return Ok(&self.transfers.as_ref().expect("checked").1);
+        }
         let levels = self.levels();
         let fresh = self.transfers.as_ref().is_none_or(|(n, t)| {
             *n != levels || t.last().is_some_and(|(p, _)| !p.rows().same(fine))
@@ -450,6 +495,7 @@ impl<T: Scalar> Mg<T> {
                     ArgWrong,
                     "multigrid needs a grid hierarchy (Ksp::set_hierarchy) or interpolations"
                 ),
+                Source::Aggregation(_) => unreachable!("returned above"),
             };
             ensure!(
                 ps.len() + 1 == levels,
@@ -483,6 +529,10 @@ impl<T: Scalar> Pc<T> for Mg<T> {
         self.null_space = null_space;
     }
 
+    fn set_near_null_space(&mut self, near_null: Option<Arc<NullSpace<T>>>) {
+        self.near_null = near_null;
+    }
+
     #[track_caller]
     fn setup(&mut self, pmat: &CsrMat<T>) -> Result<()> {
         ensure!(
@@ -505,15 +555,60 @@ impl<T: Scalar> Pc<T> for Mg<T> {
         let _e = log_event!("PCSetUp");
         self.state = None;
         let config = self.config;
-        // The null space moved to each level below the finest, coarsest first, by
-        // `restrict_state`: the coarsest borders its LU.
-        let mut moved: Vec<Vec<Vector<T>>> = Vec::new();
-        if let Some(ns) = self.null_space.clone() {
+        if let Some(ns) = &self.null_space {
             ensure!(
                 ns.layout().same(pmat.rows()),
                 Incompatible,
                 "the null space does not have the layout of the matrix"
             );
+        }
+        // Smoothed aggregation builds the interpolations from the matrix, unless the pattern and
+        // the null spaces are those of the last build. Its coarse operators and eigenvalue
+        // estimates come with them.
+        let (mut fresh_ops, mut fresh_emax, mut sa_border) = (None, Vec::new(), None);
+        if let Source::Aggregation(sa) = &mut self.source {
+            ensure!(
+                config.coarse_operators == CoarseOperators::Galerkin,
+                ArgWrong,
+                "smoothed aggregation needs Galerkin coarse operators"
+            );
+            let address =
+                |n: &Option<Arc<NullSpace<T>>>| n.as_ref().map_or(0, |n| Arc::as_ptr(n) as usize);
+            let key = (
+                pmat.rows().clone(),
+                pmat.diag_block().pattern_id(),
+                pmat.offd_block().pattern_id(),
+                address(&self.null_space),
+                address(&self.near_null),
+            );
+            let same = sa.key.as_ref().is_some_and(|k| {
+                Arc::ptr_eq(&k.0, &key.0) && (k.1, k.2, k.3, k.4) == (key.1, key.2, key.3, key.4)
+            });
+            if !same || self.transfers.is_none() {
+                let max = config.levels.map_or(usize::MAX, |l| l as usize);
+                let built = aggregation::build(
+                    pmat,
+                    self.null_space.as_deref(),
+                    self.near_null.as_deref(),
+                    max,
+                )?;
+                let mut t = Vec::with_capacity(built.interpolations.len());
+                for (p, r) in built.interpolations {
+                    t.push((Arc::new(p), Arc::new(r)));
+                }
+                self.transfers = Some((t.len() + 1, t));
+                self.state_transfer = None;
+                sa.key = Some(key);
+                sa.null = built.null;
+                fresh_ops = Some(built.operators);
+                fresh_emax = built.emax;
+            }
+            sa_border = self.null_space.as_ref().map(|_| (false, sa.null.clone()));
+        }
+        // The null space moved to each level below the finest, coarsest first, by
+        // `restrict_state`: the coarsest borders its LU.
+        let mut moved: Vec<Vec<Vector<T>>> = Vec::new();
+        if let Some(ns) = self.null_space.clone().filter(|_| sa_border.is_none()) {
             moved = vec![Vec::new(); self.levels() - 1];
             let mut states = Vec::new();
             for v in ns.vectors() {
@@ -523,17 +618,24 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                 }
             }
         }
-        let border = self.null_space.as_ref().map(|ns| {
-            let coarsest = moved
-                .first()
-                .cloned()
-                .unwrap_or_else(|| ns.vectors().to_vec());
-            (ns.has_constant(), coarsest)
+        let border = sa_border.or_else(|| {
+            self.null_space.as_ref().map(|ns| {
+                let coarsest = moved
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| ns.vectors().to_vec());
+                (ns.has_constant(), coarsest)
+            })
         });
         self.transfers(pmat.rows())?;
         let transfers = &self.transfers.as_ref().expect("set by transfers").1;
         // Operators, coarsest first.
         let ops = match config.coarse_operators {
+            CoarseOperators::Galerkin if fresh_ops.is_some() => {
+                let mut ops = fresh_ops.take().expect("checked");
+                ops.push(pmat.clone());
+                ops
+            }
             CoarseOperators::Galerkin => {
                 let mut ops = vec![pmat.clone()];
                 for (p, r) in transfers.iter().rev() {
@@ -591,7 +693,7 @@ impl<T: Scalar> Pc<T> for Mg<T> {
             };
             spaces.push(space);
         }
-        for ((a, (p, r)), space) in ops.zip(transfers).zip(spaces) {
+        for (k, ((a, (p, r)), space)) in ops.zip(transfers).zip(spaces).enumerate() {
             let smoother = match config.smoother {
                 Smoother::Chebyshev => LevelSmoother::Chebyshev(Chebyshev::new(
                     &a,
@@ -599,6 +701,7 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                     range,
                     config.estimate_steps as usize,
                     space,
+                    fresh_emax.get(k).copied(),
                 )?),
                 Smoother::GaussSeidel => {
                     LevelSmoother::GaussSeidel(GaussSeidel::new(&a)?, config.sweeps as usize)
@@ -628,6 +731,9 @@ impl<T: Scalar> Pc<T> for Mg<T> {
         }
         if let Some(w) = work.last_mut() {
             (w.b, w.x) = (None, None);
+        }
+        if config.view {
+            view(&coarse_op, &levels)?;
         }
         self.state = Some(State {
             layout: pmat.rows().clone(),
@@ -664,6 +770,34 @@ impl<T: Scalar> Pc<T> for Mg<T> {
         }
         Ok(())
     }
+}
+
+/// Prints each level's rows and nonzeros, finest first, and the operator complexity: the
+/// nonzeros of all levels over the finest's. Collective.
+fn view<T: Scalar>(coarse: &CsrMat<T>, levels: &[Level<T>]) -> Result<()> {
+    let comm = coarse.comm();
+    let mut sizes = Vec::with_capacity(levels.len() + 1);
+    for a in levels
+        .iter()
+        .rev()
+        .map(|l| &l.a)
+        .chain(std::iter::once(coarse))
+    {
+        let nnz = comm.all_reduce(a.local_nnz() as u64, oxpetsc_core::ReduceOp::Sum)?;
+        sizes.push((a.rows().global_size(), nnz));
+    }
+    if comm.rank() == 0 {
+        let total: u64 = sizes.iter().map(|s| s.1).sum();
+        println!(
+            "Multigrid: {} levels, operator complexity {:.3}",
+            sizes.len(),
+            total as f64 / sizes[0].1.max(1) as f64
+        );
+        for (k, (rows, nnz)) in sizes.iter().enumerate() {
+            println!("  level {k}: {rows} rows, {nnz} nonzeros");
+        }
+    }
+    Ok(())
 }
 
 /// One cycle on level `l` for `A_l x = b` from `x`, or from zero if `zero`: smooth, correct

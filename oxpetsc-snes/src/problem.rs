@@ -111,6 +111,14 @@ pub trait NonlinearProblem<T: Scalar> {
         None
     }
 
+    /// Vectors the Jacobian nearly annihilates, such as rigid-body modes, or `None` (the
+    /// default), for smoothed aggregation (`-pc_type sa`,
+    /// [`Ksp::set_near_null_space`](oxpetsc_ksp::Ksp::set_near_null_space)). The solver asks
+    /// once for each layout it solves on.
+    fn near_null_space(&self) -> Option<NullSpace<T>> {
+        None
+    }
+
     /// Sets `jacobians` to the Jacobians on the coarse grids of [`NonlinearProblem::hierarchy`],
     /// coarsest first, at `states`, the solution restricted to each grid, for multigrid with
     /// `-mg_coarse_operators rediscretize`. `method` is how the solver computes the fine

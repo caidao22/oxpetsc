@@ -172,6 +172,117 @@ impl Sf {
         self.bcast_begin(roots)?.end(leaves)
     }
 
+    /// Copies `width` consecutive values of each root to its leaves. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `roots` or `leaves` does not hold `width` values per root or leaf.
+    /// - `Comm` if the communication library fails.
+    #[track_caller]
+    pub fn bcast_blocks<T: CommData>(
+        &self,
+        roots: &[T],
+        leaves: &mut [T],
+        width: usize,
+    ) -> Result<()> {
+        ensure!(
+            roots.len() == self.nroots * width && leaves.len() == self.nleaves * width,
+            Incompatible,
+            "{} root and {} leaf values for {} roots and {} leaves of width {width}",
+            roots.len(),
+            leaves.len(),
+            self.nroots,
+            self.nleaves
+        );
+        let _e = log_event!("SFBcastBegin");
+        let sends = self
+            .send_ranks
+            .iter()
+            .enumerate()
+            .map(|(k, &r)| {
+                let ids = &self.send_roots[self.send_offsets[k]..self.send_offsets[k + 1]];
+                let data = ids
+                    .iter()
+                    .flat_map(|&i| roots[i * width..(i + 1) * width].iter().copied())
+                    .collect();
+                (r, data)
+            })
+            .collect();
+        let recvs: Vec<(usize, usize)> = self
+            .recv_specs()
+            .into_iter()
+            .map(|(r, n)| (r, n * width))
+            .collect();
+        let parts = self.comm.exchange(sends, &recvs)?.wait()?;
+        for (k, data) in parts.into_iter().enumerate() {
+            let ids = &self.recv_leaves[self.recv_offsets[k]..self.recv_offsets[k + 1]];
+            for (&leaf, block) in ids.iter().zip(data.chunks_exact(width.max(1))) {
+                leaves[leaf * width..(leaf + 1) * width].copy_from_slice(block);
+            }
+        }
+        Ok(())
+    }
+
+    /// Combines `width` consecutive values of each leaf into its root with `op`, the reverse of
+    /// [`Sf::bcast_blocks`] (PETSc's `PetscSFReduce`). Contributions arrive by process in rank
+    /// order and by leaf in order within a process. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `roots` or `leaves` does not hold `width` values per root or leaf.
+    /// - `Comm` if the communication library fails.
+    #[track_caller]
+    pub fn reduce_blocks<T: CommData>(
+        &self,
+        leaves: &[T],
+        roots: &mut [T],
+        width: usize,
+        op: impl Fn(&mut T, T),
+    ) -> Result<()> {
+        ensure!(
+            roots.len() == self.nroots * width && leaves.len() == self.nleaves * width,
+            Incompatible,
+            "{} root and {} leaf values for {} roots and {} leaves of width {width}",
+            roots.len(),
+            leaves.len(),
+            self.nroots,
+            self.nleaves
+        );
+        let _e = log_event!("SFReduce");
+        let sends = self
+            .recv_ranks
+            .iter()
+            .enumerate()
+            .map(|(k, &r)| {
+                let ids = &self.recv_leaves[self.recv_offsets[k]..self.recv_offsets[k + 1]];
+                let data = ids
+                    .iter()
+                    .flat_map(|&i| leaves[i * width..(i + 1) * width].iter().copied())
+                    .collect();
+                (r, data)
+            })
+            .collect();
+        let recvs: Vec<(usize, usize)> = self
+            .send_ranks
+            .iter()
+            .enumerate()
+            .map(|(k, &r)| (r, (self.send_offsets[k + 1] - self.send_offsets[k]) * width))
+            .collect();
+        let parts = self.comm.exchange(sends, &recvs)?.wait()?;
+        for (k, data) in parts.into_iter().enumerate() {
+            let ids = &self.send_roots[self.send_offsets[k]..self.send_offsets[k + 1]];
+            for (&root, block) in ids.iter().zip(data.chunks_exact(width.max(1))) {
+                for (r, &v) in roots[root * width..(root + 1) * width]
+                    .iter_mut()
+                    .zip(block)
+                {
+                    op(r, v);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The receive counts by process, for `Comm::exchange`.
     fn recv_specs(&self) -> Vec<(usize, usize)> {
         self.recv_ranks
@@ -413,6 +524,19 @@ impl<T: CommData> SfBcast<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serial_blocks() -> Result<()> {
+        let roots = Layout::from_global(&Comm::serial(), 3)?;
+        let sf = Sf::from_global_indices(&roots, &[2, 0, 2])?;
+        let mut leaves = vec![0_u64; 6];
+        sf.bcast_blocks(&[1, 2, 3, 4, 5, 6], &mut leaves, 2)?;
+        assert_eq!(leaves, [5, 6, 1, 2, 5, 6]);
+        let mut sums = vec![0_u64; 6];
+        sf.reduce_blocks(&[1, 1, 2, 2, 3, 3], &mut sums, 2, |r, v| *r += v)?;
+        assert_eq!(sums, [2, 2, 0, 0, 4, 4]);
+        Ok(())
+    }
 
     #[test]
     fn serial_bcast() -> Result<()> {

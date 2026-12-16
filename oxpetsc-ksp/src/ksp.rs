@@ -156,6 +156,7 @@ pub struct Ksp<T: Scalar> {
     pc_key: Option<(u64, u64)>,
     hierarchy: Option<Arc<dyn Hierarchy<T>>>,
     null_space: Option<Arc<NullSpace<T>>>,
+    near_null_space: Option<Arc<NullSpace<T>>>,
     transpose_null_space: Option<Arc<NullSpace<T>>>,
     // b with the transpose null space removed.
     projected: Option<Vector<T>>,
@@ -187,6 +188,7 @@ impl<T: Scalar> Ksp<T> {
             pc_key: None,
             hierarchy: None,
             null_space: None,
+            near_null_space: None,
             transpose_null_space: None,
             projected: None,
             work: Vec::new(),
@@ -335,6 +337,15 @@ impl<T: Scalar> Ksp<T> {
         self
     }
 
+    /// Gives vectors the operator nearly annihilates, such as the rigid-body modes of
+    /// elasticity, or `None`. Smoothed aggregation (`-pc_type sa`) keeps them in its coarse
+    /// spaces; it uses the constants without them. The preconditioner is set up again.
+    pub fn set_near_null_space(&mut self, near_null: Option<NullSpace<T>>) -> &mut Self {
+        self.near_null_space = near_null.map(Arc::new);
+        self.pc_key = None;
+        self
+    }
+
     /// The null space, from [`Ksp::set_null_space`].
     pub fn null_space(&self) -> Option<&NullSpace<T>> {
         self.null_space.as_deref()
@@ -475,13 +486,18 @@ impl<T: Scalar> Ksp<T> {
             "the operator, the preconditioner matrix, b, and x need the same square layout"
         );
         ensure!(
-            [&self.null_space, &self.transpose_null_space]
-                .iter()
-                .all(|n| n.as_ref().is_none_or(|n| n.layout().same(b.layout()))),
+            [
+                &self.null_space,
+                &self.near_null_space,
+                &self.transpose_null_space
+            ]
+            .iter()
+            .all(|n| n.as_ref().is_none_or(|n| n.layout().same(b.layout()))),
             Incompatible,
             "the null space does not have the layout of the operator"
         );
         self.pc.set_null_space(self.null_space.clone());
+        self.pc.set_near_null_space(self.near_null_space.clone());
         match pmat {
             Some(pmat) => {
                 let key = (pmat.id(), pmat.state());

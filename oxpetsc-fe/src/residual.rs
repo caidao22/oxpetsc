@@ -405,6 +405,10 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
         cell::coloring(self.matrix.as_ref()?)
     }
 
+    fn near_null_space(&self) -> Option<oxpetsc_ksp::NullSpace<T>> {
+        self.space.near_null_space().ok()
+    }
+
     fn product(&self, u: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         let _e = log_event!("MatMultAD");
         let mut local = self.local.borrow_mut();

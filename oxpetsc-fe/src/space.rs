@@ -4,6 +4,7 @@ use crate::Quadrature;
 use crate::element::{Tabulation, local_edges};
 use oxpetsc_core::{GlobalIndex, LocalIndex, Result, Scalar, bail, ensure};
 use oxpetsc_dm::Mesh;
+use oxpetsc_ksp::NullSpace;
 use oxpetsc_vec::{Layout, Sf, Vector};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -611,6 +612,59 @@ impl<'m> Space<'m> {
     pub fn node_position(&self, n: usize) -> &[f64] {
         let d = self.dim();
         &self.node_coords[n * d..(n + 1) * d]
+    }
+
+    /// The near-null space for smoothed aggregation: the rigid-body modes (translations and
+    /// rotations at the nodes) when the components are as many as the dimensions, as for
+    /// elasticity, else the constants of each component. Constrained values are left out.
+    /// Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `ArgWrong` if the modes are linearly dependent on the free values, as when a component
+    ///   is constrained everywhere.
+    /// - `Comm` if the communication library fails.
+    pub fn near_null_space<T: Scalar>(&self) -> Result<NullSpace<T>> {
+        let (nc, dim) = (self.components, self.dim());
+        let rigid = nc == dim && dim >= 2;
+        let modes = if rigid { dim * (dim + 1) / 2 } else { nc };
+        let n = self.owned_free;
+        let mut values = vec![vec![T::zero(); n]; modes];
+        let owned = 0..n as i64;
+        for node in 0..self.num_nodes() {
+            let x = self.node_position(node);
+            for k in 0..nc {
+                let slot = self.slots[node * nc + k];
+                if !owned.contains(&slot) {
+                    continue;
+                }
+                let i = slot as usize;
+                values[k][i] = T::one();
+                if rigid {
+                    // Rotations in the planes (0, 1), then (1, 2) and (2, 0) in 3-D.
+                    let rotations: &[(usize, usize)] = if dim == 2 {
+                        &[(0, 1)]
+                    } else {
+                        &[(0, 1), (1, 2), (2, 0)]
+                    };
+                    for (r, &(a, b)) in rotations.iter().enumerate() {
+                        let v = if k == a {
+                            -x[b]
+                        } else if k == b {
+                            x[a]
+                        } else {
+                            0.0
+                        };
+                        values[dim + r][i] = T::from_f64(v);
+                    }
+                }
+            }
+        }
+        let vectors = values
+            .into_iter()
+            .map(|v| Vector::from_vec(&self.layout, v))
+            .collect::<Result<_>>()?;
+        NullSpace::new(&self.layout, false, vectors)
     }
 
     /// The names of the constrained groups, in the order given, with [`BOUNDARY`] for the whole

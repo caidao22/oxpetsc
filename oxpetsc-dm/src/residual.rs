@@ -127,6 +127,22 @@ impl<T: RealScalar, F: PointFunction<D>, const D: usize> NonlinearProblem<T>
         Some(self.da.coloring())
     }
 
+    /// The constants of each component.
+    fn near_null_space(&self) -> Option<oxpetsc_ksp::NullSpace<T>> {
+        let layout = self.da.layout();
+        let dof = self.da.dof();
+        let vectors = (0..dof)
+            .map(|c| {
+                let values = (0..layout.local_size())
+                    .map(|i| if i % dof == c { T::one() } else { T::zero() })
+                    .collect();
+                Vector::from_vec(layout, values)
+            })
+            .collect::<Result<Vec<_>>>()
+            .ok()?;
+        oxpetsc_ksp::NullSpace::new(layout, false, vectors).ok()
+    }
+
     fn product(&self, x: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         let da = self.da;
         self.product

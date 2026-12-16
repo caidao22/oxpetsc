@@ -3,8 +3,9 @@
 //! converges in a few iterations from a grid hierarchy or from explicit interpolations, with
 //! Gauss-Seidel, and with rediscretized coarse operators. Newton with rediscretized coarse
 //! Jacobians, by AD or finite differences, agrees with Galerkin ones. Singular Neumann problems
-//! converge with their null space, given to the linear solver or by the nonlinear problem. Run it
-//! with any number of processes.
+//! converge with their null space, given to the linear solver or by the nonlinear problem.
+//! Smoothed aggregation solves in the same iterations on any number of processes as on one, and
+//! uses a near-null space for systems. Run it with any number of processes.
 
 use oxpetsc::mg::{CoarseOperators, Config, Cycle, Smoother};
 use oxpetsc::{
@@ -173,6 +174,66 @@ impl NonlinearProblem<f64> for Singular {
     fn null_space(&self) -> Option<NullSpace<f64>> {
         Some(NullSpace::constant(self.a.rows()))
     }
+}
+
+/// The five-point Laplacian on an `m` by `m` grid numbered row by row, so its numbering does not
+/// depend on the processes; `dof` copies interleaved, uncoupled or, with `coupled`, its
+/// Kronecker product with `[2 -1; -1 2]`; Dirichlet rows held to the diagonal on the
+/// boundary, symmetrically.
+fn grid_laplacian(comm: &oxpetsc::Comm, m: i64, dof: i64, coupled: bool) -> Result<CsrMat<f64>> {
+    // Whole points on each process, as grids and meshes have.
+    let points = Layout::from_global(comm, m * m)?;
+    let layout = Layout::from_local(comm, points.local_size() * dof as usize)?;
+    let mut b = MatBuilder::<f64>::square(&layout);
+    let boundary = |i: i64, j: i64| i == 0 || j == 0 || i == m - 1 || j == m - 1;
+    let comps = |c: i64| {
+        (0..dof).filter_map(move |d| match (coupled, c == d) {
+            (_, true) => Some((d, if coupled { 2.0 } else { 1.0 })),
+            (true, false) => Some((d, -1.0)),
+            (false, false) => None,
+        })
+    };
+    for row in layout.start()..layout.end() {
+        let (point, c) = (row / dof, row % dof);
+        let (i, j) = (point % m, point / m);
+        for (d, k) in comps(c) {
+            b.add(row, point * dof + d, 4.0 * k)?;
+        }
+        if boundary(i, j) {
+            continue;
+        }
+        for (p, q) in [(i - 1, j), (i + 1, j), (i, j - 1), (i, j + 1)] {
+            if !boundary(p, q) {
+                for (d, k) in comps(c) {
+                    b.add(row, (q * m + p) * dof + d, -k)?;
+                }
+            }
+        }
+    }
+    b.assemble()
+}
+
+/// Solves `A x = A u` with CG and smoothed aggregation; returns the iterations and the final
+/// residual norm.
+fn solve_sa(a: &CsrMat<f64>, near: Option<NullSpace<f64>>) -> Result<(usize, f64)> {
+    let options = Options::new();
+    options.parse_str("-ksp_type cg -ksp_rtol 1e-10 -pc_type sa");
+    let mut ksp = Ksp::<f64>::new(a.comm());
+    ksp.set_from_options(&options)?;
+    ksp.set_near_null_space(near);
+    let u = indexed(a.rows(), |r| (0.01 * r).cos());
+    let mut b = Vector::new(a.rows());
+    a.mult(&u, &mut b)?;
+    let mut x = Vector::new(a.rows());
+    let info = ksp.solve(a, &b, &mut x)?;
+    ensure!(info.reason.converged(), NotConverged, "{:?}", info.reason);
+    let err = rel_diff(&x, &u)?;
+    ensure!(
+        err < 1e-6,
+        NotConverged,
+        "smoothed aggregation: error {err:e}"
+    );
+    Ok((info.iterations, info.residual_norm))
 }
 
 /// The Bratu problem `-lap(u) = exp(u)` scaled by the cell area, zero on the boundary, with
@@ -380,11 +441,11 @@ fn main() -> Result<()> {
         .set_rtol(1e-10)?
         .set_pc(Box::new(mg))
         .set_null_space(Some(NullSpace::constant(da.layout())));
-    let its = solve_singular(&mut ksp, &a, 0.0)?;
+    let its_re = solve_singular(&mut ksp, &a, 0.0)?;
     ensure!(
-        its <= 16,
+        its_re <= 16,
         NotConverged,
-        "Neumann rediscretized: {its} iterations"
+        "Neumann rediscretized: {its_re} iterations"
     );
     // Newton takes the null space from the problem.
     let mut b = Vector::new(a.rows());
@@ -407,9 +468,72 @@ fn main() -> Result<()> {
         info.reason
     );
 
+    // Smoothed aggregation: the same hierarchy on these processes as on one, so the same
+    // iterations and residual to roundoff.
+    let a = grid_laplacian(comm, 80, 1, false)?;
+    let (its_sa, res) = solve_sa(&a, None)?;
+    let serial = grid_laplacian(&oxpetsc::Comm::serial(), 80, 1, false)?;
+    let (its_one, res_one) = solve_sa(&serial, None)?;
+    ensure!(
+        its_sa == its_one && (res - res_one).abs() <= 1e-6 * res_one,
+        NotConverged,
+        "smoothed aggregation: {its_sa} iterations, residual {res:e}; on one process \
+         {its_one}, {res_one:e}"
+    );
+    ensure!(
+        its_sa <= 15,
+        NotConverged,
+        "smoothed aggregation: {its_sa} iterations"
+    );
+    // Two uncoupled components: the constants of each as the near-null space keep the
+    // iterations of one.
+    let a2 = grid_laplacian(comm, 80, 2, false)?;
+    let components = (0..2)
+        .map(|c| indexed(a2.rows(), |r| if r as i64 % 2 == c { 1.0 } else { 0.0 }))
+        .collect();
+    let near = NullSpace::new(a2.rows(), false, components)?;
+    let (its2, _) = solve_sa(&a2, Some(near))?;
+    ensure!(
+        its2 <= its_sa + 1,
+        NotConverged,
+        "two components: {its2} iterations, one: {its_sa}"
+    );
+    // Coupled components: each aggregate's basis has two columns with equal norms, which must
+    // not turn with roundoff, so the hierarchy is again the one on one process. Point Jacobi
+    // smooths the coupled pairs poorly, so it takes about twice the iterations of one.
+    let coupled = |comm: &oxpetsc::Comm| -> Result<(usize, f64)> {
+        let a = grid_laplacian(comm, 80, 2, true)?;
+        let components = (0..2)
+            .map(|c| indexed(a.rows(), |r| if r as i64 % 2 == c { 1.0 } else { 0.0 }))
+            .collect();
+        solve_sa(&a, Some(NullSpace::new(a.rows(), false, components)?))
+    };
+    let ((its_c, res_c), (its_c1, res_c1)) = (coupled(comm)?, coupled(&oxpetsc::Comm::serial())?);
+    ensure!(
+        its_c == its_c1 && (res_c - res_c1).abs() <= 1e-6 * res_c1 && its_c <= 25,
+        NotConverged,
+        "coupled components: {its_c} iterations, residual {res_c:e}; on one process \
+         {its_c1}, {res_c1:e}"
+    );
+    // A Neumann problem: the null space joins the near-null space and borders the coarse LU.
+    let mut ksp = Ksp::<f64>::new(comm);
+    let options = Options::new();
+    options.parse_str("-ksp_type cg -ksp_rtol 1e-10 -pc_type sa");
+    ksp.set_from_options(&options)?;
+    ksp.set_null_space(Some(NullSpace::constant(da.layout())));
+    let its_neu = solve_singular(&mut ksp, &neumann(&da)?, 0.5)?;
+    ensure!(
+        its_neu <= 15,
+        NotConverged,
+        "Neumann with sa: {its_neu} iterations"
+    );
+
+    // Da numbers points by process, so its_neu may change with the process count; it is not
+    // printed.
     if comm.rank() == 0 {
         println!(
-            "mg-check: ok on {} processes, iterations {its} {its_w}",
+            "mg-check: ok on {} processes, iterations {its} {its_w}, smoothed aggregation \
+             {its_sa} {its2} {its_c}",
             comm.size()
         );
     }

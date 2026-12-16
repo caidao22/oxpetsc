@@ -192,7 +192,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
 | M3 | time integrators with discrete adjoints (decision 10); models for SNES and TS (decision 11) | `ex20adj`, then `ex5adj`, match C PETSc's gradients |
 | M4 | sparse direct solvers through faer (done); unstructured simplicial meshes from Gmsh, P1 and P2 Lagrange, models at quadrature points (decision 12) | `-pc_type lu` and `cholesky` match C PETSc; SNES ex12, ex17, and TS ex45 match C PETSc on DMPlex |
-| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid, null spaces (done), smoothed aggregation (decision 14); TAO; quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); the rest to be planned |
+| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid, null spaces (done), smoothed aggregation (done; decisions 14 and 17); TAO; quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
 
@@ -506,9 +506,10 @@ G1 and G2 come before M3.
   0.29. Solves on one process take 0.86 to 1.14 of C's time (1.12 to 1.14 only on the cube's
   P1 solves of 0.03 to 0.2 seconds). C's elasticity products use inodes (rows in pairs), 9
   percent faster than without; oxpetsc's take 1.03 of C's without inodes, so ex17's P2 square
-  solve takes 1.12. The C build has neither ParMETIS nor PT-Scotch, so DMPlex uses its
-  `simple` partitioner on the file's cell order, and C's solves do not scale on 2 and 4
-  processes; parallel solve times are not compared.
+  solve takes 1.12. `arch-leapfrog-double-opt` has neither ParMETIS nor PT-Scotch, so DMPlex
+  uses its `simple` partitioner on the file's cell order and C's solves do not scale there.
+  Against `arch-leapfrog-cuda-opt` (ParMETIS, also `-O3` with the same BLAS), CG with Jacobi
+  on 2 and 4 processes takes 0.83 to 1.16 of C's time (ex12, ex17).
 
 ### M5 results
 
@@ -583,6 +584,32 @@ G1 and G2 come before M3.
   pivots. ex29 with `-bc_type neumann` matches PCMG in 72 more configurations (252): residual
   histories to 12 digits, Galerkin and rediscretized. ex78 gives the linear solver its constant
   null space, as C does.
+- Smoothed aggregation (decision 17, `-pc_type sa`). Nodes are runs of rows with the same
+  columns; strength is `|A_IJ| / sqrt(|A_II| |A_JJ|)` on node blocks, symmetrized. Roots form a
+  distance-2 maximal independent set by a hash of the global node number, each takes its strong
+  neighbors, and the rest join their strongest aggregated neighbor (strengths within 1e-8 tie,
+  so roundoff from summation order does not move nodes); nodes with only weak couplings join
+  last, so only uncoupled rows stay out. The near-null space (the null space's vectors first,
+  then the near-null vectors or the constants) is orthonormalized on each aggregate by a
+  Cholesky factorization of its Gram matrix in column order, twice, skipping columns the
+  aggregate does not span; unlike an eigendecomposition it changes continuously with the
+  basis, so roundoff does not rotate the coarse basis; one Jacobi step with `4 / (3 emax)` smooths the
+  interpolation, and its eigenvalue estimate serves Chebyshev too. The threshold starts at 0.08,
+  halves per level, and falls when aggregates average fewer than two nodes or none form; levels stop at 1000
+  rows; a coarse level with fewer than 1000 rows per process moves to every `size / active`th
+  process by a layout change `P Q`. On a matrix whose numbering does not change, the hierarchy
+  is the same on 1, 2, 3, and 4 processes (mg-check); `Da` and distributed meshes number their
+  points by process, so there the iterations vary slightly with the process count.
+- Against GAMG's defaults (`scripts/bench.py ex12|ex17` with `arch-leapfrog-cuda-opt` for
+  ParMETIS, CG to 1e-8) on 1, 2, and 4 processes, SA takes 0.52 to 0.78 of GAMG's iterations
+  on P2 and within one on P1. Its solves take 0.47 to 1.16 of GAMG's time (1.50 on the cube's
+  0.02-second P1 solve on 4 processes), and setup 0.60 to 1.26, except 3-D P2 elasticity at
+  1.74, 2.41, and 2.67. There GAMG squares the graph on the first level and coarsens about
+  three times as hard (17016 coarse rows against 54012, operator complexity 1.13 against
+  1.78), so its Galerkin product does 0.22 of SA's flops, at half SA's rate (0.46 of the
+  time). On later Newton steps GAMG reuses the product's symbolic phase (`MAT_REUSE_MATRIX`);
+  oxpetsc's product has no such phase yet. SA's iterations stay within one on 1, 2, and 4
+  processes.
 
 ## 14. Decisions
 
@@ -756,6 +783,16 @@ G1 and G2 come before M3.
     alternative was coarse operators from the `Hierarchy`, which has no state and so works
     only for linear problems. TS stage solves do not rediscretize yet, since the stage's
     shifted vector must move to the coarse grids too.
+17. **Decided: smoothed aggregation without settings to tune** (2026-12-15). oxpetsc's own
+    smoothed aggregation, not a copy of GAMG: GAMG's threshold, aggressive-coarsening, square
+    graph, eigenvalue-estimate, process-limit, and reuse options are decisions the solver
+    makes itself, from a coarsening target, fixed safe choices, and the matrix's pattern.
+    Root priorities hash the global node number, so the hierarchy does not depend on how rows
+    are divided among processes, and that independence is the main correctness test in place
+    of matching C digit for digit; GAMG and BoomerAMG are the benchmarks. The levels are
+    `Mg`'s, with interpolations from the matrix, and the near-null space comes like the null
+    space (decision 16). The alternatives were matching GAMG exactly, which inherits its
+    tuning surface and random shuffle, and matching it on one process only.
 16. **Decided: null spaces belong to the solver and the problem, not the matrix** (2026-12-14).
     `Ksp::set_null_space` and `set_transpose_null_space` take a `NullSpace`;
     `NonlinearProblem::null_space` gives one to SNES; `Pc::set_null_space` (ignored by default)

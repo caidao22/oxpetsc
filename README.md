@@ -20,7 +20,7 @@ configuration.
 > [!NOTE]
 > oxpetsc is young research software. It covers linear and nonlinear solvers and time
 > integrators with discrete adjoints on structured grids and on unstructured meshes with finite
-> elements; multigrid is not done, and the API will change.
+> elements, with geometric multigrid and smoothed aggregation; the API will change.
 
 ## What you get over C PETSc
 
@@ -113,6 +113,10 @@ this figure from its logs.
   applications 0.98 to 1.03; whole ex2 runs take 0.65 to 0.95.
 - With geometric multigrid (ex29), whole runs take 0.67 to 0.91 of C's time, preconditioner
   setup 0.57 to 1.16, and applications 0.82 to 1.17.
+- Smoothed aggregation (`-pc_type sa`) has no settings to tune. Against GAMG's defaults on
+  ex12 and ex17 (1, 2, and 4 processes), it takes 0.52 to 0.78 of GAMG's iterations on P2,
+  solves in 0.47 to 1.16 of GAMG's time, and sets up in 0.60 to 1.26 (1.74 to 2.67 on 3-D P2
+  elasticity, whose first coarse level is three times GAMG's).
 - Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. Matrix products have no
   inodes, so elasticity solves take up to 1.12 times C's time. On the CPU, VecNorm and
   VecMDot are up to 1.3 times slower than OpenBLAS.
@@ -264,7 +268,7 @@ shift with unrelated code changes. A program that uses oxpetsc can set the same 
 | `oxpetsc-core` | communicators, options, errors, logging, scalars and dual numbers, devices |
 | `oxpetsc-vec` | layouts, distributed vectors, star forests, CUDA vectors |
 | `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
-| `oxpetsc-ksp` | Krylov solvers, preconditioners, sparse direct solvers through faer, geometric multigrid, hypre's BoomerAMG |
+| `oxpetsc-ksp` | Krylov solvers, preconditioners, sparse direct solvers through faer, geometric multigrid, smoothed aggregation, hypre's BoomerAMG |
 | `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation, unstructured meshes from Gmsh and their distribution |
 | `oxpetsc-snes` | Newton's method and line searches, the `NonlinearProblem` trait |
 | `oxpetsc-ts` | time integrators, models, discrete adjoints, checkpoints |

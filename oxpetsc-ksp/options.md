@@ -19,9 +19,9 @@ Preconditioner (PC):
 
 | Option | Values | Default | Description |
 | --- | --- | --- | --- |
-| `-pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky\|boomeramg\|mg)` | `ilu on one process, bjacobi on more` | preconditioner |
+| `-pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky\|boomeramg\|mg\|sa)` | `ilu on one process, bjacobi on more` | preconditioner |
 | `-pc_precision` | `(same\|single)` | `same` | precision of the preconditioner inside the solve |
-| `-sub_pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky\|boomeramg\|mg)` | `ilu` | block preconditioner of bjacobi |
+| `-sub_pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky\|boomeramg\|mg\|sa)` | `ilu` | block preconditioner of bjacobi |
 | `-sub_pc_precision` | `(same\|single)` | `the -pc_precision value` | precision of the block preconditioner |
 
 BoomerAMG:
@@ -65,3 +65,4 @@ Multigrid (MG):
 | `-mg_chebyshev_min` | `real` | `0.1` | lower end of the Chebyshev interval, relative to the largest eigenvalue |
 | `-mg_chebyshev_max` | `real` | `1.1` | upper end of the Chebyshev interval, relative to the largest eigenvalue |
 | `-mg_estimate_steps` | `int` | `10` | GMRES iterations that estimate the largest eigenvalue |
+| `-mg_view` | `bool` | `false` | print the levels and the operator complexity after setup |

@@ -32,6 +32,7 @@ C_OPTS = os.environ.get("C_OPTS", "").split()
 GPU = os.environ.get("GPU") == "1"
 HYPRE = os.environ.get("HYPRE") == "1"
 PROCS = [int(p) for p in os.environ.get("PROCS", "1" if GPU else "1 2 4").split()]
+CONFIGS = os.environ.get("CONFIGS", "").split()  # only these configurations, if given
 GPU_TIME = ["-log_view_gpu_time"] if os.environ.get("GPU_TIME") == "1" else []
 # hypre's BoomerAMG defaults, which oxpetsc keeps, in PCHYPRE's options.
 HYPRE_DEFAULTS = ("-pc_type hypre -pc_hypre_boomeramg_coarsen_type HMIS "
@@ -123,16 +124,20 @@ EXAMPLES = {
     "ex12": {
         "source": "src/snes/tutorials/ex12.c",
         "c_opts": "-dm_plex_boundary_label marker -quiet",
-        "events": ["SNESSolve", "SNESFunctionEval", "SNESJacobianEval", "KSPSolve"],
-        "configs": [("cg+jacobi", "-ksp_type cg -pc_type jacobi -ksp_rtol 1e-8")],
+        "events": ["SNESSolve", "SNESFunctionEval", "SNESJacobianEval", "KSPSolve", "PCSetUp"],
+        "configs": [("cg+jacobi", "-ksp_type cg -pc_type jacobi -ksp_rtol 1e-8"),
+                    ("cg+sa", "-ksp_type cg -pc_type sa -ksp_rtol 1e-8",
+                     "-ksp_type cg -pc_type gamg -ksp_rtol 1e-8")],
         "grids": "petscspace_degree",
         "iterations": r"iterations (\d+)",
     },
     "ex17": {
         "source": "src/snes/tutorials/ex17.c",
         "c_opts": "-dm_plex_boundary_label marker",
-        "events": ["SNESSolve", "SNESFunctionEval", "SNESJacobianEval", "KSPSolve"],
-        "configs": [("elas+cg", "-sol_type elas_quad -ksp_type cg -pc_type jacobi -ksp_rtol 1e-8")],
+        "events": ["SNESSolve", "SNESFunctionEval", "SNESJacobianEval", "KSPSolve", "PCSetUp"],
+        "configs": [("elas+cg", "-sol_type elas_quad -ksp_type cg -pc_type jacobi -ksp_rtol 1e-8"),
+                    ("elas+sa", "-sol_type elas_quad -ksp_type cg -pc_type sa -ksp_rtol 1e-8",
+                     "-sol_type elas_quad -ksp_type cg -pc_type gamg -ksp_rtol 1e-8")],
         "grids": "displacement_petscspace_degree",
         "iterations": r"iterations (\d+)",
     },
@@ -259,6 +264,8 @@ def main():
     configs, grids = (ex["gpu_configs"], ex["gpu_grids"]) if GPU else (ex["configs"], ex["grids"])
     if HYPRE:
         configs, grids = ex["hypre_configs"], ex["hypre_grids"]
+    if CONFIGS:
+        configs = [c for c in configs if c[0] in CONFIGS]
     c_opts = ex.get("c_opts", "").split()
     fe_opts = [] if isinstance(grids, list) else ["-ksp_converged_reason"]
     c_gpu = ["-vec_type", "cuda", "-mat_type", "aijcusparse", *GPU_TIME] if GPU else []

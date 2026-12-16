@@ -44,6 +44,13 @@ pub trait Pc<T: Scalar>: Send + Sync {
     fn set_null_space(&mut self, null_space: Option<Arc<crate::NullSpace<T>>>) {
         let _ = null_space;
     }
+    /// Takes the near-null space of the operator, or `None`, for the next setup: vectors that
+    /// the operator nearly annihilates, such as rigid-body modes, which smoothed aggregation
+    /// keeps in its coarse spaces. [`Ksp`](crate::Ksp) passes its own before each setup.
+    /// Ignored by default.
+    fn set_near_null_space(&mut self, near_null: Option<Arc<crate::NullSpace<T>>>) {
+        let _ = near_null;
+    }
 }
 
 /// A preconditioner for a sequential matrix: the diagonal block a process owns.
@@ -118,6 +125,9 @@ pub enum PcType {
     BoomerAmg,
     /// Native multigrid on a grid hierarchy ([`Ksp::set_hierarchy`](crate::Ksp::set_hierarchy)).
     Mg,
+    /// Smoothed aggregation: native multigrid with levels built from the matrix, fitting the
+    /// near-null space ([`Ksp::set_near_null_space`](crate::Ksp::set_near_null_space)).
+    Sa,
 }
 
 oxpetsc_core::option_choices!(PcType {
@@ -129,6 +139,7 @@ oxpetsc_core::option_choices!(PcType {
     "cholesky" => PcType::Cholesky,
     "boomeramg" => PcType::BoomerAmg,
     "mg" => PcType::Mg,
+    "sa" => PcType::Sa,
 });
 
 /// The precision a local preconditioner stores and applies its data in.
@@ -196,7 +207,9 @@ impl PcConfig {
             Some(PcType::BoomerAmg) => {
                 config.amg = Some(crate::boomeramg::Config::default().read(opts)?);
             }
-            Some(PcType::Mg) => config.mg = Some(crate::mg::Config::default().read(opts)?),
+            Some(PcType::Mg | PcType::Sa) => {
+                config.mg = Some(crate::mg::Config::default().read(opts)?);
+            }
             _ => {}
         }
         Ok(config)
@@ -218,6 +231,11 @@ impl PcConfig {
                 if let Some(h) = hierarchy {
                     mg.set_hierarchy(h.clone());
                 }
+                return Ok(Built::Mg(Box::new(mg)));
+            }
+            PcType::Sa => {
+                let mut mg = crate::Mg::new(self.mg.unwrap_or_default());
+                mg.set_aggregation();
                 return Ok(Built::Mg(Box::new(mg)));
             }
             #[cfg(feature = "hypre")]
@@ -309,6 +327,7 @@ fn local<T: Scalar>(ty: PcType) -> Result<Box<dyn LocalPc<T>>> {
             "pc_type boomeramg needs oxpetsc built with the hypre feature"
         ),
         PcType::Mg => bail!(Unsupported, "mg is not a block preconditioner"),
+        PcType::Sa => bail!(Unsupported, "sa is not a block preconditioner"),
     })
 }
 

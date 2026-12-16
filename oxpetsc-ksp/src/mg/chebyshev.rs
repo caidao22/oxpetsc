@@ -28,44 +28,66 @@ pub(crate) struct Chebyshev<T: Scalar> {
     null_space: Option<Arc<NullSpace<T>>>,
 }
 
+/// Jacobi on `a`, for one process's diagonal block.
+pub(crate) fn jacobi<T: Scalar>(a: &CsrMat<T>) -> Result<BlockPc<T>> {
+    let mut jacobi = BlockPc::new(Box::new(Jacobi::new()));
+    jacobi.setup(a)?;
+    Ok(jacobi)
+}
+
+/// The largest eigenvalue of `jacobi` times `a`, estimated by `steps` GMRES iterations from the
+/// noisy right-hand side, without the null space if one is given. Collective.
+pub(crate) fn estimate<T: Scalar>(
+    a: &CsrMat<T>,
+    jacobi: &BlockPc<T>,
+    steps: usize,
+    null_space: Option<&NullSpace<T>>,
+) -> Result<f64> {
+    let layout = a.rows();
+    let start = layout.start();
+    let values = (0..layout.local_size())
+        .map(|i| T::from_f64(noisy(start + i as GlobalIndex)))
+        .collect();
+    let mut b = Vector::from_vec(layout, values)?;
+    if let Some(ns) = null_space {
+        ns.remove(&mut b)?;
+    }
+    let mut x = Vector::new(layout);
+    let mut ctx = Context::new(a, jacobi, steps, 1e-12);
+    ctx.null_space = null_space;
+    let (_, n, h) = gmres::solve_hessenberg(&mut ctx, &mut Vec::new(), 30, &b, &mut x)?;
+    if n == 0 {
+        bail!(
+            ArgWrong,
+            "the eigenvalue estimate for Chebyshev took no iterations"
+        );
+    }
+    let h: Vec<f64> = h.iter().map(|v| v.re().to_f64()).collect();
+    Ok(hessenberg_eigenvalues(n, &h)?
+        .iter()
+        .map(|e| e.0)
+        .fold(f64::MIN, f64::max))
+}
+
 impl<T: Scalar> Chebyshev<T> {
     /// Sets up Jacobi on `a` and estimates the eigenvalues of the Jacobi-preconditioned `a` with
-    /// `steps` GMRES iterations from the noisy right-hand side. The interval is `range` times
-    /// the largest estimate. A null space is removed from the right-hand side and from each
-    /// Jacobi application, here and in the smoothing, as PETSc's level solvers do. Collective.
+    /// `steps` GMRES iterations from the noisy right-hand side, unless `emax` gives the largest.
+    /// The interval is `range` times the largest. A null space is removed from the right-hand
+    /// side and from each Jacobi application, here and in the smoothing, as PETSc's level
+    /// solvers do. Collective.
     pub fn new(
         a: &CsrMat<T>,
         sweeps: usize,
         range: (f64, f64),
         steps: usize,
         null_space: Option<Arc<NullSpace<T>>>,
+        emax: Option<f64>,
     ) -> Result<Self> {
-        let mut jacobi = BlockPc::new(Box::new(Jacobi::new()));
-        jacobi.setup(a)?;
-        let layout = a.rows();
-        let start = layout.start();
-        let values = (0..layout.local_size())
-            .map(|i| T::from_f64(noisy(start + i as GlobalIndex)))
-            .collect();
-        let mut b = Vector::from_vec(layout, values)?;
-        if let Some(ns) = &null_space {
-            ns.remove(&mut b)?;
-        }
-        let mut x = Vector::new(layout);
-        let mut ctx = Context::new(a, &jacobi, steps, 1e-12);
-        ctx.null_space = null_space.as_deref();
-        let (_, n, h) = gmres::solve_hessenberg(&mut ctx, &mut Vec::new(), 30, &b, &mut x)?;
-        if n == 0 {
-            bail!(
-                ArgWrong,
-                "the eigenvalue estimate for Chebyshev took no iterations"
-            );
-        }
-        let h: Vec<f64> = h.iter().map(|v| v.re().to_f64()).collect();
-        let emax = hessenberg_eigenvalues(n, &h)?
-            .iter()
-            .map(|e| e.0)
-            .fold(f64::MIN, f64::max);
+        let jacobi = jacobi(a)?;
+        let emax = match emax {
+            Some(e) => e,
+            None => estimate(a, &jacobi, steps, null_space.as_deref())?,
+        };
         Ok(Chebyshev {
             jacobi,
             emin: range.0 * emax,
