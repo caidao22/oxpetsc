@@ -12,6 +12,10 @@ With -pc_type mg, C also gets the settings oxpetsc's multigrid defaults to: Gale
 operators and Jacobi inside Chebyshev (PCMG's defaults are rediscretization and SOR); options
 for C only come after them. oxpetsc's Gauss-Seidel is PETSc's point SOR, which C uses only
 without inodes (-mat_no_inode): with them, rows that share columns get block Gauss-Seidel.
+With GPU=1, both run on the GPU (C with -dm_vec_type cuda -dm_mat_type aijcusparse, oxpetsc with
+-device cuda), without Gauss-Seidel, which runs on the host; PETSC_ARCH must have CUDA. The
+oxpetsc example is then built in target/gpu, so that builds without the feature leave it alone.
+PROCS (for example "1 2") selects process counts.
 """
 
 import os
@@ -21,6 +25,7 @@ import sys
 from pathlib import Path
 
 RTOL = float(os.environ.get("RTOL", "1e-6"))
+GPU = os.environ.get("GPU") == "1"
 KSP_RTOL = 1e-10
 MONITOR = "-ksp_monitor -ksp_converged_reason"
 MG_C = "-pc_mg_galerkin pmat -mg_levels_pc_type jacobi"
@@ -89,6 +94,8 @@ def parse(out):
 def main():
     example = sys.argv[1] if len(sys.argv) > 1 else "ex29"
     configs, grids, procs = EXAMPLES[example]
+    if os.environ.get("PROCS"):
+        procs = [int(p) for p in os.environ["PROCS"].split()]
     petsc_dir, arch = os.environ["PETSC_DIR"], os.environ["PETSC_ARCH"]
     root = Path(__file__).resolve().parent.parent
     out = root / "target" / "petsc-ref"
@@ -102,8 +109,14 @@ def main():
          f"{petsc_dir}/src/ksp/ksp/tutorials/{example}.c", "-o", str(out / example),
          f"-L{prefix}/lib", f"-Wl,-rpath,{prefix}/lib", "-lpetsc", "-lm"],
         check=True)
-    subprocess.run(["cargo", "build", "-q", "--example", example], cwd=root, check=True)
-    ox = root / "target" / "debug" / "examples" / example
+    target = root / "target" / ("gpu" if GPU else "")
+    features = ["--features", "oxpetsc/cuda"] if GPU else []
+    subprocess.run(["cargo", "build", "-q", "--example", example, "--target-dir", str(target),
+                    *features], cwd=root, check=True)
+    if GPU:
+        configs = [c for c in configs if "gauss-seidel" not in c]
+    c_gpu, ox_gpu = ("-dm_vec_type cuda -dm_mat_type aijcusparse", "-device cuda") if GPU else ("", "")
+    ox = target / "debug" / "examples" / example
 
     def run(program, np, options):
         cmd = [mpiexec, "-n", str(np), str(program)] + options.split()
@@ -120,8 +133,8 @@ def main():
                 if "-pc_type mg" in common:
                     c_only = MG_C + " " + c_only
                 options = f"{grid} {common} {MONITOR}"
-                c_norms, c_lines = parse(run(out / example, np, f"{options} {c_only}"))
-                o_norms, o_lines = parse(run(ox, np, f"{options} {ox_only}"))
+                c_norms, c_lines = parse(run(out / example, np, f"{options} {c_only} {c_gpu}"))
+                o_norms, o_lines = parse(run(ox, np, f"{options} {ox_only} {ox_gpu}"))
                 ok = c_lines == o_lines and len(c_norms) == len(o_norms) and bool(c_norms)
                 worst = 0.0
                 if ok:

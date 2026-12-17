@@ -16,6 +16,20 @@ struct RemoteRows<T> {
     asked: Vec<Vec<GlobalIndex>>,
     // The ranks this process asks, with the number of entries each sends.
     sizes: Vec<(usize, usize)>,
+    // The number of entries sent to each asking rank.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    sent: Vec<usize>,
+    // The asked rows in CUDA memory, for matrices whose blocks are there alone.
+    #[cfg(feature = "cuda")]
+    gather: Option<crate::cuda::RowGather>,
+}
+
+/// The device of `comm` if `T` has CUDA kernels there.
+#[cfg(feature = "cuda")]
+fn device_of<T: Scalar>(comm: &oxpetsc_core::Comm) -> Option<&Arc<oxpetsc_core::cuda::Cuda>> {
+    comm.device()
+        .cuda()
+        .filter(|_| oxpetsc_vec::cuda::suffix::<T>().is_some())
 }
 
 impl<T: Scalar> RemoteRows<T> {
@@ -46,23 +60,62 @@ impl<T: Scalar> RemoteRows<T> {
 
         // Each asked row goes back as its length, its global columns, and its values.
         let (rstart, cstart) = (layout.start(), b.cols().start());
-        let (bd, bo, bg) = (b.diag_block(), b.offd_block(), b.garray());
+        let bg = b.garray();
         let (mut lens, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
-        for (&(r, _), ids) in asks.iter().zip(&asked) {
-            let (mut l, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
-            for &id in ids {
-                let i = (id - rstart) as usize;
-                let (dc, dv) = bd.row(i);
-                let (oc, ov) = bo.row(i);
-                l.push((dc.len() + oc.len()) as u64);
-                c.extend(dc.iter().map(|&k| cstart + k as GlobalIndex));
-                c.extend(oc.iter().map(|&k| bg[k as usize]));
-                v.extend_from_slice(dv);
-                v.extend_from_slice(ov);
+        let mut sent = Vec::with_capacity(asks.len());
+        #[cfg(feature = "cuda")]
+        let mut gather = None;
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = device_of::<T>(comm).filter(|_| !b.on_host()) {
+            // The rows are gathered on the device, columns coded by block.
+            let ids: Vec<LocalIndex> = asked
+                .iter()
+                .flatten()
+                .map(|&id| (id - rstart) as LocalIndex)
+                .collect();
+            let (g, l, codes, v) = crate::cuda::RowGather::new(cuda, b.device_parts(), &ids)?;
+            gather = Some(g);
+            let (mut row, mut entry) = (0, 0);
+            for (&(r, _), ids) in asks.iter().zip(&asked) {
+                let l = &l[row..row + ids.len()];
+                let n = l.iter().map(|&k| k as usize).sum::<usize>();
+                let code = |k: LocalIndex| {
+                    if k >= 0 {
+                        cstart + k as GlobalIndex
+                    } else {
+                        bg[(-1 - k) as usize]
+                    }
+                };
+                lens.push((r, l.iter().map(|&k| k as u64).collect()));
+                cols.push((
+                    r,
+                    codes[entry..entry + n].iter().map(|&k| code(k)).collect(),
+                ));
+                vals.push((r, v[entry..entry + n].to_vec()));
+                sent.push(n);
+                row += ids.len();
+                entry += n;
             }
-            lens.push((r, l));
-            cols.push((r, c));
-            vals.push((r, v));
+        }
+        if lens.is_empty() && !asks.is_empty() {
+            let (bd, bo) = (b.diag_block(), b.offd_block());
+            for (&(r, _), ids) in asks.iter().zip(&asked) {
+                let (mut l, mut c, mut v) = (Vec::new(), Vec::new(), Vec::new());
+                for &id in ids {
+                    let i = (id - rstart) as usize;
+                    let (dc, dv) = bd.row(i);
+                    let (oc, ov) = bo.row(i);
+                    l.push((dc.len() + oc.len()) as u64);
+                    c.extend(dc.iter().map(|&k| cstart + k as GlobalIndex));
+                    c.extend(oc.iter().map(|&k| bg[k as usize]));
+                    v.extend_from_slice(dv);
+                    v.extend_from_slice(ov);
+                }
+                sent.push(c.len());
+                lens.push((r, l));
+                cols.push((r, c));
+                vals.push((r, v));
+            }
         }
         let got = comm.exchange(lens, &owners)?.wait()?;
         let sizes: Vec<(usize, usize)> = owners
@@ -85,12 +138,36 @@ impl<T: Scalar> RemoteRows<T> {
             asks,
             asked,
             sizes,
+            sent,
+            #[cfg(feature = "cuda")]
+            gather,
         })
     }
 
     /// The values of the same rows of `b`, whose pattern is unchanged. Collective.
-    fn refetch(&self, b: &CsrMat<T>) -> Result<Vec<T>> {
+    fn refetch(&mut self, b: &CsrMat<T>) -> Result<Vec<T>> {
         let rstart = b.rows().start();
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = device_of::<T>(b.comm()).filter(|_| !b.on_host()) {
+            if self.gather.is_none() {
+                let ids: Vec<LocalIndex> = self
+                    .asked
+                    .iter()
+                    .flatten()
+                    .map(|&id| (id - rstart) as LocalIndex)
+                    .collect();
+                self.gather = Some(crate::cuda::RowGather::new(cuda, b.device_parts(), &ids)?.0);
+            }
+            let g = self.gather.as_ref().expect("made above");
+            let mut v = g.values(cuda, b.device_parts())?.into_iter();
+            let sends = self
+                .asks
+                .iter()
+                .zip(&self.sent)
+                .map(|(&(r, _), &n)| (r, v.by_ref().take(n).collect()))
+                .collect();
+            return Ok(b.comm().exchange(sends, &self.sizes)?.wait()?.concat());
+        }
         let (bd, bo) = (b.diag_block(), b.offd_block());
         let sends = self
             .asks
@@ -122,10 +199,10 @@ impl Key {
         Key {
             layouts: [a.rows().clone(), b.rows().clone(), b.cols().clone()],
             patterns: [
-                a.diag_block().pattern_id(),
-                a.offd_block().pattern_id(),
-                b.diag_block().pattern_id(),
-                b.offd_block().pattern_id(),
+                a.pattern_ids().0,
+                a.pattern_ids().1,
+                b.pattern_ids().0,
+                b.pattern_ids().1,
             ],
             garrays: [a.garray().to_vec(), b.garray().to_vec()],
         }
@@ -158,6 +235,11 @@ pub struct Product<T: Scalar> {
     columns: usize,
     kept: Vec<usize>,
     key: Key,
+    // Multiplications per computation.
+    flops: usize,
+    // The maps of the product in CUDA memory, made at the first update there.
+    #[cfg(feature = "cuda")]
+    device: Option<crate::cuda::DeviceProduct<T>>,
 }
 
 impl<T: Scalar> Product<T> {
@@ -177,9 +259,10 @@ impl<T: Scalar> Product<T> {
     }
 
     /// Recomputes the product for new values of `a` and `b`. With the layouts and patterns of
-    /// the last computation, only the values are fetched and summed into the same pattern;
-    /// otherwise the product is formed anew. The matrix is changed in place unless it is
-    /// shared, when it is copied first. Collective.
+    /// the last computation, only the values are recomputed and summed into the same pattern.
+    /// For matrices in CUDA memory, this happens on the device, and the values are then copied
+    /// to the host. With a new layout or pattern, the product is formed anew. The matrix is
+    /// changed in place unless it is shared, when it is copied first. Collective.
     ///
     /// # Errors
     ///
@@ -192,7 +275,11 @@ impl<T: Scalar> Product<T> {
             return Ok(());
         }
         let _e = log_event!("MatMatMultNum");
-        let values = self.remote.refetch(b)?;
+        let remote_values = self.remote.refetch(b)?;
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = device_of::<T>(a.comm()) {
+            return self.update_device(cuda, a, b, &remote_values);
+        }
         let c = Arc::make_mut(&mut self.c);
         let mut acc = vec![T::zero(); self.columns];
         let (ad, ao) = (a.diag_block(), a.offd_block());
@@ -200,7 +287,6 @@ impl<T: Scalar> Product<T> {
         let (cd, co) = c.blocks_mut();
         let (dptr, dcol, dval) = cd.pattern_values_mut();
         let (optr, ocol, oval) = co.pattern_values_mut();
-        let mut flops = 0;
         for i in 0..ad.nrows() {
             let (ac, av) = ad.row(i);
             for (&col, &x) in ac.iter().zip(av) {
@@ -212,18 +298,16 @@ impl<T: Scalar> Product<T> {
                 for (&k, &v) in oc.iter().zip(ov) {
                     acc[self.offd_index[k as usize]] += x * v;
                 }
-                flops += dc.len() + oc.len();
             }
             let (ac, av) = ao.row(i);
             for (&col, &x) in ac.iter().zip(av) {
                 let range = self.remote.ptr[col as usize]..self.remote.ptr[col as usize + 1];
                 for (&k, &v) in self.remote_index[range.clone()]
                     .iter()
-                    .zip(&values[range.clone()])
+                    .zip(&remote_values[range.clone()])
                 {
                     acc[k] += x * v;
                 }
-                flops += range.len();
             }
             for e in dptr[i]..dptr[i + 1] {
                 let k = dcol[e] as usize;
@@ -234,7 +318,42 @@ impl<T: Scalar> Product<T> {
                 oval[e] = std::mem::replace(&mut acc[k], T::zero());
             }
         }
-        oxpetsc_core::log::add_flops(2.0 * flops as f64);
+        oxpetsc_core::log::add_flops(2.0 * self.flops as f64);
+        Ok(())
+    }
+
+    /// The values-only update in CUDA memory, with B's remote rows' `remote_values`, summed in
+    /// the same order as on the host, so the values agree bit for bit.
+    #[cfg(feature = "cuda")]
+    fn update_device(
+        &mut self,
+        cuda: &Arc<oxpetsc_core::cuda::Cuda>,
+        a: &CsrMat<T>,
+        b: &CsrMat<T>,
+        remote_values: &[T],
+    ) -> Result<()> {
+        let c = Arc::make_mut(&mut self.c);
+        let dp = match &mut self.device {
+            Some(d) => d,
+            slot => slot.insert(crate::cuda::DeviceProduct::new(
+                cuda,
+                b.cols().local_size(),
+                &self.remote.ptr,
+                &self.remote_index,
+                &self.offd_index,
+                &self.kept,
+            )?),
+        };
+        c.device_for_writing(cuda)?;
+        dp.values(
+            cuda,
+            a.device_parts(),
+            b.device_parts(),
+            c.device_parts(),
+            remote_values,
+        )?;
+        c.device_values_changed();
+        oxpetsc_core::log::add_flops(2.0 * self.flops as f64);
         Ok(())
     }
 }
@@ -303,6 +422,10 @@ impl<T: Scalar> CsrMat<T> {
             })
             .collect();
 
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = device_of::<T>(self.comm()) {
+            return self.product_device(cuda, b, remote, ghosts, remote_index, offd_index);
+        }
         let n = self.rows().local_size();
         let (ad, ao) = (self.diag_block(), self.offd_block());
         let (bd, bo) = (b.diag_block(), b.offd_block());
@@ -392,6 +515,82 @@ impl<T: Scalar> CsrMat<T> {
             columns,
             kept,
             key: Key::new(self, b),
+            flops,
+            #[cfg(feature = "cuda")]
+            device: None,
+        })
+    }
+
+    /// The product in CUDA memory: cuSPARSE forms the pattern, and the values are summed as
+    /// [`Product::update`] sums them, in the order of A's entries. Collective.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    fn product_device(
+        &self,
+        cuda: &Arc<oxpetsc_core::cuda::Cuda>,
+        b: &CsrMat<T>,
+        remote: RemoteRows<T>,
+        ghosts: Vec<GlobalIndex>,
+        remote_index: Vec<usize>,
+        offd_index: Vec<usize>,
+    ) -> Result<Product<T>> {
+        let (cstart, nloc) = (b.cols().start(), b.cols().local_size());
+        let ghost = |c: GlobalIndex| nloc + ghosts.binary_search(&c).expect("a ghost column");
+        let mut dp = crate::cuda::DeviceProduct::new(
+            cuda,
+            nloc,
+            &remote.ptr,
+            &remote_index,
+            &offd_index,
+            &[],
+        )?;
+        let built = (|| {
+            ensure!(
+                ghosts.len() <= LocalIndex::MAX as usize,
+                OutOfRange,
+                "{} off-process columns exceed the local index limit",
+                ghosts.len()
+            );
+            dp.load_remote(&remote.vals)?;
+            let (rows, flops) = crate::cuda::product_rows(
+                cuda,
+                self.device_parts(),
+                b.device_parts(),
+                dp.inputs(cstart, &ghosts),
+            )?;
+            let (copy, shape, garray) =
+                crate::cuda::assemble_rows(cuda, &rows, cstart, b.cols().end())?;
+            Ok((copy, shape, garray, flops as usize))
+        })();
+        let (copy, shape, garray, flops) = self.comm().all_ok(built)?;
+        let mut c =
+            CsrMat::from_device(self.rows().clone(), b.cols().clone(), copy, shape, garray)?;
+        let kept: Vec<usize> = c.garray().iter().map(|&g| ghost(g)).collect();
+        dp.set_kept(cuda, &kept)?;
+        c.device_for_writing(cuda)?;
+        dp.values(
+            cuda,
+            self.device_parts(),
+            b.device_parts(),
+            c.device_parts(),
+            &remote.vals,
+        )?;
+        oxpetsc_core::log::add_flops(2.0 * flops as f64);
+        let remote = RemoteRows {
+            cols: Vec::new(),
+            vals: Vec::new(),
+            ..remote
+        };
+        Ok(Product {
+            c: Arc::new(c),
+            remote,
+            remote_index,
+            offd_index,
+            columns: nloc + ghosts.len(),
+            kept,
+            key: Key::new(self, b),
+            flops,
+            device: Some(dp),
         })
     }
 

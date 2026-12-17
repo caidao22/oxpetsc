@@ -13,9 +13,9 @@ BLAS runs single-threaded, so it does not oversubscribe the MPI processes.
 The finite element examples run on meshes that Gmsh (GMSH, default gmsh) generates from
 oxpetsc-dm/meshes/*.geo into target/petsc-bench/meshes on first use.
 
-With GPU=1, both run on the GPU: C with -vec_type cuda -mat_type aijcusparse, oxpetsc with
--device cuda, on PROCS processes (default 1). GPU kernels run asynchronously, so only the totals
-are meaningful; GPU_TIME=1 adds -log_view_gpu_time to both, which times each kernel and makes the
+With GPU=1, both run on the GPU: C with -vec_type cuda -mat_type aijcusparse (or the example's
+c_gpu options), oxpetsc with -device cuda, on PROCS processes (default 1). GPU kernels run
+asynchronously, so only the totals are meaningful; GPU_TIME=1 adds -log_view_gpu_time to both, which times each kernel and makes the
 event times meaningful at some cost.
 
 With HYPRE=1, ex2 runs with hypre's BoomerAMG; PETSC_ARCH must have hypre, which oxpetsc links
@@ -60,7 +60,9 @@ EXAMPLES = {
             ("cg+jacobi", "-ksp_type cg -pc_type jacobi"),
             ("gmres+jac", "-pc_type jacobi"),
             ("gmres+none", "-pc_type none"),
+            ("cg+sa", "-ksp_type cg -pc_type sa", "-ksp_type cg -pc_type gamg"),
         ],
+        "gpu_events": ["KSPSolve", "PCSetUp", "PCApply", "MatMult", "VecMDot", "VecNorm"],
         "gpu_grids": [("1000x1000", "-m 1000 -n 1000 -ksp_max_it 300"),
                       ("2000x2000", "-m 2000 -n 2000 -ksp_max_it 300")],
         # BoomerAMG with hypre's defaults, and with PCHYPRE's; each as (name, oxpetsc, C).
@@ -91,6 +93,15 @@ EXAMPLES = {
         ],
         "grids": [("513x513", "-da_refine 8"), ("1025x1025", "-da_refine 9")],
         "iterations": r"iterations (\d+)",
+        # On the GPU, without Gauss-Seidel, which runs on the host.
+        "gpu_configs": [
+            ("gmres+mg", "-pc_type mg -ksp_converged_reason", MG_C),
+            ("cg+mg", "-ksp_type cg -pc_type mg -ksp_converged_reason", f"-ksp_type cg {MG_C}"),
+            ("cg+mg(w)", "-ksp_type cg -pc_type mg -mg_cycle w -ksp_converged_reason",
+             f"-ksp_type cg -pc_mg_cycle_type w {MG_C}"),
+        ],
+        "gpu_grids": [("1025x1025", "-da_refine 9"), ("2049x2049", "-da_refine 10")],
+        "c_gpu": "-dm_vec_type cuda -dm_mat_type aijcusparse",
     },
     "ex19": {
         "source": "src/snes/tutorials/ex19.c",
@@ -216,7 +227,7 @@ def parse_c(out, events):
         # Jacobi's blocks, and its MatMult multigrid's restrictions.
         for part, event in [("KSPSolveTranspos", "KSPSolve"), ("PCSetUpOnBlocks", "PCSetUp"),
                             ("MatMultTranspose", "MatMult")]:
-            if len(f) > 4 and f[0] == part and event in events:
+            if len(f) > 4 and f[0] == part and event in events and f[3] != "n/a":
                 times[event] = times.get(event, 0.0) + float(f[3])
         if line.startswith("Time (sec):"):
             times["total"] = float(f[2])
@@ -254,7 +265,8 @@ def main():
     ex = EXAMPLES[name]
     if HYPRE and "hypre_configs" not in ex:
         sys.exit(f"{name} has no hypre configurations")
-    events = ex["hypre_events"] if HYPRE else ex["events"]
+    events = ex["hypre_events"] if HYPRE else ex.get("gpu_events", ex["events"]) if GPU else \
+        ex["events"]
     petsc_dir, arch = os.environ["PETSC_DIR"], os.environ["PETSC_ARCH"]
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     prefix = os.path.join(petsc_dir, arch)
@@ -288,7 +300,8 @@ def main():
         configs = [c for c in configs if c[0] in CONFIGS]
     c_opts = ex.get("c_opts", "").split()
     fe_opts = [] if isinstance(grids, list) else ["-ksp_converged_reason"]
-    c_gpu = ["-vec_type", "cuda", "-mat_type", "aijcusparse", *GPU_TIME] if GPU else []
+    c_gpu = [*ex.get("c_gpu", "-vec_type cuda -mat_type aijcusparse").split(),
+             *GPU_TIME] if GPU else []
     ox_gpu = ["-device", "cuda", *GPU_TIME] if GPU else []
     ox_ex = os.path.join(root, "target/release/examples", name)
 

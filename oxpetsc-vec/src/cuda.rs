@@ -96,6 +96,11 @@ typedef unsigned long long u64;
     __syncthreads(); \
   }
 template <class T> __device__ __forceinline__ T add(T a, T b) { return a + b; }
+// Adds each thread's v to *out, one atomic per warp. Every thread of the warp must call it.
+__device__ __forceinline__ void add_count(u64* out, u64 v) {
+  for (int s = 16; s > 0; s >>= 1) v += __shfl_down_sync(0xffffffffu, v, s);
+  if ((threadIdx.x & 31) == 0 && v) atomicAdd(out, v);
+}
 "#;
 
 const KERNELS: &str = r#"
@@ -406,6 +411,11 @@ impl<T: Copy + Default + 'static> DeviceArray<T> {
         self.len == 0
     }
 
+    /// The device the array lives on.
+    pub fn cuda(&self) -> &Arc<Cuda> {
+        &self.cuda
+    }
+
     /// The device address of the first entry, for kernel arguments.
     pub fn ptr(&self) -> u64 {
         self.data.device_ptr(self.cuda.stream()).0
@@ -431,6 +441,38 @@ impl<T: Copy + Default + 'static> DeviceArray<T> {
         }
         log::add_copy_to_device(size_of_val(src));
         let r = self.cuda.stream().memcpy_htod(bytes(src), &mut self.data);
+        self.cuda.result(r)
+    }
+
+    /// Overwrites the entries with those of `src`, on the device.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `src` has another length.
+    /// - `Device` if the copy fails.
+    #[track_caller]
+    pub fn copy_from_device(&mut self, src: &DeviceArray<T>) -> Result<()> {
+        oxpetsc_core::ensure!(
+            src.len == self.len,
+            Incompatible,
+            "{} values for {}",
+            src.len,
+            self.len
+        );
+        if self.len == 0 {
+            return Ok(());
+        }
+        let r = self.cuda.stream().memcpy_dtod(&src.data, &mut self.data);
+        self.cuda.result(r)
+    }
+
+    /// Waits for the work queued on the device, so that MPI can read what it wrote.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if the device failed.
+    pub(crate) fn synchronize(&self) -> Result<()> {
+        let r = self.cuda.stream().synchronize();
         self.cuda.result(r)
     }
 
@@ -901,8 +943,135 @@ impl DevVec {
     }
 }
 
+// Exclusive prefix sums of local indices in chunks of NT threads of 8 entries.
+const SCAN: &str = r#"
+#define CHUNK 2048
+
+// part[b] = the sum of counts in chunk b.
+extern "C" __global__ void scan_sums(u64 n, u64 nb, const idx* c, u64* part) {
+  __shared__ u64 sh[NT];
+  for (u64 b = blockIdx.x; b < nb; b += gridDim.x) {
+    u64 s = 0;
+    for (u64 j = threadIdx.x; j < CHUNK; j += NT) { u64 i = b * CHUNK + j; if (i < n) s += (u64)c[i]; }
+    sh[threadIdx.x] = s;
+    __syncthreads();
+    for (int k = NT / 2; k > 0; k >>= 1) {
+      if (threadIdx.x < k) sh[threadIdx.x] += sh[threadIdx.x + k];
+      __syncthreads();
+    }
+    if (threadIdx.x == 0) part[b] = sh[0];
+    __syncthreads();
+  }
+}
+
+// out[0..=n] = the exclusive prefix sums of c, chunk b starting at offs[b].
+extern "C" __global__ void scan_apply(u64 n, u64 nb, const idx* c, const u64* offs, idx* out) {
+  __shared__ u64 sh[NT];
+  for (u64 b = blockIdx.x; b < nb; b += gridDim.x) {
+    u64 base = b * CHUNK + threadIdx.x * 8, v[8], s = 0;
+    for (int j = 0; j < 8; j++) { u64 i = base + j; v[j] = i < n ? (u64)c[i] : 0; s += v[j]; }
+    sh[threadIdx.x] = s;
+    __syncthreads();
+    for (int k = 1; k < NT; k <<= 1) {
+      u64 t = threadIdx.x >= k ? sh[threadIdx.x - k] : 0;
+      __syncthreads();
+      sh[threadIdx.x] += t;
+      __syncthreads();
+    }
+    u64 run = offs[b] + sh[threadIdx.x] - s;
+    for (int j = 0; j < 8; j++) {
+      u64 i = base + j;
+      if (i < n) { out[i] = (idx)run; run += v[j]; if (i == n - 1) out[n] = (idx)run; }
+    }
+    __syncthreads();
+  }
+}
+"#;
+
+/// The exclusive prefix sums of the nonnegative `counts`, `counts.len() + 1` of them, and their
+/// total, for laying out rows that kernels counted.
+///
+/// # Errors
+///
+/// - `OutOfRange` if the total exceeds the local index limit.
+/// - `Device` if a kernel or copy fails.
+#[track_caller]
+pub fn exclusive_scan(
+    cuda: &Arc<Cuda>,
+    counts: &DeviceArray<oxpetsc_core::LocalIndex>,
+) -> Result<(DeviceArray<oxpetsc_core::LocalIndex>, usize)> {
+    use oxpetsc_core::LocalIndex;
+    static SOURCE: OnceLock<String> = OnceLock::new();
+    let source = SOURCE.get_or_init(|| {
+        let idx = if size_of::<LocalIndex>() == 4 {
+            "int"
+        } else {
+            "long long"
+        };
+        format!("{HEADER}typedef {idx} idx;\n{SCAN}")
+    });
+    const CHUNK: usize = 2048;
+    let n = counts.len();
+    let out = DeviceArray::zeros(cuda, n + 1)?;
+    if n == 0 {
+        return Ok((out, 0));
+    }
+    let nb = n.div_ceil(CHUNK);
+    let part = DeviceArray::<u64>::zeros(cuda, nb)?;
+    let lens = [Arg::U64(n as u64), Arg::U64(nb as u64)];
+    // SAFETY: scan_sums reads counts[0..n] and writes part[0..nb].
+    unsafe {
+        launch(
+            cuda,
+            "oxpetsc_scan",
+            source,
+            "scan_sums",
+            nb * NT as usize,
+            &[
+                lens[0],
+                lens[1],
+                Arg::U64(counts.ptr()),
+                Arg::U64(part.ptr()),
+            ],
+        )?
+    };
+    let mut sums = vec![0; nb];
+    part.copy_to_host(&mut sums)?;
+    let mut offs = Vec::with_capacity(nb);
+    let mut total = 0u64;
+    for s in sums {
+        offs.push(total);
+        total += s;
+    }
+    oxpetsc_core::ensure!(
+        total <= LocalIndex::MAX as u64,
+        OutOfRange,
+        "{total} entries exceed the local index limit"
+    );
+    let offs = DeviceArray::from_host(cuda, &offs)?;
+    // SAFETY: scan_apply reads counts[0..n] and offs[0..nb] and writes out[0..=n].
+    unsafe {
+        launch(
+            cuda,
+            "oxpetsc_scan",
+            source,
+            "scan_apply",
+            nb * NT as usize,
+            &[
+                lens[0],
+                lens[1],
+                Arg::U64(counts.ptr()),
+                Arg::U64(offs.ptr()),
+                Arg::U64(out.ptr()),
+            ],
+        )?
+    };
+    Ok((out, total as usize))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{DeviceArray, exclusive_scan};
     use crate::{Layout, NormType, Reductions, Vector};
     use oxpetsc_core::{Comm, Complex, Device, ErrorKind, MemSpace, RealScalar, Result, Scalar};
 
@@ -1009,6 +1178,27 @@ mod tests {
         assert!(n == 0 || out[0] == b);
         // Host and device vectors do not mix.
         assert_eq!(yd.axpy(a, &xh).unwrap_err().kind(), ErrorKind::Incompatible);
+        Ok(())
+    }
+
+    #[test]
+    fn scans_match_host() -> Result<()> {
+        let cuda = Device::on(&Comm::serial(), MemSpace::Cuda)?
+            .cuda()
+            .expect("cuda")
+            .clone();
+        for n in [0, 1, 2047, 2048, 5000, 300_001] {
+            let counts: Vec<oxpetsc_core::LocalIndex> = (0..n).map(|i| (i * 7 % 5) as _).collect();
+            let (out, total) = exclusive_scan(&cuda, &DeviceArray::from_host(&cuda, &counts)?)?;
+            let mut got = vec![0; n + 1];
+            out.copy_to_host(&mut got)?;
+            let mut want = vec![0];
+            for &c in &counts {
+                want.push(want.last().copied().unwrap_or(0) + c);
+            }
+            assert_eq!(got, want);
+            assert_eq!(total, want[n] as usize);
+        }
         Ok(())
     }
 

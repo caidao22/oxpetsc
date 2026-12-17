@@ -70,16 +70,17 @@ impl Model<2> for VanDerPol {
     }
 }
 
-let mut rec = ts.solve_recorded(&da, &VanDerPol, &[mu], &mut u)?;   // -ts_type cn|rk|arkimex|bdf|...
-rec.adjoint(&mut lambda, &mut mu_grad)?;                         // d u(T) / d u(0) and d u(T) / d mu
+// -ts_type (cn|rk|arkimex|bdf)
+let mut rec = ts.solve_recorded(&da, &VanDerPol, &[mu], &mut u)?;
+rec.adjoint(&mut lambda, &mut mu_grad)?;  // d u(T) / d u(0) and d u(T) / d mu
 ```
 
 The adjoint is derived, not written: each step's vector operations are recorded and replayed in
 reverse, so every integrator, including tableaux users register, has an exact discrete adjoint.
 Costs `φ(u(T), p) + ∫ r(t, u, p) dt` are given point by point as well, and the integral is
-computed with the method's own stages (`rec.adjoint_with_cost`). Hessian-vector products come from the same
-record (`rec.hessian_product`), with second derivatives from nested dual numbers, and so do
-forward sensitivities (`rec.tangent`).
+computed with the method's own stages (`rec.adjoint_with_cost`). Hessian-vector products come
+from the same record (`rec.hessian_product`), with second derivatives from nested dual numbers,
+and so do forward sensitivities (`rec.tangent`).
 Under a memory limit, checkpoints follow revolve or cams (`-ts_trajectory_max_cps_ram`), and every
 schedule gives the same gradient to the last bit.
 
@@ -105,7 +106,10 @@ this figure from its logs.
 - ex5adj's forward run and adjoint take 0.67 to 0.97 of C's time, and its adjoint steps 0.66
   to 1.04.
 - On the GPU, the Krylov solve takes 0.82 to 0.94 of C's time. The total is 1.02 to 1.10, partly
-  because oxpetsc starts cuSPARSE and copies the matrix in the first product.
+  because oxpetsc starts cuSPARSE and copies the matrix in the first product. With geometric
+  multigrid (ex29), whole runs take 0.50 to 0.83 of C's time, the setup 0.39 to 0.54, and the
+  solve 0.83 to 0.89. Smoothed aggregation against GAMG on ex2: whole runs 0.32 to 0.46, setup
+  0.17 to 0.29, solve 0.62 to 0.69.
 - On unstructured meshes (ex12, ex17, ex45), finite element residuals take 0.04 to 0.20 of C's
   time and AD Jacobians 0.08 to 0.54 of C's hand-written ones; explicit steps of the heat
   equation take 0.13 to 0.29. Solves on one process take 0.86 to 1.14.
@@ -148,10 +152,10 @@ cargo run --release --no-default-features --example ex2 -- -ksp_type cg -pc_type
 ```
 
 `--no-default-features` builds without MPI and needs no system libraries; it also leaves out the
-sparse direct solvers (`-pc_type lu|cholesky`, from the pure-Rust faer crate), which
+sparse direct solvers (`-pc_type (lu|cholesky)`, from the pure-Rust faer crate), which
 `--features oxpetsc/faer` adds back. `--features oxpetsc/hypre` adds hypre's BoomerAMG
-(`-pc_type boomeramg`) from the hypre 2.33 or later installation in `HYPRE_DIR`, whose `lib` must be on
-`LD_LIBRARY_PATH` at run time. The default build uses MPI, found through `mpicc` or
+(`-pc_type boomeramg`) from the hypre 2.33 or later installation in `HYPRE_DIR`, whose `lib`
+must be on `LD_LIBRARY_PATH` at run time. The default build uses MPI, found through `mpicc` or
 `MPI_PKG_CONFIG`, and needs `libclang`:
 
 ```sh
@@ -206,7 +210,8 @@ ksp.set_from_options(env.options())?;
 let info = ksp.solve(&a, &b, &mut x)?;
 ```
 
-The crate documentation of `oxpetsc-ksp`, `oxpetsc-snes`, `oxpetsc-ts`, and `oxpetsc-dm` lists their options.
+The crate documentation of `oxpetsc-ksp`, `oxpetsc-snes`, `oxpetsc-ts`, and `oxpetsc-dm` lists
+their options.
 
 ### On the GPU
 
@@ -217,6 +222,11 @@ directory on `LD_LIBRARY_PATH`.
 
 - Matrix products use cuSPARSE. `-device_mat_mult cpu_order` sums each row in the CPU's order, so
   products match CPU runs bit for bit.
+- Geometric multigrid and smoothed aggregation set up and cycle on the device: Galerkin
+  products, transposes, interpolations, and the aggregation run there, and the cycle applies
+  Chebyshev smoothing and the coarse inverse in one kernel.
+- With an MPI that reports CUDA support, ghost exchanges pass device buffers to MPI
+  (`-gpu_aware_mpi (auto|on|off)`).
 - The ranks of a host take its GPUs round-robin. With more ranks than GPUs, start NVIDIA's MPS
   (`nvidia-cuda-mps-control -d`); oxpetsc warns when it finds no MPS daemon.
 - Compiled kernels are cached in `~/.cache/oxpetsc` (`OXPETSC_CACHE_DIR`; empty turns the cache
@@ -232,7 +242,7 @@ flowchart LR
   M2 --> G1["G1 · GPU-ready CPU<br/>fused ops, pointwise residuals"]
   G1 --> G2["G2 · CUDA backend<br/>vectors, cuSPARSE, Jacobi"]
   G2 --> M3["M3 · time integrators<br/>with discrete adjoints"]
-  G2 --> G3["G3 · residuals, AD, and<br/>assembly on the GPU"]
+  G2 --> G3["G3 · multigrid (done), residuals,<br/>AD, and assembly on the GPU"]
   M3 --> M4["M4 · direct solvers,<br/>unstructured meshes"]
   M4 --> M5["M5 · multigrid, hypre,<br/>TAO"]
   classDef done fill:#2dd4bf,stroke:#0f766e,color:#0b1020
@@ -242,7 +252,8 @@ flowchart LR
 ```
 
 The design, its decisions, and the GPU plan are in [`docs/design.md`](docs/design.md).
-Conventions for code, documentation, and commits are in [`docs/conventions.md`](docs/conventions.md).
+Conventions for code, documentation, and commits are in
+[`docs/conventions.md`](docs/conventions.md).
 User-visible changes are in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Building and testing
@@ -251,7 +262,7 @@ User-visible changes are in [`CHANGELOG.md`](CHANGELOG.md).
 make check                                      # formatting, lints, docs, and tests, with and without MPI
 make check-cuda                                 # tests that need a CUDA GPU
 make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, ex45, ex29, and the TS adjoint examples against C PETSc
-make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2 on the GPU against C PETSc's CUDA build
+make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2 and ex29 on the GPU against C PETSc's CUDA build
 make compare-hypre PETSC_DIR=... PETSC_ARCH=... # ex2 with BoomerAMG against C PETSc's PCHYPRE
 python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj, ex29; GPU=1, HYPRE=1)
 python3 scripts/readme_figures.py               # the figures in this README, from the bench logs

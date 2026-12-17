@@ -1,34 +1,57 @@
 //! The coarse solve: an LU factorization of the whole coarse matrix on every process (PETSc's
-//! `PCREDUNDANT` with `PCLU`), or of the matrix itself on one process. A singular matrix is
-//! bordered by a basis `N` of its null space: `[A N; N^T 0]` is nonsingular, and for a
-//! consistent right-hand side its solution solves `A x = b` with `N^T x = 0`.
+//! `PCREDUNDANT` with `PCLU`), or of the matrix itself on one process; this process's rows of
+//! its inverse, which a device applies in one kernel; or cuSOLVER's dense LU on the device. A
+//! singular matrix is bordered by a basis `N` of its null space: `[A N; N^T 0]` is nonsingular,
+//! and for a consistent right-hand side its solution solves `A x = b` with `N^T x = 0`.
 
+use super::CoarseSolver;
 use crate::LocalPc;
-use oxpetsc_core::{GlobalIndex, LocalIndex, RealScalar, Result, Scalar, ensure};
-use oxpetsc_mat::{Csr, CsrMat};
+use oxpetsc_core::{GlobalIndex, LocalIndex, MemSpace, RealScalar, Result, Scalar, ensure};
+use oxpetsc_mat::{Csr, CsrMat, DenseLu, DenseRows};
 use oxpetsc_vec::{Layout, Vector};
+use std::borrow::Cow;
 use std::sync::Arc;
 
+/// The largest coarse matrix whose inverse is formed by default in CUDA memory.
+pub(crate) const INVERSE_ROWS: GlobalIndex = 4096;
+
 pub(crate) struct CoarseLu<T: Scalar> {
-    lu: Box<dyn LocalPc<T>>,
+    method: Method<T>,
     layout: Arc<Layout>,
     // The number of bordering vectors.
     border: usize,
 }
 
+enum Method<T: Scalar> {
+    Lu(Box<dyn LocalPc<T>>),
+    Inverse(DenseRows<T>),
+    DenseLu(DenseLu<T>),
+}
+
 impl<T: Scalar> CoarseLu<T> {
     /// Factors `a`, gathered on every process, bordered by the null space `border`: whether
-    /// it holds the constants, and other basis vectors. Collective.
+    /// it holds the constants, and other basis vectors. `solver` defaults to LU in host memory
+    /// and to the inverse in CUDA memory, up to [`INVERSE_ROWS`] rows. Collective.
     #[track_caller]
-    pub fn new(a: &CsrMat<T>, border: Option<&(bool, Vec<Vector<T>>)>) -> Result<Self> {
-        let mut lu = factorization::<T>()?;
+    pub fn new(
+        a: &CsrMat<T>,
+        border: Option<&(bool, Vec<Vector<T>>)>,
+        solver: Option<CoarseSolver>,
+    ) -> Result<Self> {
         let comm = a.comm();
         let layout = a.rows().clone();
-        let mut columns = Vec::new();
+        let solver = solver.unwrap_or_else(|| {
+            if layout.space() == MemSpace::Cuda && layout.global_size() <= INVERSE_ROWS {
+                CoarseSolver::Inverse
+            } else {
+                CoarseSolver::Lu
+            }
+        });
+        let mut border_columns = Vec::new();
         if let Some((constant, vectors)) = border {
             let n = layout.global_size() as usize;
             if *constant {
-                columns.push(vec![T::one(); n]);
+                border_columns.push(vec![T::one(); n]);
             }
             for v in vectors {
                 let mut full = everywhere(v)?;
@@ -37,23 +60,41 @@ impl<T: Scalar> CoarseLu<T> {
                 if big > 0.0 {
                     full.iter_mut().for_each(|x| *x /= T::from_f64(big));
                 }
-                columns.push(full);
+                border_columns.push(full);
             }
         }
-        let result = if comm.size() == 1 && columns.is_empty() {
-            lu.setup(a.diag_block())
-        } else if comm.size() == 1 {
-            bordered(a.diag_block(), &columns).and_then(|g| lu.setup(&g))
-        } else {
-            gather(a)
-                .and_then(|g| bordered(&g, &columns))
-                .and_then(|g| lu.setup(&g))
+        let whole_matrix = || -> Result<Cow<'_, Csr<T>>> {
+            Ok(if comm.size() == 1 && border_columns.is_empty() {
+                Cow::Borrowed(a.diag_block())
+            } else if comm.size() == 1 {
+                Cow::Owned(bordered(a.diag_block(), &border_columns)?)
+            } else {
+                Cow::Owned(bordered(&gather(a)?, &border_columns)?)
+            })
         };
-        comm.all_ok(result)?;
+        let method = comm.all_ok(whole_matrix().and_then(|matrix| match solver {
+            CoarseSolver::Lu => {
+                let mut lu = factorization::<T>()?;
+                lu.setup(matrix.as_ref())?;
+                Ok(Method::Lu(lu))
+            }
+            CoarseSolver::Inverse => inverse_rows(matrix.as_ref(), &layout).map(Method::Inverse),
+            CoarseSolver::DenseLu => {
+                let n = matrix.nrows();
+                let mut values = vec![T::zero(); n * n];
+                for i in 0..n {
+                    let (cols, vals) = matrix.row(i);
+                    for (&c, &v) in cols.iter().zip(vals) {
+                        values[c as usize * n + i] = v;
+                    }
+                }
+                DenseLu::new(comm, n, &values).map(Method::DenseLu)
+            }
+        }))?;
         Ok(CoarseLu {
-            lu,
+            method,
             layout,
-            border: columns.len(),
+            border: border_columns.len(),
         })
     }
 
@@ -61,33 +102,77 @@ impl<T: Scalar> CoarseLu<T> {
     /// Collective.
     pub fn solve(&self, b: &Vector<T>, x: &mut Vector<T>, full: &mut Vec<T>) -> Result<()> {
         let comm = self.layout.comm();
-        if comm.size() == 1 && self.border == 0 {
-            self.lu.apply(b.cpu()?, x.cpu_mut()?);
-            return Ok(());
+        let host = self.layout.space() == MemSpace::Host;
+        match &self.method {
+            Method::Lu(lu) if host && comm.size() == 1 && self.border == 0 => {
+                lu.apply(b.cpu()?, x.cpu_mut()?);
+                Ok(())
+            }
+            Method::Lu(lu) => {
+                let mut rhs = everywhere(b)?;
+                let n = rhs.len();
+                rhs.resize(n + self.border, T::zero());
+                full.resize(n + self.border, T::zero());
+                lu.apply(&rhs, full);
+                let ranges = self.layout.ranges();
+                let rank = comm.rank();
+                x.copy_from_host(&full[ranges[rank] as usize..ranges[rank + 1] as usize])
+            }
+            Method::Inverse(m) => m.apply(&everywhere(b)?, x),
+            Method::DenseLu(lu) => {
+                let mut rhs = everywhere(b)?;
+                rhs.resize(rhs.len() + self.border, T::zero());
+                lu.solve(&rhs, self.layout.start() as usize, x)
+            }
         }
-        let mut rhs = everywhere(b)?;
-        let n = rhs.len();
-        rhs.resize(n + self.border, T::zero());
-        full.resize(n + self.border, T::zero());
-        self.lu.apply(&rhs, full);
-        let ranges = self.layout.ranges();
-        let rank = comm.rank();
-        x.cpu_mut()?
-            .copy_from_slice(&full[ranges[rank] as usize..ranges[rank + 1] as usize]);
-        Ok(())
     }
+}
+
+/// This process's rows of the inverse of `a`, the whole (possibly bordered) coarse matrix,
+/// in the columns of the unbordered matrix: row `i` of `A^{-1}` solves `A^T y = e_i`.
+#[cfg(feature = "faer")]
+#[track_caller]
+fn inverse_rows<T: Scalar>(a: &Csr<T>, layout: &Layout) -> Result<DenseRows<T>> {
+    let mut lu = crate::Direct::new(crate::Factorization::Lu);
+    lu.setup(a)?;
+    let bordered_size = a.nrows();
+    let global = layout.global_size() as usize;
+    let (start, nloc) = (layout.start() as usize, layout.local_size());
+    let mut values = vec![T::zero(); nloc * global];
+    let (mut e, mut y) = (
+        vec![T::zero(); bordered_size],
+        vec![T::zero(); bordered_size],
+    );
+    for i in 0..nloc {
+        e[start + i] = T::one();
+        lu.apply_transpose(&e, &mut y);
+        e[start + i] = T::zero();
+        for (j, &v) in y[..global].iter().enumerate() {
+            values[j * nloc + i] = v;
+        }
+    }
+    DenseRows::new(nloc, global, values)
+}
+
+#[cfg(not(feature = "faer"))]
+#[track_caller]
+fn inverse_rows<T: Scalar>(_: &Csr<T>, _: &Layout) -> Result<DenseRows<T>> {
+    oxpetsc_core::bail!(
+        Unsupported,
+        "the multigrid coarse inverse needs oxpetsc built with the faer feature"
+    )
 }
 
 /// The whole vector on every process. Collective.
 fn everywhere<T: Scalar>(v: &Vector<T>) -> Result<Vec<T>> {
     let layout = v.layout();
     let comm = layout.comm();
+    let local = v.host_view().to_vec();
     if comm.size() == 1 {
-        return Ok(v.cpu()?.to_vec());
+        return Ok(local);
     }
     let ranges = layout.ranges();
     let rank = comm.rank();
-    let local = v.cpu()?.to_vec();
     let sends = (0..comm.size())
         .filter(|&r| r != rank)
         .map(|r| (r, local.clone()))

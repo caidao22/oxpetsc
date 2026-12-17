@@ -195,6 +195,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid, null spaces (done), smoothed aggregation (done; decisions 14 and 17); TAO; quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
+| G3 | step 3 of section 15: multigrid in CUDA memory (decision 19) and GPU-aware MPI (done); residuals, AD Jacobians and products, and assembly on the device; CUDA Graphs | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device |
 
 G1 and G2 come before M3.
 
@@ -303,7 +304,7 @@ G1 and G2 come before M3.
   `es122sal`, `es213sal`, `es324sal`, `es325sal`), and ARKIMEX (`1bee`, `ars122`, `a2`, `l2`,
   `2c`, `2d`, `2e`, `prssp2`, `3`), with PETSc's coefficients, PETSc's `basic` controller with
   its defaults, and PETSc's `matchstep` handling of the final time. Backward Euler and
-  Crank-Nicolson are DIRK tableaux (`-ts_type beuler|cn` select them), so there is no separate
+  Crank-Nicolson are DIRK tableaux (`-ts_type (beuler|cn)` select them), so there is no separate
   θ-method; DIRK takes models with any diagonal mass, and an explicit first stage uses the
   slope `f/m`, zero where `m = 0`. Users add tableaux with `register_rk`, `register_dirk`, and
   `register_arkimex`.
@@ -373,7 +374,7 @@ G1 and G2 come before M3.
   integral costs), and `ts-check` repeats it on 1 to 4 processes with equal products. C's
   second-order examples need TAO and hand-written Hessian terms, so there is no C comparison.
 - SNES takes models the same way: `Snes::solve(&mut GridResidual::new(&da, &f)?, &mut x)` with
-  `-snes_jacobian ad|fd|ad_product`, default `ad` (decision 13). ex19, ex14, and ex78 use it.
+  `-snes_jacobian (ad|fd|ad_product)`, default `ad` (decision 13). ex19, ex14, and ex78 use it.
 - Timing (`bench.py ex5adj`, 64x64 for 100 steps and 256x256 for 20, best of 3, 1, 2, and 4
   processes, against `arch-leapfrog-double-opt`): the forward run plus the adjoint takes 0.75
   to 0.97 of C's time with CN, 0.76 to 0.94 with CN storing states only, and 0.67 to 0.97
@@ -396,7 +397,7 @@ G1 and G2 come before M3.
 
 ### M4 results
 
-- `Direct` (`-pc_type lu|cholesky`) wraps faer's sparse LU, with partial pivoting and a COLAMD
+- `Direct` (`-pc_type (lu|cholesky)`) wraps faer's sparse LU, with partial pivoting and a COLAMD
   column ordering, and its supernodal Cholesky with AMD. faer reads the CSR arrays as a column
   matrix, so it factors `A^T`, and the solves undo the transpose (for Cholesky, conjugation).
   The symbolic analysis is kept per `Csr::pattern_id`, two patterns at a time, as in ILU(0).
@@ -707,7 +708,7 @@ G1 and G2 come before M3.
     a diagonal `m(u)` is allowed. Mass matrices that couple neighbors wait for unstructured
     meshes (M5). Jacobians, shifted Jacobians, parameter Jacobians, transposed products,
     Hessian terms, and cost-function derivatives come from dual numbers, with sparsity from the
-    stencil; `-snes_jacobian ad|fd|ad_product` chooses the source, and `-snes_mf` keeps
+    stencil; `-snes_jacobian (ad|fd|ad_product)` chooses the source, and `-snes_mf` keeps
     PETSc's finite-difference products. This replaces PETSc's
     `IFunction`, `IJacobian`, `RHSFunction`, `RHSJacobian`, their parameter and Hessian
     variants, the shift, and the quadrature TS. SNES uses the same pattern (`GridResidual`). A model
@@ -774,7 +775,7 @@ G1 and G2 come before M3.
     takes it from the problem trait (decision 13, `NonlinearProblem::hierarchy`). `Mg` also takes explicit interpolations,
     and the `Pc` trait is unchanged (until decision 16). The trait plays the part of the DM that PETSc's
     `KSPSetDM` attaches, reduced to what multigrid uses. The options are oxpetsc's (`-mg_cycle`,
-    `-mg_levels`, `-mg_sweeps`, `-mg_smoother chebyshev|gauss-seidel`, `-mg_coarse_solver`),
+    `-mg_levels`, `-mg_sweeps`, `-mg_smoother (chebyshev|gauss-seidel)`, `-mg_coarse_solver`),
     with names shared with
     BoomerAMG, rather than PCMG's per-level KSP prefixes. The defaults differ from PCMG's where
     PCMG's are weak in parallel or need a discretization: coarse operators are Galerkin products,
@@ -820,6 +821,24 @@ G1 and G2 come before M3.
     zero pivots instead, whose solution depends on roundoff. The alternatives were null spaces
     on `CsrMat`, which every operator type would need, and removing them in every method
     (the projected-Krylov approach), which departs from C's iterates.
+19. **Decided: multigrid in CUDA memory** (2026-12-16). The setup and the cycle run on the
+    device. Galerkin products take their pattern from cuSPARSE's SpGEMM and their values from
+    our kernel, one warp per row and one lane per entry, each entry summed in the host's
+    order, so they agree with the host to the bit. Transposes use cuSPARSE's csr2csc; `Da`
+    interpolations and smoothed aggregation (strength graph, aggregation, tentative
+    interpolation, smoothing) have their own kernels. A matrix built on the device has no
+    host copy until something reads one, which downloads it once. The cycle runs Chebyshev
+    with Jacobi or point-block Jacobi and the coarse solve; Gauss-Seidel stays on the host.
+    The coarse solve defaults to each process's rows of the inverse, applied in one kernel
+    (up to 4096 rows); cuSOLVER's dense LU and the host LU are options. The star forest passes
+    device buffers to MPI when the library reports CUDA support (`-gpu_aware_mpi auto`), and
+    copies through host memory otherwise. The alternatives were the setup on the host with
+    uploads (the first version, with PCSetUp 1.5 to 1.9 times C's); a host copy of every
+    device-built matrix (twice the traffic for copies rarely read); keeping cuSPARSE's values
+    for the products (it saves our kernel, 6 of the 90 ms of products at 2049x2049, and loses
+    the host's bits); requiring GPU-aware MPI, as
+    PETSc does unless told otherwise, which fails on MPI builds without CUDA; and the coarse
+    solve on the host each cycle, or with cuDSS, a separate install.
 
 ## 15. GPUs
 
@@ -926,7 +945,8 @@ residual.
    reductions, Jacobi. ex2 with `-device cuda` matches C PETSc's CUDA build (`-vec_type cuda
    -mat_type aijcusparse`) and is timed against it.
 3. Residuals, AD Jacobians, and the AD Jacobian-vector product on the device, assembly on the
-   device, CUDA Graphs, and GPU preconditioners.
+   device, CUDA Graphs, and GPU preconditioners. Multigrid in CUDA memory and GPU-aware MPI
+   are done.
 
 **Progress in G1.**
 
@@ -988,8 +1008,8 @@ residual.
   - Adopted as decision 7. It needs `Scalar` and `Dual` in a `no_std` crate and a build step
     for the PTX.
 
-**Progress in G2.** G2 is done; NCCL reductions and GPU-aware MPI wait for a machine with
-several GPUs, since this one has one.
+**Progress in G2.** G2 is done; NCCL reductions wait for a machine with several GPUs, since
+this one has one. GPU-aware MPI came in G3.
 
 - The device belongs to the `Comm` (decision 8). `Device` in `oxpetsc-core` holds the memory
   space and, for CUDA, the context. `Env` reads `-device (host|separate|cuda)` for the world and
@@ -1022,13 +1042,16 @@ several GPUs, since this one has one.
   under a lock: the first handle takes 6 ms and each later one 0.8 ms, which clones and casts
   paid before. Processes that share a GPU through MPS each have their own. cuSPARSE loads
   complex scalars with aligned instructions, so `alpha` and `beta` are 16-byte aligned. Device row
-  pointers are `LocalIndex`. The host CSR arrays stay the reference copy. The
-  device copy is made at the first product, and its values are copied again when the matrix
-  state changes (`MatCopyToDevice` in `-log_view`), so assembly, `blocks_mut`, `scale`, `shift`,
-  and `set_diagonal` need no device code.
-- The star forest packs roots on the device, sends them through host memory, and unpacks on the
-  device (`Sf::bcast_device_begin`). Leaves in owner order, as matrix ghosts are, are copied in
-  without a kernel, and a process without sends skips the copy to the host.
+  pointers are `LocalIndex`. Assembled matrices keep the host CSR arrays as the reference
+  copy; matrices built on the device (G3) have only the device copy until something reads the
+  host blocks, which downloads them once. The device copy is made at the first product, shared
+  by clones since G3 (states are unique in the process), and its values are copied again when
+  the matrix state changes (`MatCopyToDevice` in `-log_view`), so assembly, `blocks_mut`,
+  `scale`, `shift`, and `set_diagonal` need no device code.
+- The star forest packs roots on the device, sends them through host memory (or from device
+  buffers with GPU-aware MPI, G3), and unpacks on the device (`Sf::bcast_device_begin`). Leaves
+  in owner order, as matrix ghosts are, are copied in without a kernel, and a process without
+  sends skips the copy to the host.
 - Jacobi and the identity apply in CUDA memory through `LocalPc::setup_vectors` and
   `apply_vectors`. ILU and `-pc_precision single` return `Unsupported` there.
 - `oxpetsc_vec::cuda` (`oxpetsc::cuda`) gives other crates `DeviceArray`, `launch`, and the CUDA C
@@ -1064,6 +1087,59 @@ several GPUs, since this one has one.
   0.78 to 0.99, the AD Jacobian 0.34 to 0.50 of C's finite-difference Jacobian, and the function
   evaluation 1.36 to 1.69 times C's. On the GPU, KSPSolve takes 0.82 to 0.94 and the total 1.02
   to 1.10.
+
+**Progress in G3.** Multigrid in CUDA memory (decision 19) and GPU-aware MPI are done;
+residuals, AD, and assembly on the device and CUDA Graphs remain.
+
+- `Mg` and `-pc_type sa` set up and cycle in CUDA memory. The cycle runs Chebyshev with
+  Jacobi or point-block Jacobi (`NodeBlocks::apply_vector`, one thread per row in the host's
+  order) and the coarse solve on the device. Gauss-Seidel is refused there.
+- Matrices built on the device (`CsrMat::from_device_rows`, products, transposes) keep only
+  the device copy; `blocks()` downloads the host blocks once on first use.
+- First products: B's remote rows are gathered on the device, A's blocks and B's rows are
+  joined into one CSR each, cuSPARSE's SpGEMM gives the pattern, rows are split into the
+  diagonal and off-diagonal blocks on the device (off-process columns numbered on the host),
+  and our values kernel fills them in the host's order. Transposes: the diagonal block by
+  csr2csc, the off-diagonal block through the host when it has entries.
+- `Da` interpolations are written by a kernel per row. Smoothed aggregation on the device:
+  the strength graph from node pairs, MIS aggregation with hashed priorities (states exchanged
+  through the graph's star forest), tentative interpolation from per-aggregate Gram matrices,
+  and smoothing with Jacobi or node-block scaling. Diagonal inverses and node-block inverses
+  are computed there.
+- The stream-ordered memory pool keeps freed memory: SpGEMM asks for buffers of 1.5 GB at
+  2049x2049, and with the default release threshold the pool returned them at each
+  synchronization, so mapping them again took 40 ms per product.
+- Coarse solvers: each process's rows of the coarse inverse, from transposed faer solves and
+  applied in one kernel (`DenseRows`, the default up to 4096 rows), cuSOLVER's dense LU
+  (`dense-lu`), or the host LU (`lu`, the default above 4096 rows).
+- `Product::update` on the device: one warp per row of the product and one lane per entry,
+  each lane summing its entry over the row of A in the host's order, with B's rows found by
+  binary search and remote rows uploaded sorted by product column. Values agree with the host
+  bit for bit (`gpu-check`). A 3-D, 3-component resetup takes 0.21 s against 1.10 s on the
+  host.
+- `CsrMat` clones share the device copy, and states are unique in the process, so the copy
+  holds the values of the state it was last made current for. Before, multigrid's copy of the
+  operator was uploaded again in the first cycle.
+- `-gpu_aware_mpi auto|on|off`: `Comm::gpu_aware` asks MPI through `MPIX_Query_cuda_support`
+  (MPICH, Open MPI) on every process. With it, the star forest packs on the device, waits on
+  the stream, and passes device buffers to `Comm::exchange_raw`. MPICH 5.0.0 here reports CUDA
+  support; on the one GPU, ex2 on 2 processes solves in about the same time either way.
+- cuSPARSE's `CSR_ALG2` in CUDA 12.8 drops `y` from `y += A x` when one row of the block has
+  entries, which the restriction's off-process blocks on 4 processes have. Such blocks use the
+  row kernel; 3000 random blocks then agree with the host.
+- `make compare-cuda` also runs ex29 against PCMG on C's CUDA build (`-dm_vec_type cuda
+  -dm_mat_type aijcusparse`): 207 configurations (the 252 of the host comparison without
+  Gauss-Seidel) on 1, 2, and 4 processes match.
+- Timing on one RTX 3090 (`GPU=1 scripts/bench.py ex29`, 1025x1025 and 2049x2049): totals
+  0.50 to 0.83 of C's. With `-log_view_gpu_time`, PCSetUp takes 0.39 to 0.54 of C's time
+  (0.29 s against 0.74 s at 2049x2049), and KSPSolve 0.83 to 0.89 with V-cycles and 0.83
+  with W-cycles; without it, KSPSolve takes 0.90 to 1.09 and 1.14 to 1.18, since each launch
+  costs us more than C on the coarse levels. With the setup on the host, PCSetUp took 1.48
+  to 1.88.
+- ex2 with smoothed aggregation against GAMG on the GPU (`CONFIGS=cg+sa`), 1000x1000 and
+  2000x2000: totals 0.32 to 0.46 of GAMG's time; with `-log_view_gpu_time`, PCSetUp 0.17 to
+  0.29 (0.39 s against 2.23 s at 2000x2000) and KSPSolve 0.62 to 0.69, with 12 and 16
+  iterations against 14 and 17. With the aggregation on the host, PCSetUp took 1.56 to 1.62.
 
 ## 16. Unstructured meshes
 

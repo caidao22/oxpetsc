@@ -58,11 +58,21 @@ option_choices!(Smoother {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CoarseSolver {
-    /// Sparse LU of the whole coarse matrix on every process (feature `faer`).
+    /// Sparse LU of the whole coarse matrix on every process (feature `faer`), solved in host
+    /// memory.
     Lu,
+    /// Each process's rows of the inverse of the coarse matrix, from the LU factors, applied as
+    /// a dense product: one kernel in CUDA memory.
+    Inverse,
+    /// Dense LU of the whole coarse matrix on every process by cuSOLVER, in CUDA memory.
+    DenseLu,
 }
 
-option_choices!(CoarseSolver { "lu" => CoarseSolver::Lu });
+option_choices!(CoarseSolver {
+    "lu" => CoarseSolver::Lu,
+    "inverse" => CoarseSolver::Inverse,
+    "dense-lu" => CoarseSolver::DenseLu,
+});
 
 /// How the coarse operators are formed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,8 +109,9 @@ pub struct Config {
     pub point_blocks: bool,
     /// Smoother iterations before and after each coarse correction.
     pub sweeps: u32,
-    /// The coarse solver.
-    pub coarse_solver: CoarseSolver,
+    /// The coarse solver. `None` selects LU in host memory, or the inverse in CUDA memory for
+    /// up to 4096 rows.
+    pub coarse_solver: Option<CoarseSolver>,
     /// The ends of the Chebyshev interval, as fractions of the largest estimated eigenvalue of
     /// the Jacobi-preconditioned operator.
     pub chebyshev_range: (f64, f64),
@@ -120,7 +131,7 @@ impl Default for Config {
             smoother: Smoother::Chebyshev,
             point_blocks: true,
             sweeps: 2,
-            coarse_solver: CoarseSolver::Lu,
+            coarse_solver: None,
             chebyshev_range: (0.1, 1.1),
             estimate_steps: 10,
             view: false,
@@ -153,7 +164,10 @@ impl Config {
         let sweeps = "smoother iterations before and after each coarse correction";
         self.sweeps = o.read("sweeps", self.sweeps, sweeps)?;
         let coarse = "solver on the coarsest level";
-        self.coarse_solver = o.read("coarse_solver", self.coarse_solver, coarse)?;
+        let default = "lu in host memory, inverse in CUDA memory up to 4096 rows";
+        if let Some(c) = o.read_optional("coarse_solver", default, coarse)? {
+            self.coarse_solver = Some(c);
+        }
         let low = "lower end of the Chebyshev interval, relative to the largest eigenvalue";
         self.chebyshev_range.0 = o.read("chebyshev_min", self.chebyshev_range.0, low)?;
         let high = "upper end of the Chebyshev interval, relative to the largest eigenvalue";
@@ -446,11 +460,9 @@ impl<T: Scalar> Mg<T> {
             match transfer {
                 StateTransfer::Inject(ms) => ms[k].mult(fine, coarse)?,
                 StateTransfer::Scaled(weights) => {
-                    t[k].1.mult(fine, coarse)?;
-                    let w = weights[k].as_slice();
-                    for (v, &w) in coarse.as_mut_slice().iter_mut().zip(w) {
-                        *v /= w;
-                    }
+                    let mut restricted = coarse.duplicate();
+                    t[k].1.mult(fine, &mut restricted)?;
+                    coarse.pointwise_divide(&restricted, &weights[k])?;
                 }
             }
         }
@@ -557,9 +569,9 @@ impl<T: Scalar> Pc<T> for Mg<T> {
             T::NAME
         );
         ensure!(
-            pmat.rows().space() == MemSpace::Host,
+            pmat.rows().space() != MemSpace::Cuda || self.config.smoother != Smoother::GaussSeidel,
             Unsupported,
-            "multigrid runs on matrices in host memory"
+            "Gauss-Seidel smoothing runs in host memory; use the Chebyshev smoother"
         );
         self.config.check()?;
         let _e = log_event!("PCSetUp");
@@ -586,8 +598,8 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                 |n: &Option<Arc<NullSpace<T>>>| n.as_ref().map_or(0, |n| Arc::as_ptr(n) as usize);
             let key = (
                 pmat.rows().clone(),
-                pmat.diag_block().pattern_id(),
-                pmat.offd_block().pattern_id(),
+                pmat.pattern_ids().0,
+                pmat.pattern_ids().1,
                 address(&self.null_space),
                 address(&self.near_null),
             );
@@ -699,9 +711,7 @@ impl<T: Scalar> Pc<T> for Mg<T> {
         };
         let mut ops = ops.into_iter();
         let coarse_op = ops.next().expect("at least one level");
-        let coarse = match config.coarse_solver {
-            CoarseSolver::Lu => CoarseLu::new(&coarse_op, border.as_ref())?,
-        };
+        let coarse = CoarseLu::new(&coarse_op, border.as_ref(), config.coarse_solver)?;
         let range = config.chebyshev_range;
         let mut levels = Vec::with_capacity(transfers.len());
         let finest = transfers.len();
@@ -725,6 +735,10 @@ impl<T: Scalar> Pc<T> for Mg<T> {
             spaces.push(space);
         }
         for (k, ((a, (p, r)), space)) in ops.zip(transfers).zip(spaces).enumerate() {
+            // In CUDA memory, the copies happen here rather than in the first cycle.
+            for m in [&a, p, r] {
+                m.sync_device()?;
+            }
             let smoother = match config.smoother {
                 Smoother::Chebyshev => LevelSmoother::Chebyshev(Chebyshev::new(
                     &a,

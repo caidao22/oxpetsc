@@ -1,12 +1,20 @@
 //! Distributed CSR matrices (PETSc's `MATAIJ`) and their assembly.
 
+#[cfg(feature = "cuda")]
+use crate::cuda::{DeviceOperand, Parts};
 use crate::{Csr, Operator};
 use oxpetsc_core::{GlobalIndex, LocalIndex, ReduceOp, Result, Scalar, ensure, log, log_event};
 use oxpetsc_vec::{Layout, Sf, Vector};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_STATE: AtomicU64 = AtomicU64::new(1);
+
+/// A state no matrix has had, so that equal states mean equal values, also between clones.
+fn next_state() -> u64 {
+    NEXT_STATE.fetch_add(1, Ordering::Relaxed)
+}
 
 /// How [`MatBuilder`] combines entries given more than once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,10 +35,10 @@ pub enum InsertMode {
 pub struct CsrMat<T: Scalar> {
     rows: Arc<Layout>,
     cols: Arc<Layout>,
-    diag: Csr<T>,
-    offd: Csr<T>,
-    // The groups of rows with off-diagonal entries.
-    offd_groups: Vec<(usize, usize)>,
+    // The blocks in host memory. A matrix computed in CUDA memory has none until host code
+    // reads them, which copies them from the device.
+    host: OnceLock<Blocks<T>>,
+    shape: Shape,
     garray: Vec<GlobalIndex>,
     sf: Arc<Sf>,
     id: u64,
@@ -39,21 +47,78 @@ pub struct CsrMat<T: Scalar> {
     device: crate::cuda::DeviceCopy<T>,
 }
 
+/// A matrix's blocks in host memory.
+#[derive(Clone, Debug)]
+pub(crate) struct Blocks<T> {
+    pub(crate) diag: Csr<T>,
+    pub(crate) offd: Csr<T>,
+    // The groups of rows with off-diagonal entries.
+    pub(crate) offd_groups: Vec<(usize, usize)>,
+}
+
+impl<T: Scalar> Blocks<T> {
+    pub(crate) fn new(diag: Csr<T>, offd: Csr<T>) -> Self {
+        Blocks {
+            offd_groups: offd.nonempty_groups(),
+            diag,
+            offd,
+        }
+    }
+}
+
+/// The sizes and patterns of a matrix's blocks, known wherever the blocks are.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shape {
+    pub(crate) nrows: usize,
+    // Entries and pattern identifiers of the diagonal and off-diagonal blocks.
+    pub(crate) nnz: [usize; 2],
+    pub(crate) patterns: [u64; 2],
+}
+
+impl Shape {
+    /// The shape of blocks with new patterns.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn new(nrows: usize, nnz: [usize; 2]) -> Shape {
+        Shape {
+            nrows,
+            nnz,
+            patterns: [crate::csr::new_pattern_id(), crate::csr::new_pattern_id()],
+        }
+    }
+
+    fn of<T: Scalar>(b: &Blocks<T>) -> Shape {
+        Shape {
+            nrows: b.diag.nrows(),
+            nnz: [b.diag.nnz(), b.offd.nnz()],
+            patterns: [b.diag.pattern_id(), b.offd.pattern_id()],
+        }
+    }
+}
+
 // By hand, so that a clone gets its own identifier: solvers key preconditioners on it.
 impl<T: Scalar> Clone for CsrMat<T> {
     fn clone(&self) -> Self {
+        // Clones share the device copy (states are unique), unless the device copy alone holds
+        // the values, which another clone could then overwrite.
+        #[cfg(feature = "cuda")]
+        let device = if self.host.get().is_some() {
+            self.device.clone()
+        } else {
+            self.device
+                .deep_clone()
+                .unwrap_or_else(|e| panic!("copying a matrix in CUDA memory failed: {e}"))
+        };
         CsrMat {
             rows: self.rows.clone(),
             cols: self.cols.clone(),
-            diag: self.diag.clone(),
-            offd: self.offd.clone(),
-            offd_groups: self.offd_groups.clone(),
+            host: self.host.clone(),
+            shape: self.shape,
             garray: self.garray.clone(),
             sf: self.sf.clone(),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            state: 0,
+            state: self.state,
             #[cfg(feature = "cuda")]
-            device: Default::default(),
+            device,
         }
     }
 }
@@ -74,14 +139,57 @@ impl<T: Scalar> CsrMat<T> {
         self.rows.comm()
     }
 
-    /// The diagonal block: local rows and the columns this process owns, numbered from 0.
+    /// The diagonal block: local rows and the columns this process owns, numbered from 0. A
+    /// matrix computed in CUDA memory copies its blocks to the host first.
     pub fn diag_block(&self) -> &Csr<T> {
-        &self.diag
+        &self.blocks().diag
     }
 
     /// The off-diagonal block: local rows and the other columns, numbered by [`CsrMat::garray`].
+    /// A matrix computed in CUDA memory copies its blocks to the host first.
     pub fn offd_block(&self) -> &Csr<T> {
-        &self.offd
+        &self.blocks().offd
+    }
+
+    /// The pattern identifiers of the diagonal and off-diagonal blocks ([`Csr::pattern_id`]),
+    /// without copying blocks from CUDA memory.
+    pub fn pattern_ids(&self) -> (u64, u64) {
+        (self.shape.patterns[0], self.shape.patterns[1])
+    }
+
+    /// The blocks in host memory, copied from the device copy if only it holds them.
+    pub(crate) fn blocks(&self) -> &Blocks<T> {
+        if let Some(b) = self.host.get() {
+            return b;
+        }
+        self.load()
+    }
+
+    #[cfg(feature = "cuda")]
+    fn load(&self) -> &Blocks<T> {
+        self.host.get_or_init(|| {
+            self.device
+                .download(&self.shape, self.state)
+                .unwrap_or_else(|e| panic!("copying a matrix from CUDA memory failed: {e}"))
+        })
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    fn load(&self) -> &Blocks<T> {
+        unreachable!("without CUDA, matrices have their blocks in host memory")
+    }
+
+    /// Whether the blocks are in host memory.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn on_host(&self) -> bool {
+        self.host.get().is_some()
+    }
+
+    /// The host blocks for writing; the values change.
+    fn blocks_for_writing(&mut self) -> &mut Blocks<T> {
+        self.blocks();
+        self.values_changed();
+        self.host.get_mut().expect("loaded above")
     }
 
     /// The global column of each off-diagonal block column, increasing.
@@ -92,18 +200,153 @@ impl<T: Scalar> CsrMat<T> {
     /// The diagonal and off-diagonal blocks, for changing values. The sparsity pattern stays
     /// fixed. Marks the values as changed.
     pub fn blocks_mut(&mut self) -> (&mut Csr<T>, &mut Csr<T>) {
-        self.state += 1;
-        (&mut self.diag, &mut self.offd)
+        let b = self.blocks_for_writing();
+        (&mut b.diag, &mut b.offd)
     }
 
-    /// The star forest from owned columns to the off-diagonal block's columns.
-    pub(crate) fn column_sf(&self) -> &Sf {
+    /// Marks the values as changed.
+    fn values_changed(&mut self) {
+        self.state = next_state();
+    }
+
+    /// The device copy and what refreshing it reads.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn device_parts(&self) -> DeviceOperand<'_, T> {
+        (
+            &self.device,
+            Parts {
+                host: self.host.get(),
+                sf: &self.sf,
+                state: self.state,
+                kernel: self.comm().device().mat_mult(),
+            },
+        )
+    }
+
+    /// Marks the values as changed by a device kernel that wrote them in the device copy,
+    /// which then alone holds them.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn device_values_changed(&mut self) {
+        self.values_changed();
+        self.host = OnceLock::new();
+        self.device.set_state(self.state);
+    }
+
+    /// The device copy for a kernel that writes all values: made if missing, its own if
+    /// shared, its values left as they are.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn device_for_writing(
+        &mut self,
+        cuda: &Arc<oxpetsc_core::cuda::Cuda>,
+    ) -> Result<&crate::cuda::DeviceCopy<T>> {
+        self.device
+            .make_unique(cuda, self.host.get(), &self.shape, self.state)?;
+        Ok(&self.device)
+    }
+
+    /// A matrix whose blocks `device` holds in CUDA memory alone, with off-diagonal columns
+    /// `garray`. Collective.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    pub(crate) fn from_device(
+        rows: Arc<Layout>,
+        cols: Arc<Layout>,
+        device: crate::cuda::DeviceCopy<T>,
+        shape: Shape,
+        garray: Vec<GlobalIndex>,
+    ) -> Result<CsrMat<T>> {
+        let sf = Sf::from_global_indices(&cols, &garray)?;
+        let state = next_state();
+        device.set_state(state);
+        Ok(CsrMat {
+            rows,
+            cols,
+            host: OnceLock::new(),
+            shape,
+            garray,
+            sf: Arc::new(sf),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            state,
+            device,
+        })
+    }
+
+    /// A matrix with host blocks `diag` and `offd`. Collective through `Sf` creation by the
+    /// caller.
+    fn with_blocks(
+        rows: Arc<Layout>,
+        cols: Arc<Layout>,
+        blocks: Blocks<T>,
+        garray: Vec<GlobalIndex>,
+        sf: Arc<Sf>,
+    ) -> CsrMat<T> {
+        let shape = Shape::of(&blocks);
+        CsrMat {
+            rows,
+            cols,
+            host: OnceLock::from(blocks),
+            shape,
+            garray,
+            sf,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            state: next_state(),
+            #[cfg(feature = "cuda")]
+            device: Default::default(),
+        }
+    }
+
+    /// Runs `f` on the diagonal and off-diagonal blocks in CUDA memory, copied there first if
+    /// needed, for kernels that read them. Kernels queued on the device's stream see the
+    /// blocks; they must not write them.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if the matrix's communicator has no CUDA device.
+    /// - `Unsupported` if `T` has no CUDA kernels.
+    /// - Errors of `f`, and `Device` if a copy fails.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    pub fn with_device_blocks<R>(
+        &self,
+        f: impl FnOnce(&crate::cuda::DeviceBlock, &crate::cuda::DeviceBlock) -> Result<R>,
+    ) -> Result<R> {
+        let Some(cuda) = self.comm().device().cuda() else {
+            oxpetsc_core::bail!(Incompatible, "the matrix's communicator has no CUDA device");
+        };
+        let (copy, parts) = self.device_parts();
+        copy.with_blocks(cuda, &parts, |d, o| f(&d.view(), &o.view()))
+    }
+
+    /// As [`CsrMat::with_device_blocks`], for kernels that write values (not the pattern). The
+    /// values change; the device copy then alone holds them.
+    ///
+    /// # Errors
+    ///
+    /// As [`CsrMat::with_device_blocks`].
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    pub fn with_device_values_mut<R>(
+        &mut self,
+        f: impl FnOnce(&crate::cuda::DeviceBlock, &crate::cuda::DeviceBlock) -> Result<R>,
+    ) -> Result<R> {
+        let Some(cuda) = self.comm().device().cuda().cloned() else {
+            oxpetsc_core::bail!(Incompatible, "the matrix's communicator has no CUDA device");
+        };
+        self.device_for_writing(&cuda)?;
+        let r = self.with_device_blocks(f);
+        self.device_values_changed();
+        r
+    }
+
+    /// The star forest from owned columns to the off-diagonal block's columns
+    /// ([`CsrMat::garray`]), which a product uses to fetch the entries of `x` it needs.
+    pub fn column_sf(&self) -> &Sf {
         &self.sf
     }
 
     /// The number of entries stored on this process.
     pub fn local_nnz(&self) -> usize {
-        self.diag.nnz() + self.offd.nnz()
+        self.shape.nnz[0] + self.shape.nnz[1]
     }
 
     /// An identifier unique to this matrix in the process. Clones and casts get new identifiers.
@@ -111,8 +354,9 @@ impl<T: Scalar> CsrMat<T> {
         self.id
     }
 
-    /// A counter that increases whenever the values change. Solvers use it with [`CsrMat::id`] to
-    /// know when to rebuild preconditioners.
+    /// The state of the values (PETSc's `MatStateGet`). It changes whenever the values change, to
+    /// a value that increases and that no other matrix in the process has had. Clones keep it.
+    /// Solvers use it with [`CsrMat::id`] to know when to rebuild preconditioners.
     pub fn state(&self) -> u64 {
         self.state
     }
@@ -120,8 +364,9 @@ impl<T: Scalar> CsrMat<T> {
     /// The entries of local row `i`, as global column and value, ordered by column.
     pub fn row(&self, i: usize) -> Vec<(GlobalIndex, T)> {
         let cstart = self.cols.start();
-        let (dc, dv) = self.diag.row(i);
-        let (oc, ov) = self.offd.row(i);
+        let b = self.blocks();
+        let (dc, dv) = b.diag.row(i);
+        let (oc, ov) = b.offd.row(i);
         let mut entries: Vec<(GlobalIndex, T)> = dc
             .iter()
             .map(|&c| c as GlobalIndex + cstart)
@@ -151,14 +396,42 @@ impl<T: Scalar> CsrMat<T> {
         let _e = log_event!("MatTranspose");
         let comm = self.comm().clone();
         let (size, rstart, cstart) = (comm.size(), self.rows.start(), self.cols.start());
+        // In CUDA memory, the diagonal block transposes there; the off-diagonal block is read
+        // on the host, downloaded if only the device holds it and it has entries.
+        #[cfg(feature = "cuda")]
+        let device = match self.comm().device().cuda() {
+            Some(cuda) if oxpetsc_vec::cuda::suffix::<T>().is_some() => {
+                let (copy, parts) = self.device_parts();
+                let pattern = self.shape.patterns[1];
+                let host = self.host.get();
+                Some(copy.with_blocks(cuda, &parts, |d, o| {
+                    let offd = match host {
+                        Some(_) => None,
+                        None if o.nnz() == 0 => Some(None),
+                        None => Some(Some(o.download(pattern)?)),
+                    };
+                    Ok((cuda, crate::cuda::transpose_block(cuda, d)?, offd))
+                })?)
+            }
+            _ => None,
+        };
+        #[cfg(feature = "cuda")]
+        let offd_block = match &device {
+            Some((_, _, Some(o))) => o.as_ref(),
+            _ => Some(&self.blocks().offd),
+        };
+        #[cfg(not(feature = "cuda"))]
+        let offd_block = Some(&self.blocks().offd);
         // Entries (column, row, value) for the owner of each off-process column.
         let mut outgoing: Vec<Vec<(GlobalIndex, GlobalIndex, T)>> = vec![Vec::new(); size];
-        for i in 0..self.rows.local_size() {
-            let (oc, ov) = self.offd.row(i);
-            for (&c, &v) in oc.iter().zip(ov) {
-                let g = self.garray[c as usize];
-                let owner = self.cols.owner(g).expect("columns have owners");
-                outgoing[owner].push((g, rstart + i as GlobalIndex, v));
+        if let Some(offd_block) = offd_block {
+            for i in 0..self.rows.local_size() {
+                let (oc, ov) = offd_block.row(i);
+                for (&c, &v) in oc.iter().zip(ov) {
+                    let g = self.garray[c as usize];
+                    let owner = self.cols.owner(g).expect("columns have owners");
+                    outgoing[owner].push((g, rstart + i as GlobalIndex, v));
+                }
             }
         }
         let counts: Vec<u64> = outgoing.iter().map(|o| o.len() as u64).collect();
@@ -190,22 +463,6 @@ impl<T: Scalar> CsrMat<T> {
         let mut garray = cols_in.clone();
         garray.sort_unstable();
         garray.dedup();
-        let mut optr = vec![0; n + 1];
-        for &r in &rows_in {
-            optr[(r - cstart) as usize + 1] += 1;
-        }
-        for i in 0..n {
-            optr[i + 1] += optr[i];
-        }
-        let mut next = optr.clone();
-        let mut ocol = vec![0 as LocalIndex; rows_in.len()];
-        let mut oval = vec![T::zero(); rows_in.len()];
-        for ((&r, &c), &v) in rows_in.iter().zip(&cols_in).zip(&values_in) {
-            let slot = &mut next[(r - cstart) as usize];
-            ocol[*slot] = garray.binary_search(&c).expect("a received column") as LocalIndex;
-            oval[*slot] = v;
-            *slot += 1;
-        }
         let too_many = garray.len() > LocalIndex::MAX as usize;
         comm.all_ok(if too_many {
             Err(oxpetsc_core::Error::new(
@@ -218,12 +475,41 @@ impl<T: Scalar> CsrMat<T> {
         } else {
             Ok(())
         })?;
-        let offd = Csr::from_parts(n, garray.len(), optr, ocol, oval);
+        let offd = || {
+            let mut optr = vec![0; n + 1];
+            for &r in &rows_in {
+                optr[(r - cstart) as usize + 1] += 1;
+            }
+            for i in 0..n {
+                optr[i + 1] += optr[i];
+            }
+            let mut next = optr.clone();
+            let mut ocol = vec![0 as LocalIndex; rows_in.len()];
+            let mut oval = vec![T::zero(); rows_in.len()];
+            for ((&r, &c), &v) in rows_in.iter().zip(&cols_in).zip(&values_in) {
+                let slot = &mut next[(r - cstart) as usize];
+                ocol[*slot] = garray.binary_search(&c).expect("a received column") as LocalIndex;
+                oval[*slot] = v;
+                *slot += 1;
+            }
+            Csr::from_parts(n, garray.len(), optr, ocol, oval)
+        };
+        #[cfg(feature = "cuda")]
+        if let Some((cuda, diag, _)) = device {
+            let shape = Shape::new(n, [diag.nnz(), rows_in.len()]);
+            let offd = if rows_in.is_empty() {
+                crate::cuda::DevCsr::empty(cuda, n)?
+            } else {
+                crate::cuda::DevCsr::new(cuda, &offd())?
+            };
+            let copy = crate::cuda::DeviceCopy::from_blocks(cuda, diag, offd)?;
+            return CsrMat::from_device(self.cols.clone(), self.rows.clone(), copy, shape, garray);
+        }
         CsrMat::from_blocks(
             self.cols.clone(),
             self.rows.clone(),
-            self.diag.transpose(),
-            offd,
+            self.blocks().diag.transpose(),
+            offd(),
             garray,
         )
     }
@@ -242,7 +528,7 @@ impl<T: Scalar> CsrMat<T> {
         Ok(())
     }
 
-    /// Computes `y = A x`. Collective.
+    /// Computes `y = A x` (PETSc's `MatMult`). Collective.
     ///
     /// # Errors
     ///
@@ -254,32 +540,43 @@ impl<T: Scalar> CsrMat<T> {
     pub fn mult(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         self.check_vectors(x, y)?;
         let _e = log_event!("MatMult");
-        let flops = (2 * self.local_nnz()).saturating_sub(self.diag.nrows()) as f64;
+        let flops = (2 * self.local_nnz()).saturating_sub(self.shape.nrows) as f64;
         #[cfg(feature = "cuda")]
         if let Some(cuda) = self.comm().device().cuda() {
-            let parts = crate::cuda::Parts {
-                diag: &self.diag,
-                offd: &self.offd,
-                sf: &self.sf,
-                state: self.state,
-                kernel: self.comm().device().mat_mult(),
-            };
-            self.device.mult(cuda, parts, x, y)?;
+            let (copy, parts) = self.device_parts();
+            copy.mult(cuda, parts, x, y, false)?;
             log::add_flops(flops);
             return Ok(());
         }
         let (x, y) = (x.cpu()?, y.cpu_mut()?);
+        let b = self.blocks();
         let pending = self.sf.bcast_begin(x)?;
-        self.diag.mult_unchecked(x, y);
+        b.diag.mult_unchecked(x, y);
         let mut ghosts = self.cols.buffer::<T>(self.garray.len());
         pending.end(ghosts.cpu_mut()?)?;
-        self.offd
-            .mult_add_groups_unchecked(&self.offd_groups, ghosts.cpu()?, y);
+        b.offd
+            .mult_add_groups_unchecked(&b.offd_groups, ghosts.cpu()?, y);
         log::add_flops(flops);
         Ok(())
     }
 
-    /// Computes `y = y + A x`. Collective.
+    /// Copies the values to the device now, in CUDA memory, instead of at the next product.
+    ///
+    /// # Errors
+    ///
+    /// - `Unsupported` if the matrix is in CUDA memory and `T` has no CUDA kernels.
+    /// - `Device` if a copy fails.
+    #[track_caller]
+    pub fn sync_device(&self) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = self.comm().device().cuda() {
+            let (copy, parts) = self.device_parts();
+            copy.sync(cuda, &parts)?;
+        }
+        Ok(())
+    }
+
+    /// Computes `y = y + A x` (PETSc's `MatMultAdd`). Collective.
     ///
     /// # Errors
     ///
@@ -287,20 +584,22 @@ impl<T: Scalar> CsrMat<T> {
     #[track_caller]
     pub fn mult_add(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         self.check_vectors(x, y)?;
-        #[cfg(feature = "cuda")]
-        if self.comm().device().cuda().is_some() {
-            let mut t = y.duplicate();
-            self.mult(x, &mut t)?;
-            return y.axpy(T::one(), &t);
-        }
         let _e = log_event!("MatMultAdd");
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = self.comm().device().cuda() {
+            let (copy, parts) = self.device_parts();
+            copy.mult(cuda, parts, x, y, true)?;
+            log::add_flops((2 * self.local_nnz()) as f64);
+            return Ok(());
+        }
         let (x, y) = (x.cpu()?, y.cpu_mut()?);
+        let b = self.blocks();
         let pending = self.sf.bcast_begin(x)?;
-        self.diag.mult_add_unchecked(x, y);
+        b.diag.mult_add_unchecked(x, y);
         let mut ghosts = self.cols.buffer::<T>(self.garray.len());
         pending.end(ghosts.cpu_mut()?)?;
-        self.offd
-            .mult_add_groups_unchecked(&self.offd_groups, ghosts.cpu()?, y);
+        b.offd
+            .mult_add_groups_unchecked(&b.offd_groups, ghosts.cpu()?, y);
         log::add_flops((2 * self.local_nnz()) as f64);
         Ok(())
     }
@@ -359,6 +658,50 @@ impl<T: Scalar> CsrMat<T> {
         build(rows.clone(), cols.clone(), &rowptr, &entries, |&e| e)
     }
 
+    /// Creates a matrix in CUDA memory from the rows this process owns, as kernels computed them
+    /// there; the blocks stay on the device until host code reads them. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if the layouts have different communicators, there is not one row per
+    ///   owned row, or the rows' communicator has no CUDA device.
+    /// - `OutOfRange` if the entries or off-process columns exceed the local index limit.
+    /// - `Device` if a kernel or copy fails.
+    /// - `Remote` if an error happens on another process.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    pub fn from_device_rows(
+        rows: &Arc<Layout>,
+        cols: &Arc<Layout>,
+        entries: &crate::cuda::DeviceRows<T>,
+    ) -> Result<CsrMat<T>> {
+        let comm = rows.comm();
+        let built = (|| {
+            ensure!(
+                comm.is_same(cols.comm()) && entries.nrows() == rows.local_size(),
+                Incompatible,
+                "device rows need one row per owned row and layouts on one communicator"
+            );
+            let Some(cuda) = comm.device().cuda() else {
+                oxpetsc_core::bail!(
+                    Incompatible,
+                    "device rows need a communicator with a CUDA device"
+                );
+            };
+            let (copy, shape, garray) =
+                crate::cuda::assemble_rows(cuda, entries, cols.start(), cols.end())?;
+            ensure!(
+                garray.len() <= LocalIndex::MAX as usize,
+                OutOfRange,
+                "{} off-process columns exceed the local index limit",
+                garray.len()
+            );
+            Ok((copy, shape, garray))
+        })();
+        let (copy, shape, garray) = comm.all_ok(built)?;
+        CsrMat::from_device(rows.clone(), cols.clone(), copy, shape, garray)
+    }
+
     /// Creates a matrix from its blocks: `offd` numbers its columns by `garray`, which must be
     /// increasing and hold no owned column. Columns of `garray` that no entry uses are dropped.
     /// Collective.
@@ -396,19 +739,13 @@ impl<T: Scalar> CsrMat<T> {
             (offd, kept)
         };
         let sf = Sf::from_global_indices(&cols, &garray)?;
-        Ok(CsrMat {
-            offd_groups: offd.nonempty_groups(),
-            diag,
-            offd,
+        Ok(CsrMat::with_blocks(
             rows,
             cols,
+            Blocks::new(diag, offd),
             garray,
-            sf: Arc::new(sf),
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            state: 0,
-            #[cfg(feature = "cuda")]
-            device: Default::default(),
-        })
+            Arc::new(sf),
+        ))
     }
 
     #[track_caller]
@@ -425,16 +762,47 @@ impl<T: Scalar> CsrMat<T> {
     ///
     /// # Errors
     ///
-    /// `Incompatible` if the row and column layouts differ.
+    /// - `Incompatible` if the row and column layouts differ.
+    /// - `Device` if a kernel in CUDA memory fails.
     #[track_caller]
     pub fn diagonal(&self) -> Result<Vector<T>> {
+        self.diagonal_or_inverse(false)
+    }
+
+    /// The inverse of the diagonal, with one for a zero or missing entry, as Jacobi uses it.
+    /// The matrix must be square.
+    ///
+    /// # Errors
+    ///
+    /// As [`CsrMat::diagonal`].
+    #[track_caller]
+    pub fn diagonal_inverse(&self) -> Result<Vector<T>> {
+        self.diagonal_or_inverse(true)
+    }
+
+    #[track_caller]
+    fn diagonal_or_inverse(&self, invert: bool) -> Result<Vector<T>> {
         self.check_square()?;
-        let d = self.diag.diagonal_positions().into_iter();
-        Vector::from_vec(
-            &self.rows,
-            d.map(|pos| pos.map_or(T::zero(), |k| self.diag.values()[k]))
-                .collect(),
-        )
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = self.comm().device().cuda()
+            && oxpetsc_vec::cuda::suffix::<T>().is_some()
+        {
+            let mut d = Vector::new(&self.rows);
+            let (copy, parts) = self.device_parts();
+            copy.diagonal(cuda, &parts, invert, &mut d)?;
+            return Ok(d);
+        }
+        let diag = &self.blocks().diag;
+        let d = diag.diagonal_positions().into_iter();
+        let entry = |pos: Option<usize>| {
+            let v = pos.map_or(T::zero(), |k| diag.values()[k]);
+            match invert {
+                false => v,
+                true if v == T::zero() => T::one(),
+                true => T::one() / v,
+            }
+        };
+        Vector::from_vec(&self.rows, d.map(entry).collect())
     }
 
     /// Sets the diagonal entries to the values of `d` (PETSc's `MatDiagonalSet()` with
@@ -452,7 +820,7 @@ impl<T: Scalar> CsrMat<T> {
             Incompatible,
             "the diagonal needs the layout of the matrix"
         );
-        let positions = self.diag.diagonal_positions();
+        let positions = self.blocks().diag.diagonal_positions();
         if let Some(i) = positions.iter().position(Option::is_none) {
             oxpetsc_core::bail!(
                 ArgWrong,
@@ -460,19 +828,19 @@ impl<T: Scalar> CsrMat<T> {
                 self.rows.start() + i as GlobalIndex
             );
         }
-        let values = self.diag.values_mut();
-        for (k, &v) in positions.into_iter().flatten().zip(d.host_view().iter()) {
+        let d = d.host_view();
+        let values = self.blocks_for_writing().diag.values_mut();
+        for (k, &v) in positions.into_iter().flatten().zip(d.iter()) {
             values[k] = v;
         }
-        self.state += 1;
         Ok(())
     }
 
     /// Sets every stored entry to zero, keeping the pattern.
     pub fn zero_entries(&mut self) {
-        self.diag.values_mut().fill(T::zero());
-        self.offd.values_mut().fill(T::zero());
-        self.state += 1;
+        let b = self.blocks_for_writing();
+        b.diag.values_mut().fill(T::zero());
+        b.offd.values_mut().fill(T::zero());
     }
 
     /// Adds or sets a dense block of entries in place, given row by row, as when filling a
@@ -520,9 +888,11 @@ impl<T: Scalar> CsrMat<T> {
             rows.len() * cols.len(),
             values.len()
         );
-        self.state += 1;
         let (rstart, rend) = (self.rows.start(), self.rows.end());
         let (cstart, cend) = (self.cols.start(), self.cols.end());
+        self.blocks_for_writing();
+        let b = self.host.get_mut().expect("loaded for writing");
+        let garray = &self.garray;
         for (i, &r) in rows.iter().enumerate() {
             ensure!(
                 (rstart..rend).contains(&r),
@@ -532,10 +902,10 @@ impl<T: Scalar> CsrMat<T> {
             let lr = (r - rstart) as usize;
             for (j, &c) in cols.iter().enumerate() {
                 let (block, local) = if (cstart..cend).contains(&c) {
-                    (&mut self.diag, Some(c - cstart))
+                    (&mut b.diag, Some(c - cstart))
                 } else {
-                    let k = self.garray.binary_search(&c).ok();
-                    (&mut self.offd, k.map(|k| k as GlobalIndex))
+                    let k = garray.binary_search(&c).ok();
+                    (&mut b.offd, k.map(|k| k as GlobalIndex))
                 };
                 let (rowptr, cols_of, vals) = block.pattern_values_mut();
                 let (lo, hi) = (rowptr[lr], rowptr[lr + 1]);
@@ -560,9 +930,9 @@ impl<T: Scalar> CsrMat<T> {
 
     /// Multiplies all entries by `a`.
     pub fn scale(&mut self, a: T) {
-        self.diag.values_mut().iter_mut().for_each(|v| *v *= a);
-        self.offd.values_mut().iter_mut().for_each(|v| *v *= a);
-        self.state += 1;
+        let b = self.blocks_for_writing();
+        b.diag.values_mut().iter_mut().for_each(|v| *v *= a);
+        b.offd.values_mut().iter_mut().for_each(|v| *v *= a);
     }
 
     /// Adds `a` to every diagonal entry. Every row must store its diagonal entry.
@@ -574,7 +944,7 @@ impl<T: Scalar> CsrMat<T> {
     #[track_caller]
     pub fn shift(&mut self, a: T) -> Result<()> {
         self.check_square()?;
-        let positions = self.diag.diagonal_positions();
+        let positions = self.blocks().diag.diagonal_positions();
         if let Some(i) = positions.iter().position(Option::is_none) {
             oxpetsc_core::bail!(
                 ArgWrong,
@@ -582,10 +952,10 @@ impl<T: Scalar> CsrMat<T> {
                 self.rows.start() + i as GlobalIndex
             );
         }
+        let values = self.blocks_for_writing().diag.values_mut();
         for k in positions.into_iter().flatten() {
-            self.diag.values_mut()[k] += a;
+            values[k] += a;
         }
-        self.state += 1;
         Ok(())
     }
 
@@ -596,11 +966,12 @@ impl<T: Scalar> CsrMat<T> {
     /// `Comm` if the communication library fails.
     #[track_caller]
     pub fn norm_frobenius(&self) -> Result<T::Real> {
-        let local: T::Real = self
+        let b = self.blocks();
+        let local: T::Real = b
             .diag
             .values()
             .iter()
-            .chain(self.offd.values())
+            .chain(b.offd.values())
             .map(|v| v.abs_sqr())
             .sum();
         Ok(self.comm().all_reduce(local, ReduceOp::Sum)?.sqrt())
@@ -608,19 +979,18 @@ impl<T: Scalar> CsrMat<T> {
 
     /// A copy converted to another scalar type, with a new identifier.
     pub fn cast<U: Scalar>(&self) -> CsrMat<U> {
-        CsrMat {
-            rows: self.rows.clone(),
-            cols: self.cols.clone(),
-            diag: self.diag.cast(),
-            offd: self.offd.cast(),
-            offd_groups: self.offd_groups.clone(),
-            garray: self.garray.clone(),
-            sf: self.sf.clone(),
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            state: 0,
-            #[cfg(feature = "cuda")]
-            device: Default::default(),
-        }
+        let b = self.blocks();
+        CsrMat::with_blocks(
+            self.rows.clone(),
+            self.cols.clone(),
+            Blocks {
+                diag: b.diag.cast(),
+                offd: b.offd.cast(),
+                offd_groups: b.offd_groups.clone(),
+            },
+            self.garray.clone(),
+            self.sf.clone(),
+        )
     }
 }
 
@@ -986,19 +1356,14 @@ fn build<T: Scalar, E>(
     }
     let sf = Sf::from_global_indices(&cols, &garray)?;
     let offd = Csr::from_parts(nrows, garray.len(), orow, ocol, oval);
-    Ok(CsrMat {
-        diag: Csr::from_parts(nrows, ncols, drow, dcol, dval),
-        offd_groups: offd.nonempty_groups(),
-        offd,
+    let diag = Csr::from_parts(nrows, ncols, drow, dcol, dval);
+    Ok(CsrMat::with_blocks(
         rows,
         cols,
+        Blocks::new(diag, offd),
         garray,
-        sf: Arc::new(sf),
-        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-        state: 0,
-        #[cfg(feature = "cuda")]
-        device: Default::default(),
-    })
+        Arc::new(sf),
+    ))
 }
 
 #[cfg(test)]

@@ -10,6 +10,8 @@ publish.workspace = true
 [features]
 default = ["mpi", "faer"]
 mpi = ["oxpetsc-core/mpi", "oxpetsc-vec/mpi", "oxpetsc-mat/mpi"]
+# Smoothed aggregation's setup in CUDA memory.
+cuda = ["oxpetsc-core/cuda", "oxpetsc-vec/cuda", "oxpetsc-mat/cuda"]
 # Sparse direct solvers from the pure-Rust faer crate.
 faer = ["dep:faer"]
 # hypre's BoomerAMG (-pc_type hypre). Needs HYPRE_DIR with include/ and lib/ at build time and

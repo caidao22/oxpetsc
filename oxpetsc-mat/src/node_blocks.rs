@@ -1,7 +1,9 @@
 //! Nodes of a matrix and the inverses of its diagonal node blocks, for point-block smoothers.
 
 use crate::CsrMat;
-use oxpetsc_core::{RealScalar, Scalar, log};
+use oxpetsc_core::{RealScalar, Result, Scalar, ensure, log};
+use oxpetsc_vec::Vector;
+use std::sync::OnceLock;
 
 /// Runs of rows longer than this are split into nodes of this size.
 const MAX_NODE: usize = 32;
@@ -10,12 +12,11 @@ impl<T: Scalar> CsrMat<T> {
     /// The nodes: runs of consecutive owned rows with the same columns, such as the components
     /// of a grid point, at most 32 rows each. Node `n` holds the local rows `ptr[n]..ptr[n + 1]`.
     pub fn nodes(&self) -> Vec<usize> {
-        let (d, o) = (self.diag_block(), self.offd_block());
-        let n = d.nrows();
+        let same = self.same_rows(true).1;
+        let n = self.rows().local_size();
         let mut ptr = vec![0];
-        for i in 1..n {
-            let same = d.row(i).0 == d.row(i - 1).0 && o.row(i).0 == o.row(i - 1).0;
-            if !same || i - ptr.last().expect("starts at 0") == MAX_NODE {
+        for (i, &s) in same.iter().enumerate().skip(1) {
+            if !s || i - ptr.last().expect("starts at 0") == MAX_NODE {
                 ptr.push(i);
             }
         }
@@ -23,6 +24,34 @@ impl<T: Scalar> CsrMat<T> {
             ptr.push(n);
         }
         ptr
+    }
+
+    /// Whether some node has several rows ([`CsrMat::nodes`]), without copying a matrix from
+    /// CUDA memory.
+    pub fn has_node_blocks(&self) -> bool {
+        self.same_rows(false).0 > 0
+    }
+
+    /// The number of rows (after the first) with the columns of the row before, and with
+    /// `flags`, whether each row does.
+    fn same_rows(&self, flags: bool) -> (usize, Vec<bool>) {
+        #[cfg(feature = "cuda")]
+        if !self.on_host()
+            && let Some(cuda) = self.comm().device().cuda()
+        {
+            let (copy, parts) = self.device_parts();
+            let (count, f) = copy
+                .same_rows(cuda, &parts, flags)
+                .unwrap_or_else(|e| panic!("comparing rows in CUDA memory failed: {e}"));
+            return (count, f.into_iter().map(|v| v != 0).collect());
+        }
+        let (d, o) = (self.diag_block(), self.offd_block());
+        let n = d.nrows();
+        let same: Vec<bool> = (0..n)
+            .map(|i| i > 0 && d.row(i).0 == d.row(i - 1).0 && o.row(i).0 == o.row(i - 1).0)
+            .collect();
+        let count = same.iter().filter(|&&s| s).count();
+        (count, if flags { same } else { Vec::new() })
     }
 }
 
@@ -32,18 +61,45 @@ impl<T: Scalar> CsrMat<T> {
 #[derive(Clone, Debug)]
 pub struct NodeBlocks<T> {
     ptr: Vec<usize>,
-    // Where each node's inverse starts in `inverse`, row-major.
+    // Where each node's inverse starts in `inverse`, row-major, and the total.
     offset: Vec<usize>,
-    inverse: Vec<T>,
+    entries: usize,
+    // In host memory; copied from the device when the inverses were formed there.
+    inverse: OnceLock<Vec<T>>,
+    #[cfg(feature = "cuda")]
+    device: crate::cuda::DeviceBlocks<T>,
 }
 
 impl<T: Scalar> NodeBlocks<T> {
-    /// Inverts the diagonal node blocks of the square matrix `a`.
+    /// Inverts the diagonal node blocks of the square matrix `a`, in CUDA memory if it is
+    /// there.
     pub fn new(a: &CsrMat<T>) -> Self {
         let ptr = a.nodes();
-        let d = a.diag_block();
         let mut offset = Vec::with_capacity(ptr.len());
-        let mut inverse = Vec::new();
+        let mut entries = 0;
+        for w in ptr.windows(2) {
+            offset.push(entries);
+            entries += (w[1] - w[0]) * (w[1] - w[0]);
+        }
+        #[cfg(feature = "cuda")]
+        if !a.on_host()
+            && let Some(cuda) = a.comm().device().cuda()
+            && matches!(oxpetsc_vec::cuda::suffix::<T>(), Some('s' | 'd'))
+        {
+            let (copy, parts) = a.device_parts();
+            let device = copy
+                .node_blocks(cuda, &parts, &ptr, &offset, entries)
+                .unwrap_or_else(|e| panic!("inverting node blocks in CUDA memory failed: {e}"));
+            return NodeBlocks {
+                ptr,
+                offset,
+                entries,
+                inverse: OnceLock::new(),
+                device,
+            };
+        }
+        let d = a.diag_block();
+        let mut inverse = Vec::with_capacity(entries);
         let mut block = Vec::new();
         for w in ptr.windows(2) {
             let (lo, hi) = (w[0], w[1]);
@@ -60,7 +116,6 @@ impl<T: Scalar> NodeBlocks<T> {
                     block[(i - lo) * k + c as usize - lo] = v;
                 }
             }
-            offset.push(inverse.len());
             if !invert(&mut block, k) {
                 block.clear();
                 block.resize(k * k, T::zero());
@@ -79,8 +134,44 @@ impl<T: Scalar> NodeBlocks<T> {
         NodeBlocks {
             ptr,
             offset,
-            inverse,
+            entries,
+            inverse: OnceLock::from(inverse),
+            #[cfg(feature = "cuda")]
+            device: Default::default(),
         }
+    }
+
+    /// The inverses in host memory, copied from the device if formed there.
+    fn host_inverse(&self) -> &[T] {
+        self.inverse.get_or_init(|| {
+            #[cfg(feature = "cuda")]
+            return self
+                .device
+                .download(self.entries)
+                .unwrap_or_else(|e| panic!("copying node blocks from CUDA memory failed: {e}"));
+            #[cfg(not(feature = "cuda"))]
+            unreachable!("without CUDA, the inverses are formed in host memory")
+        })
+    }
+
+    /// Runs `f` with the device addresses of the node offsets (`LocalIndex`, one per node plus
+    /// one), where each inverse starts (`u64`), and the row-major inverses, copied to CUDA
+    /// memory first if needed.
+    ///
+    /// # Errors
+    ///
+    /// - `Unsupported` if `T` has no CUDA kernels.
+    /// - Errors of `f`, and `Device` if a copy fails.
+    #[cfg(feature = "cuda")]
+    pub fn with_device_blocks<R>(
+        &self,
+        cuda: &std::sync::Arc<oxpetsc_core::cuda::Cuda>,
+        f: impl FnOnce(u64, u64, u64) -> Result<R>,
+    ) -> Result<R> {
+        let d = self
+            .device
+            .get(cuda, &self.ptr, &self.offset, || self.host_inverse())?;
+        f(d.0, d.1, d.2)
     }
 
     /// The nodes, as [`CsrMat::nodes`].
@@ -90,13 +181,13 @@ impl<T: Scalar> NodeBlocks<T> {
 
     /// Whether every node has one row, so the blocks are the diagonal.
     pub fn is_pointwise(&self) -> bool {
-        self.ptr.len() == self.offset.len() + 1 && self.inverse.len() == self.offset.len()
+        self.entries == self.offset.len()
     }
 
     /// The inverse of node `n`'s block, row-major.
     pub fn inverse(&self, n: usize) -> &[T] {
         let k = self.ptr[n + 1] - self.ptr[n];
-        &self.inverse[self.offset[n]..self.offset[n] + k * k]
+        &self.host_inverse()[self.offset[n]..self.offset[n] + k * k]
     }
 
     /// `y = D^-1 x` on the owned rows, with `D` the block diagonal.
@@ -105,7 +196,34 @@ impl<T: Scalar> NodeBlocks<T> {
             let (lo, hi) = (self.ptr[n], self.ptr[n + 1]);
             multiply(self.inverse(n), &x[lo..hi], &mut y[lo..hi]);
         }
-        log::add_flops(2.0 * self.inverse.len() as f64);
+        log::add_flops(2.0 * self.entries as f64);
+    }
+
+    /// `y = D^-1 x` on the owned rows of vectors in host or CUDA memory. The blocks are copied
+    /// to the device on first use there.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if the vectors do not have one entry per row of the blocks.
+    /// - `Unsupported` if the vectors are in CUDA memory and `T` has no CUDA kernels.
+    /// - `Device` if a copy or kernel fails.
+    #[track_caller]
+    pub fn apply_vector(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        let n = self.ptr.last().copied().unwrap_or(0);
+        ensure!(
+            x.layout().local_size() == n && y.layout().local_size() == n,
+            Incompatible,
+            "the vectors need {n} local entries"
+        );
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = x.comm().device().cuda() {
+            self.device
+                .apply(cuda, &self.ptr, &self.offset, || self.host_inverse(), x, y)?;
+            log::add_flops(2.0 * self.entries as f64);
+            return Ok(());
+        }
+        self.apply(x.cpu()?, y.cpu_mut()?);
+        Ok(())
     }
 }
 

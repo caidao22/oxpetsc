@@ -122,8 +122,9 @@ comm_data! {
 /// Cloning a `Comm` gives another handle to the same communicator. [`Comm::dup`] creates a new
 /// communicator with the same processes, whose messages cannot mix with the original's.
 ///
-/// Every method except [`Comm::rank`] and [`Comm::size`] is collective: all processes of the
-/// communicator must call it, in the same order.
+/// Constructors, accessors, builders, predicates, and point-to-point operations
+/// ([`Comm::exchange`] and [`Comm::exchange_raw`]) are local. Every other method is collective:
+/// all processes of the communicator must call it, in the same order.
 #[derive(Clone)]
 pub struct Comm {
     backend: Backend,
@@ -499,6 +500,59 @@ impl Comm {
         }
     }
 
+    /// Starts point-to-point messages between buffers the caller owns, such as device memory
+    /// for a GPU-aware MPI: each `(rank, address, len)` in `sends` goes to `rank`, and each in
+    /// `recvs` receives from `rank`. Messages to this process go through MPI too. They complete
+    /// in [`RawExchange::wait`].
+    ///
+    /// # Safety
+    ///
+    /// Every address with a nonzero length must be aligned and point to an allocation of at
+    /// least that many values of `T`, in memory the communication library can reach. Send
+    /// buffers must not be modified, and receive buffers must not be accessed, until the
+    /// messages complete.
+    ///
+    /// # Errors
+    ///
+    /// - `OutOfRange` if a rank is not in the communicator.
+    /// - `Unsupported` on the serial communicator.
+    /// - `Comm` if the communication library fails.
+    #[track_caller]
+    pub unsafe fn exchange_raw<T: CommData>(
+        &self,
+        sends: &[(usize, u64, usize)],
+        recvs: &[(usize, u64, usize)],
+    ) -> Result<RawExchange> {
+        for &(r, _, _) in sends.iter().chain(recvs) {
+            self.check_rank(r)?;
+        }
+        match &self.backend {
+            Backend::Serial => {
+                crate::bail!(Unsupported, "the serial communicator has no raw messages")
+            }
+            #[cfg(feature = "mpi")]
+            // SAFETY: the caller guarantees the buffers.
+            Backend::Mpi(c) => Ok(RawExchange(unsafe {
+                mpi::RawPending::start::<T>(c, sends, recvs)?
+            })),
+        }
+    }
+
+    /// Whether the communication library reports that it reads and writes CUDA memory
+    /// (`MPIX_Query_cuda_support`). False for the serial communicator and for MPI libraries
+    /// without that query. The result is the same on all processes. Collective.
+    ///
+    /// # Errors
+    ///
+    /// `Comm` if the communication library fails.
+    pub fn gpu_aware(&self) -> Result<bool> {
+        match &self.backend {
+            Backend::Serial => Ok(false),
+            #[cfg(feature = "mpi")]
+            Backend::Mpi(_) => self.all_reduce(mpi::cuda_support(), ReduceOp::And),
+        }
+    }
+
     /// Returns whether both handles refer to the same communicator with the same device.
     pub fn is_same(&self, other: &Comm) -> bool {
         if self.device != other.device {
@@ -601,6 +655,26 @@ impl<T: CommData> Exchange<T> {
             .into_iter()
             .map(|d| d.expect("every receive completed"))
             .collect())
+    }
+}
+
+/// Point-to-point messages started by [`Comm::exchange_raw`]. Dropping it without
+/// [`RawExchange::wait`] waits for the messages.
+#[must_use = "messages complete in RawExchange::wait()"]
+pub struct RawExchange(#[cfg(feature = "mpi")] mpi::RawPending);
+
+impl RawExchange {
+    /// Waits for all messages.
+    ///
+    /// # Errors
+    ///
+    /// `Comm` if the communication library fails.
+    #[track_caller]
+    pub fn wait(self) -> Result<()> {
+        #[cfg(feature = "mpi")]
+        return self.0.wait();
+        #[cfg(not(feature = "mpi"))]
+        Ok(())
     }
 }
 

@@ -22,7 +22,13 @@ mpi = [
     "oxpetsc-ts/mpi",
     "oxpetsc-fe/mpi",
 ]
-cuda = ["oxpetsc-core/cuda", "oxpetsc-vec/cuda", "oxpetsc-mat/cuda"]
+cuda = [
+    "oxpetsc-core/cuda",
+    "oxpetsc-vec/cuda",
+    "oxpetsc-mat/cuda",
+    "oxpetsc-ksp/cuda",
+    "oxpetsc-dm/cuda",
+]
 
 [dependencies]
 oxpetsc-core.workspace = true

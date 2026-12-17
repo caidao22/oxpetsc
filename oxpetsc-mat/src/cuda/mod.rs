@@ -1,0 +1,1495 @@
+//! Matrices in CUDA memory.
+//!
+//! An assembled matrix keeps its host blocks; the device copy is made at the first product and
+//! its values are copied again when the matrix state changes. A matrix computed on the device
+//! (products, transposes, interpolations) has only the device copy until host code reads it.
+//! Products use cuSPARSE, or with `-device_mat_mult cpu_order` a kernel whose threads each sum
+//! one row in column order, as the CPU loop does, so products match the CPU bit for bit.
+
+mod build;
+
+pub use build::DeviceRows;
+pub(crate) use build::{ProductInputs, RowGather, assemble_rows, product_rows, transpose_block};
+
+use crate::Csr;
+use crate::csr_mat::{Blocks, Shape};
+use cudarc::cusparse::sys;
+use oxpetsc_core::cuda::Cuda;
+use oxpetsc_core::{
+    Error, ErrorKind, GlobalIndex, LocalIndex, MatMultKernel, Result, Scalar, bail, ensure,
+    log_event,
+};
+use oxpetsc_vec::cuda::{DeviceArray, HEADER, KernelArg, launch, suffix};
+use oxpetsc_vec::{Sf, SfDeviceBuffers, Vector};
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+
+const MODULE: &str = "oxpetsc_mat";
+
+/// Converts a device count or offset, which fits the local index type, to `usize`.
+fn to_usize(i: LocalIndex) -> usize {
+    i as usize
+}
+
+// Row products; in add mode, empty rows are left alone, as on the CPU.
+const KERNELS: &str = r#"
+#define CSRMV(S, T) \
+extern "C" __global__ void csrmv_##S(u64 nrows, const idx* rowptr, const idx* cols, const T* vals, \
+    const T* x, T* y, int add) { \
+  LOOP(i, nrows) { \
+    idx start = rowptr[i], end = rowptr[i + 1]; \
+    if (add && start == end) continue; \
+    T s = mk<T>(0, 0); \
+    for (idx k = start; k < end; k++) s = s + vals[k] * x[cols[k]]; \
+    y[i] = add ? y[i] + s : s; \
+  } }
+CSRMV(s, float)
+CSRMV(d, double)
+CSRMV(c, cx<float>)
+CSRMV(z, cx<double>)
+
+// The first position in c[lo..hi], increasing, that is not below k.
+__device__ __forceinline__ idx find(const idx* c, idx lo, idx hi, idx k) {
+  while (lo < hi) { idx m = lo + (hi - lo) / 2; if (c[m] < k) lo = m + 1; else hi = m; }
+  return lo;
+}
+
+// The first position in oc[lo..hi] whose column maps (by map) to at least k; the mapped
+// columns increase.
+__device__ __forceinline__ idx find_mapped(const idx* oc, const idx* map, idx lo, idx hi, idx k) {
+  while (lo < hi) { idx m = lo + (hi - lo) / 2; if (map[oc[m]] < k) lo = m + 1; else hi = m; }
+  return lo;
+}
+
+// The values of C = A B in C's pattern, one warp per row of C and one lane per entry. Columns
+// are the product's: owned ones below nloc, then the others; B's off-diagonal columns map to
+// them by boffd and C's by kept, and the rows fetched from other processes (rp, rc, rv) are in
+// them, increasing. Each entry sums A's diagonal block against B's rows, then A's off-diagonal
+// block against the fetched rows, in the order of A's entries, as the CPU does.
+#define PRODUCT(S, T) \
+extern "C" __global__ void product_##S(u64 nrows, u64 owned, \
+    const idx* adp, const idx* adc, const T* adv, const idx* aop, const idx* aoc, const T* aov, \
+    const idx* bdp, const idx* bdc, const T* bdv, const idx* bop, const idx* boc, const T* bov, \
+    const idx* rp, const idx* rc, const T* rv, const idx* boffd, const idx* kept, \
+    const idx* cdp, const idx* cdc, T* cdv, const idx* cop, const idx* coc, T* cov) { \
+  idx nloc = (idx)owned; \
+  u64 lane = threadIdx.x % 32; \
+  u64 warps = (u64)gridDim.x * blockDim.x / 32; \
+  for (u64 i = (blockIdx.x * (u64)blockDim.x + threadIdx.x) / 32; i < nrows; i += warps) { \
+    idx d0 = cdp[i], nd = cdp[i + 1] - d0, o0 = cop[i], len = nd + cop[i + 1] - o0; \
+    for (idx e = lane; e < len; e += 32) { \
+      idx k = e < nd ? cdc[d0 + e] : kept[coc[o0 + e - nd]]; \
+      T s = mk<T>(0, 0); \
+      for (idx p = adp[i]; p < adp[i + 1]; p++) { \
+        idx col = adc[p]; \
+        if (k < nloc) { \
+          idx lo = bdp[col], hi = bdp[col + 1], q = find(bdc, lo, hi, k); \
+          if (q < hi && bdc[q] == k) s = s + adv[p] * bdv[q]; \
+        } else { \
+          idx lo = bop[col], hi = bop[col + 1], q = find_mapped(boc, boffd, lo, hi, k); \
+          if (q < hi && boffd[boc[q]] == k) s = s + adv[p] * bov[q]; \
+        } \
+      } \
+      for (idx p = aop[i]; p < aop[i + 1]; p++) { \
+        idx col = aoc[p], lo = rp[col], hi = rp[col + 1], q = find(rc, lo, hi, k); \
+        if (q < hi && rc[q] == k) s = s + aov[p] * rv[q]; \
+      } \
+      if (e < nd) cdv[d0 + e] = s; else cov[o0 + e - nd] = s; \
+    } \
+  } }
+PRODUCT(s, float)
+PRODUCT(d, double)
+PRODUCT(c, cx<float>)
+PRODUCT(z, cx<double>)
+
+// y = D^-1 x with the row-major inverses of the node blocks, one thread per row.
+#define NODES(S, T) \
+extern "C" __global__ void nodes_##S(u64 nrows, const idx* row_node, const idx* ptr, \
+    const u64* offset, const T* inv, const T* x, T* y) { \
+  LOOP(i, nrows) { \
+    idx n = row_node[i], lo = ptr[n], k = ptr[n + 1] - lo; \
+    const T* b = inv + offset[n] + (u64)(i - lo) * k; \
+    T s = mk<T>(0, 0); \
+    for (idx j = 0; j < k; j++) s = s + b[j] * x[lo + j]; \
+    y[i] = s; \
+  } }
+NODES(s, float)
+NODES(d, double)
+NODES(c, cx<float>)
+NODES(z, cx<double>)
+
+// Inverts each node's diagonal block in place at its offset by Gauss-Jordan elimination with
+// partial pivoting, as node_blocks.rs's invert; a singular block (a pivot below 1e-14 of the
+// largest entry) becomes the inverse of its diagonal, with 1 for zeros.
+#define INVERT(S, T) \
+extern "C" __global__ void invert_blocks_##S(u64 nn, const idx* ptr, const u64* offset, \
+    const idx* dp, const idx* dc, const T* dv, T* inverse) { \
+  LOOP(n, nn) { \
+    idx lo = ptr[n], hi = ptr[n + 1], k = hi - lo; \
+    T* a = inverse + offset[n]; \
+    for (idx e = 0; e < k * k; e++) a[e] = (T)0; \
+    for (idx i = lo; i < hi; i++) \
+      for (idx p = find(dc, dp[i], dp[i + 1], lo); p < dp[i + 1] && dc[p] < hi; p++) \
+        a[(i - lo) * k + dc[p] - lo] = dv[p]; \
+    T scale = 0; \
+    for (idx e = 0; e < k * k; e++) scale = fmax(scale, fabs(a[e])); \
+    int ok = scale != 0; \
+    idx swaps[32]; \
+    for (idx c = 0; ok && c < k; c++) { \
+      idx p = c; T best = -1; \
+      for (idx i = c; i < k; i++) if (fabs(a[i * k + c]) >= best) { best = fabs(a[i * k + c]); p = i; } \
+      if ((double)best <= 1e-14 * (double)scale) { ok = 0; break; } \
+      swaps[c] = p; \
+      if (p != c) for (idx j = 0; j < k; j++) { T t = a[p * k + j]; a[p * k + j] = a[c * k + j]; a[c * k + j] = t; } \
+      T inv = (T)1 / a[c * k + c]; \
+      a[c * k + c] = (T)1; \
+      for (idx j = 0; j < k; j++) a[c * k + j] *= inv; \
+      for (idx i = 0; i < k; i++) { \
+        if (i == c) continue; \
+        T f = a[i * k + c]; \
+        if (f != (T)0) { a[i * k + c] = (T)0; for (idx j = 0; j < k; j++) a[i * k + j] -= f * a[c * k + j]; } \
+      } \
+    } \
+    if (ok) { \
+      for (idx c = k - 1; c >= 0; c--) \
+        if (swaps[c] != c) for (idx i = 0; i < k; i++) { T t = a[i * k + c]; a[i * k + c] = a[i * k + swaps[c]]; a[i * k + swaps[c]] = t; } \
+    } else { \
+      for (idx e = 0; e < k * k; e++) a[e] = (T)0; \
+      for (idx j = 0; j < k; j++) { \
+        idx i = lo + j, q = find(dc, dp[i], dp[i + 1], i); \
+        T v = q < dp[i + 1] && dc[q] == i ? dv[q] : (T)0; \
+        a[j * k + j] = v == (T)0 ? (T)1 : (T)1 / v; \
+      } \
+    } \
+  } }
+INVERT(s, float)
+INVERT(d, double)
+
+// The diagonal of the diagonal block (zero where it stores none), or with invert its inverse
+// (one for zero), one thread per row.
+#define DIAGONAL(S, T) \
+extern "C" __global__ void diagonal_##S(u64 nrows, const idx* rowptr, const idx* cols, \
+    const T* vals, int invert, T* d) { \
+  LOOP(i, nrows) { \
+    idx lo = rowptr[i], hi = rowptr[i + 1], q = find(cols, lo, hi, (idx)i); \
+    T v = (q < hi && cols[q] == (idx)i) ? vals[q] : mk<T>(0, 0); \
+    if (invert) v = (re_of(v) == 0 && im_of(v) == 0) ? mk<T>(1, 0) : mk<T>(1, 0) / v; \
+    d[i] = v; \
+  } }
+
+// Counts the rows (after the first) with the columns of the row before; with flags, marks them.
+extern "C" __global__ void same_rows(u64 nrows, const idx* dp, const idx* dc, const idx* op, \
+    const idx* oc, idx* flags, u64* count) {
+  u64 mine = 0;
+  LOOP(i, nrows) {
+    int same = 0;
+    if (i > 0 && dp[i + 1] - dp[i] == dp[i] - dp[i - 1] && op[i + 1] - op[i] == op[i] - op[i - 1]) {
+      same = 1;
+      for (idx k = 0; same && k < dp[i + 1] - dp[i]; k++) same = dc[dp[i] + k] == dc[dp[i - 1] + k];
+      for (idx k = 0; same && k < op[i + 1] - op[i]; k++) same = oc[op[i] + k] == oc[op[i - 1] + k];
+    }
+    if (flags) flags[i] = same;
+    mine += same;
+  }
+  add_count(count, mine);
+}
+DIAGONAL(s, float)
+DIAGONAL(d, double)
+DIAGONAL(c, cx<float>)
+DIAGONAL(z, cx<double>)
+
+// The number of rows with entries, added to count[0].
+extern "C" __global__ void filled_rows(u64 nrows, const idx* rowptr, u64* count) {
+  u64 mine = 0;
+  LOOP(i, nrows) { if (rowptr[i + 1] > rowptr[i]) mine++; }
+  add_count(count, mine);
+}
+
+// y = M b for nrows rows of M, stored by columns, one thread per row.
+#define DENSE(S, T) \
+extern "C" __global__ void dense_##S(u64 nrows, u64 ncols, const T* m, const T* b, T* y) { \
+  LOOP(i, nrows) { \
+    T s = mk<T>(0, 0); \
+    for (u64 j = 0; j < ncols; j++) s = s + m[j * nrows + i] * b[j]; \
+    y[i] = s; \
+  } }
+DENSE(s, float)
+DENSE(d, double)
+DENSE(c, cx<float>)
+DENSE(z, cx<double>)
+"#;
+
+fn source() -> &'static str {
+    static SOURCE: OnceLock<String> = OnceLock::new();
+    SOURCE.get_or_init(|| format!("{HEADER}typedef {} idx;\n{KERNELS}", c_index()))
+}
+
+/// The C type of [`LocalIndex`].
+fn c_index() -> &'static str {
+    if size_of::<LocalIndex>() == 4 {
+        "int"
+    } else {
+        "long long"
+    }
+}
+
+#[track_caller]
+fn check(status: sys::cusparseStatus_t) -> Result<()> {
+    if status == sys::cusparseStatus_t::CUSPARSE_STATUS_SUCCESS {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::Device,
+            format!("cuSPARSE: {status:?}"),
+        ))
+    }
+}
+
+/// A cuSPARSE descriptor of a CSR block.
+struct SpMat(sys::cusparseSpMatDescr_t);
+
+// SAFETY: the descriptor is used by one thread at a time, under the mutex of its DeviceCopy.
+unsafe impl Send for SpMat {}
+
+impl Drop for SpMat {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor is live and dropped once.
+        unsafe { sys::cusparseDestroySpMat(self.0) };
+    }
+}
+
+/// A cuSPARSE descriptor of a vector in device memory.
+struct DnVec(sys::cusparseDnVecDescr_t);
+
+impl DnVec {
+    #[track_caller]
+    fn new(len: usize, ptr: u64, ty: sys::cudaDataType) -> Result<DnVec> {
+        let mut d = std::ptr::null_mut();
+        // SAFETY: creating a descriptor only records the address, length, and type.
+        check(unsafe { sys::cusparseCreateDnVec(&mut d, len as i64, ptr as *mut c_void, ty) })?;
+        Ok(DnVec(d))
+    }
+}
+
+impl Drop for DnVec {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor is live and dropped once.
+        unsafe { sys::cusparseDestroyDnVec(self.0) };
+    }
+}
+
+/// A host scalar aligned as `cuDoubleComplex`, which cuSPARSE loads with aligned instructions.
+#[repr(align(16))]
+struct Aligned<T>(T);
+
+/// The cuSPARSE type of `T`, which has CUDA kernels.
+fn data_type<T: 'static>() -> sys::cudaDataType {
+    match suffix::<T>() {
+        Some('s') => sys::cudaDataType::CUDA_R_32F,
+        Some('d') => sys::cudaDataType::CUDA_R_64F,
+        Some('c') => sys::cudaDataType::CUDA_C_32F,
+        _ => sys::cudaDataType::CUDA_C_64F,
+    }
+}
+
+/// A CSR block in CUDA memory.
+pub(crate) struct DevCsr<T> {
+    nrows: usize,
+    ncols: usize,
+    nnz: usize,
+    // Rows with entries, counted at the first product of a block made on the device.
+    filled: Option<usize>,
+    rowptr: DeviceArray<LocalIndex>,
+    cols: DeviceArray<LocalIndex>,
+    values: DeviceArray<T>,
+    // The cuSPARSE descriptor and work buffer, made at the first library product.
+    spmat: Option<SpMat>,
+    buffer: Option<DeviceArray<u64>>,
+}
+
+impl<T: Scalar> DevCsr<T> {
+    #[track_caller]
+    pub(crate) fn new(cuda: &Arc<Cuda>, a: &Csr<T>) -> Result<Self> {
+        ensure!(
+            a.nnz() <= LocalIndex::MAX as usize,
+            OutOfRange,
+            "{} entries exceed the local index limit of device matrices",
+            a.nnz()
+        );
+        let rowptr: Vec<LocalIndex> = a.rowptr().iter().map(|&p| p as LocalIndex).collect();
+        Ok(DevCsr {
+            nrows: a.nrows(),
+            ncols: a.ncols(),
+            nnz: a.nnz(),
+            filled: Some(rowptr.windows(2).filter(|w| w[0] < w[1]).count()),
+            rowptr: DeviceArray::from_host(cuda, &rowptr)?,
+            cols: DeviceArray::from_host(cuda, a.col_indices())?,
+            values: DeviceArray::from_host(cuda, a.values())?,
+            spmat: None,
+            buffer: None,
+        })
+    }
+
+    /// A block of `nrows` empty rows and no columns.
+    pub(crate) fn empty(cuda: &Arc<Cuda>, nrows: usize) -> Result<Self> {
+        let mut e = DevCsr::from_device(
+            nrows,
+            0,
+            DeviceArray::zeros(cuda, nrows + 1)?,
+            DeviceArray::zeros(cuda, 0)?,
+            DeviceArray::zeros(cuda, 0)?,
+        );
+        e.filled = Some(0);
+        Ok(e)
+    }
+
+    /// A block from device arrays: `nrows + 1` row offsets, and the columns and values.
+    pub(crate) fn from_device(
+        nrows: usize,
+        ncols: usize,
+        rowptr: DeviceArray<LocalIndex>,
+        cols: DeviceArray<LocalIndex>,
+        values: DeviceArray<T>,
+    ) -> Self {
+        debug_assert!(rowptr.len() == nrows + 1 && cols.len() == values.len());
+        DevCsr {
+            nrows,
+            ncols,
+            nnz: cols.len(),
+            filled: None,
+            rowptr,
+            cols,
+            values,
+            spmat: None,
+            buffer: None,
+        }
+    }
+
+    /// The number of entries.
+    pub(crate) fn nnz(&self) -> usize {
+        self.nnz
+    }
+
+    /// A copy in new device buffers.
+    fn deep_clone(&self, cuda: &Arc<Cuda>) -> Result<Self> {
+        let copy = |a: &DeviceArray<LocalIndex>| -> Result<DeviceArray<LocalIndex>> {
+            let mut b = DeviceArray::zeros(cuda, a.len())?;
+            b.copy_from_device(a)?;
+            Ok(b)
+        };
+        let mut values = DeviceArray::zeros(cuda, self.values.len())?;
+        values.copy_from_device(&self.values)?;
+        Ok(DevCsr {
+            nrows: self.nrows,
+            ncols: self.ncols,
+            nnz: self.nnz,
+            filled: self.filled,
+            rowptr: copy(&self.rowptr)?,
+            cols: copy(&self.cols)?,
+            values,
+            spmat: None,
+            buffer: None,
+        })
+    }
+
+    /// The block in host memory, with pattern identifier `pattern`.
+    pub(crate) fn download(&self, pattern: u64) -> Result<Csr<T>> {
+        let mut rowptr = vec![0 as LocalIndex; self.nrows + 1];
+        if self.nnz > 0 {
+            self.rowptr.copy_to_host(&mut rowptr)?;
+        }
+        let mut cols = vec![0 as LocalIndex; self.nnz];
+        self.cols.copy_to_host(&mut cols)?;
+        let mut values = vec![T::zero(); self.nnz];
+        self.values.copy_to_host(&mut values)?;
+        let rowptr = rowptr.into_iter().map(to_usize).collect();
+        Ok(Csr::with_pattern(
+            self.nrows, self.ncols, rowptr, cols, values, pattern,
+        ))
+    }
+
+    /// The number of rows with entries.
+    fn filled(&mut self, cuda: &Arc<Cuda>) -> Result<usize> {
+        if let Some(f) = self.filled {
+            return Ok(f);
+        }
+        let count = DeviceArray::<u64>::zeros(cuda, 1)?;
+        // SAFETY: filled_rows reads rowptr[0..=nrows] and adds to count[0].
+        unsafe {
+            launch(
+                cuda,
+                MODULE,
+                source(),
+                "filled_rows",
+                self.nrows,
+                &[
+                    KernelArg::U64(self.nrows as u64),
+                    KernelArg::U64(self.rowptr.ptr()),
+                    KernelArg::U64(count.ptr()),
+                ],
+            )?;
+        }
+        let mut host = [0];
+        count.copy_to_host(&mut host)?;
+        self.filled = Some(host[0] as usize);
+        Ok(host[0] as usize)
+    }
+
+    /// `y = A x`, or `y += A x` with `add`. `x` and `y` are device addresses of vectors with the
+    /// column and row counts of the block.
+    fn mult(
+        &mut self,
+        cuda: &Arc<Cuda>,
+        kernel: MatMultKernel,
+        x: u64,
+        y: u64,
+        add: bool,
+    ) -> Result<()> {
+        if add && self.nnz == 0 {
+            return Ok(());
+        }
+        // cuSPARSE's CSR_ALG2 (CUDA 12.8) drops `y` from `y += A x` when one row has entries.
+        if kernel == MatMultKernel::CpuOrder || self.filled(cuda)? < 2 {
+            return self.mult_rows(cuda, x, y, add);
+        }
+        cuda.with_cusparse(|h| self.mult_library(cuda, h, x, y, add))
+    }
+
+    /// The product with one thread per row, in the CPU's order.
+    fn mult_rows(&self, cuda: &Cuda, x: u64, y: u64, add: bool) -> Result<()> {
+        let kernel = format!("csrmv_{}", suffix::<T>().expect("checked at the copy"));
+        // SAFETY: csrmv_S reads rowptr[0..=nrows], the cols and values they index, and x at
+        // column indices below the block's column count; it writes y[0..nrows].
+        unsafe {
+            launch(
+                cuda,
+                MODULE,
+                source(),
+                &kernel,
+                self.nrows,
+                &[
+                    KernelArg::U64(self.nrows as u64),
+                    KernelArg::U64(self.rowptr.ptr()),
+                    KernelArg::U64(self.cols.ptr()),
+                    KernelArg::U64(self.values.ptr()),
+                    KernelArg::U64(x),
+                    KernelArg::U64(y),
+                    KernelArg::I32(add.into()),
+                ],
+            )
+        }
+    }
+
+    /// The product by cuSPARSE, with its deterministic CSR algorithm.
+    fn mult_library(
+        &mut self,
+        cuda: &Arc<Cuda>,
+        h: sys::cusparseHandle_t,
+        x: u64,
+        y: u64,
+        add: bool,
+    ) -> Result<()> {
+        let ty = data_type::<T>();
+        let index = if size_of::<LocalIndex>() == 4 {
+            sys::cusparseIndexType_t::CUSPARSE_INDEX_32I
+        } else {
+            sys::cusparseIndexType_t::CUSPARSE_INDEX_64I
+        };
+        if self.spmat.is_none() {
+            let mut d = std::ptr::null_mut();
+            // SAFETY: the arrays hold nrows + 1 offsets and nnz columns and values of the given
+            // types, and outlive every product with the descriptor.
+            check(unsafe {
+                sys::cusparseCreateCsr(
+                    &mut d,
+                    self.nrows as i64,
+                    self.ncols as i64,
+                    self.nnz as i64,
+                    self.rowptr.ptr() as *mut c_void,
+                    self.cols.ptr() as *mut c_void,
+                    self.values.ptr() as *mut c_void,
+                    index,
+                    index,
+                    sys::cusparseIndexBase_t::CUSPARSE_INDEX_BASE_ZERO,
+                    ty,
+                )
+            })?;
+            self.spmat = Some(SpMat(d));
+        }
+        let mat = self.spmat.as_ref().expect("made above").0;
+        let (vx, vy) = (
+            DnVec::new(self.ncols, x, ty)?,
+            DnVec::new(self.nrows, y, ty)?,
+        );
+        let (alpha, beta) = (
+            Aligned(T::one()),
+            Aligned(if add { T::one() } else { T::zero() }),
+        );
+        let (alpha, beta) = (
+            &alpha.0 as *const T as *const c_void,
+            &beta.0 as *const T as *const c_void,
+        );
+        let op = sys::cusparseOperation_t::CUSPARSE_OPERATION_NON_TRANSPOSE;
+        let alg = sys::cusparseSpMVAlg_t::CUSPARSE_SPMV_CSR_ALG2;
+        if self.buffer.is_none() {
+            let mut size = 0;
+            // SAFETY: the handle and descriptors are live; the scalars are host values of type T.
+            check(unsafe {
+                sys::cusparseSpMV_bufferSize(
+                    h, op, alpha, mat, vx.0, beta, vy.0, ty, alg, &mut size,
+                )
+            })?;
+            self.buffer = Some(DeviceArray::zeros(cuda, size.div_ceil(8).max(1))?);
+        }
+        let buffer = self.buffer.as_ref().expect("made above").ptr() as *mut c_void;
+        let mut status = sys::cusparseStatus_t::CUSPARSE_STATUS_SUCCESS;
+        let r = cuda.timed(|| {
+            // SAFETY: as above; x has ncols entries and y nrows, and the buffer has the size
+            // cuSPARSE asked for. The work is queued on the stream of `cuda`.
+            status =
+                unsafe { sys::cusparseSpMV(h, op, alpha, mat, vx.0, beta, vy.0, ty, alg, buffer) };
+            Ok(())
+        });
+        cuda.result(r)?;
+        check(status)
+    }
+}
+
+/// A block of a matrix in CUDA memory, for kernels: `nrows + 1` row offsets and `nnz` columns
+/// (`LocalIndex`) and values, by device address.
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceBlock {
+    /// The number of rows.
+    pub nrows: usize,
+    /// The number of columns.
+    pub ncols: usize,
+    /// The number of entries.
+    pub nnz: usize,
+    /// The address of the row offsets.
+    pub rowptr: u64,
+    /// The address of the columns, increasing in each row.
+    pub cols: u64,
+    /// The address of the values.
+    pub values: u64,
+}
+
+impl<T: Scalar> DevCsr<T> {
+    pub(crate) fn view(&self) -> DeviceBlock {
+        DeviceBlock {
+            nrows: self.nrows,
+            ncols: self.ncols,
+            nnz: self.nnz,
+            rowptr: self.rowptr.ptr(),
+            cols: self.cols.ptr(),
+            values: self.values.ptr(),
+        }
+    }
+}
+
+/// The device copy of a distributed matrix and the buffers of its products.
+struct DevMat<T> {
+    diag: DevCsr<T>,
+    offd: DevCsr<T>,
+    ghosts: DeviceArray<T>,
+    buffers: SfDeviceBuffers<T>,
+    kernel: MatMultKernel,
+    // The matrix state the values were copied at.
+    state: u64,
+}
+
+impl<T: Scalar> DevMat<T> {
+    fn new(
+        cuda: &Arc<Cuda>,
+        diag: DevCsr<T>,
+        offd: DevCsr<T>,
+        kernel: MatMultKernel,
+    ) -> Result<Self> {
+        Ok(DevMat {
+            ghosts: DeviceArray::zeros(cuda, offd.ncols)?,
+            diag,
+            offd,
+            buffers: SfDeviceBuffers::default(),
+            kernel,
+            state: 0,
+        })
+    }
+}
+
+/// The device copy of a [`crate::CsrMat`], made on first use. Clones with host blocks share
+/// it: they have the same pattern, and states are unique, so the copy holds the values of
+/// whichever state it was last made current for.
+pub(crate) struct DeviceCopy<T>(Arc<Mutex<Option<DevMat<T>>>>);
+
+impl<T> Default for DeviceCopy<T> {
+    fn default() -> Self {
+        DeviceCopy(Arc::new(Mutex::new(None)))
+    }
+}
+
+impl<T> Clone for DeviceCopy<T> {
+    fn clone(&self) -> Self {
+        DeviceCopy(self.0.clone())
+    }
+}
+
+impl<T> std::fmt::Debug for DeviceCopy<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceCopy")
+    }
+}
+
+/// The parts of a distributed matrix that a device product reads.
+pub(crate) struct Parts<'a, T> {
+    // The host blocks, if the matrix has them.
+    pub(crate) host: Option<&'a Blocks<T>>,
+    pub(crate) sf: &'a Sf,
+    pub(crate) state: u64,
+    pub(crate) kernel: MatMultKernel,
+}
+
+/// A matrix's device copy and the host parts used to refresh it.
+pub(crate) type DeviceOperand<'a, T> = (&'a DeviceCopy<T>, Parts<'a, T>);
+
+impl<T: Scalar> DeviceCopy<T> {
+    /// `y = A x`, or `y += A x` with `add`, with `x` and `y` in CUDA memory on `cuda`.
+    pub(crate) fn mult(
+        &self,
+        cuda: &Arc<Cuda>,
+        a: Parts<'_, T>,
+        x: &Vector<T>,
+        y: &mut Vector<T>,
+        add: bool,
+    ) -> Result<()> {
+        let mut guard = self.current(cuda, &a)?;
+        let d = guard.as_mut().expect("made by current");
+        let (Some(xp), Some(yp)) = (x.device_ptr(), y.device_ptr_mut()) else {
+            bail!(Unsupported, "a device product needs vectors in CUDA memory");
+        };
+        let pending = a.sf.bcast_device_begin(x, &mut d.buffers)?;
+        d.diag.mult(cuda, d.kernel, xp, yp, add)?;
+        pending.end(&mut d.ghosts)?;
+        d.offd.mult(cuda, d.kernel, d.ghosts.ptr(), yp, true)
+    }
+
+    /// A copy holding the blocks `diag` and `offd` made on the device.
+    pub(crate) fn from_blocks(cuda: &Arc<Cuda>, diag: DevCsr<T>, offd: DevCsr<T>) -> Result<Self> {
+        let d = DevMat::new(cuda, diag, offd, MatMultKernel::default())?;
+        Ok(DeviceCopy(Arc::new(Mutex::new(Some(d)))))
+    }
+
+    /// Makes the device copy current.
+    pub(crate) fn sync(&self, cuda: &Arc<Cuda>, a: &Parts<'_, T>) -> Result<()> {
+        drop(self.current(cuda, a)?);
+        Ok(())
+    }
+
+    /// Records that the device values are those of state `state`.
+    pub(crate) fn set_state(&self, state: u64) {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(d) = guard.as_mut() {
+            d.state = state;
+        }
+    }
+
+    /// The blocks of state `state` in host memory, with the patterns of `shape`.
+    pub(crate) fn download(&self, shape: &Shape, state: u64) -> Result<Blocks<T>> {
+        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(d) = guard.as_ref() else {
+            bail!(
+                ArgWrong,
+                "the matrix has neither host blocks nor a device copy"
+            );
+        };
+        ensure!(
+            d.state == state,
+            ArgWrong,
+            "the device copy holds other values than the matrix"
+        );
+        let _e = log_event!("MatCopyToHost");
+        Ok(Blocks::new(
+            d.diag.download(shape.patterns[0])?,
+            d.offd.download(shape.patterns[1])?,
+        ))
+    }
+
+    /// A copy in new device buffers, or a new empty copy if there is none.
+    pub(crate) fn deep_clone(&self) -> Result<Self> {
+        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(d) = guard.as_ref() else {
+            return Ok(DeviceCopy::default());
+        };
+        let cuda = d.ghosts.cuda();
+        let mut copy = DevMat::new(
+            cuda,
+            d.diag.deep_clone(cuda)?,
+            d.offd.deep_clone(cuda)?,
+            d.kernel,
+        )?;
+        copy.state = d.state;
+        Ok(DeviceCopy(Arc::new(Mutex::new(Some(copy)))))
+    }
+
+    /// Makes the copy this matrix's own and present, for a kernel that writes its values: made
+    /// from `host` if missing, copied if shared.
+    pub(crate) fn make_unique(
+        &mut self,
+        cuda: &Arc<Cuda>,
+        host: Option<&Blocks<T>>,
+        shape: &Shape,
+        state: u64,
+    ) -> Result<()> {
+        if Arc::strong_count(&self.0) > 1 {
+            *self = self.deep_clone()?;
+        }
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            let Some(h) = host else {
+                bail!(
+                    ArgWrong,
+                    "the matrix has neither host blocks nor a device copy"
+                );
+            };
+            let _e = log_event!("MatCopyToDevice");
+            kernels_for::<T>()?;
+            let mut d = DevMat::new(
+                cuda,
+                DevCsr::new(cuda, &h.diag)?,
+                DevCsr::new(cuda, &h.offd)?,
+                MatMultKernel::default(),
+            )?;
+            d.state = state;
+            *guard = Some(d);
+        }
+        debug_assert!(guard.as_ref().is_some_and(|d| d.diag.nnz == shape.nnz[0]));
+        Ok(())
+    }
+
+    /// The diagonal of the matrix, or with `invert` its inverse (one for zero), into `d` in
+    /// CUDA memory.
+    pub(crate) fn diagonal(
+        &self,
+        cuda: &Arc<Cuda>,
+        a: &Parts<'_, T>,
+        invert: bool,
+        d: &mut Vector<T>,
+    ) -> Result<()> {
+        let s = kernels_for::<T>()?;
+        let guard = self.current(cuda, a)?;
+        let m = guard.as_ref().expect("made by current");
+        let Some(dp) = d.device_ptr_mut() else {
+            bail!(
+                Unsupported,
+                "the diagonal of a device matrix goes into CUDA memory"
+            );
+        };
+        // SAFETY: diagonal_S reads the rows of the diagonal block below nrows and writes d,
+        // which holds the nrows owned rows.
+        unsafe {
+            launch(
+                cuda,
+                MODULE,
+                source(),
+                &format!("diagonal_{s}"),
+                m.diag.nrows,
+                &[
+                    KernelArg::U64(m.diag.nrows as u64),
+                    KernelArg::U64(m.diag.rowptr.ptr()),
+                    KernelArg::U64(m.diag.cols.ptr()),
+                    KernelArg::U64(m.diag.values.ptr()),
+                    KernelArg::I32(invert.into()),
+                    KernelArg::U64(dp),
+                ],
+            )
+        }
+    }
+
+    /// The rows (after the first) with the columns of the row before, and with `flags`, a flag
+    /// per row (zero for the first) that marks them.
+    pub(crate) fn same_rows(
+        &self,
+        cuda: &Arc<Cuda>,
+        a: &Parts<'_, T>,
+        flags: bool,
+    ) -> Result<(usize, Vec<LocalIndex>)> {
+        let guard = self.current(cuda, a)?;
+        let m = guard.as_ref().expect("made by current");
+        let n = m.diag.nrows;
+        let f = DeviceArray::<LocalIndex>::zeros(cuda, if flags { n } else { 0 })?;
+        let count = DeviceArray::<u64>::zeros(cuda, 1)?;
+        // SAFETY: same_rows reads the rows of both blocks below nrows, and writes f[0..n] if
+        // asked and adds to count[0].
+        unsafe {
+            launch(
+                cuda,
+                MODULE,
+                source(),
+                "same_rows",
+                n,
+                &[
+                    KernelArg::U64(n as u64),
+                    KernelArg::U64(m.diag.rowptr.ptr()),
+                    KernelArg::U64(m.diag.cols.ptr()),
+                    KernelArg::U64(m.offd.rowptr.ptr()),
+                    KernelArg::U64(m.offd.cols.ptr()),
+                    KernelArg::U64(if flags { f.ptr() } else { 0 }),
+                    KernelArg::U64(count.ptr()),
+                ],
+            )?;
+        }
+        let mut c = [0];
+        count.copy_to_host(&mut c)?;
+        let mut out = vec![0; f.len()];
+        f.copy_to_host(&mut out)?;
+        Ok((c[0] as usize, out))
+    }
+
+    /// Runs `f` on the current device blocks.
+    pub(crate) fn with_blocks<R>(
+        &self,
+        cuda: &Arc<Cuda>,
+        a: &Parts<'_, T>,
+        f: impl FnOnce(&DevCsr<T>, &DevCsr<T>) -> Result<R>,
+    ) -> Result<R> {
+        let guard = self.current(cuda, a)?;
+        let m = guard.as_ref().expect("made by current");
+        f(&m.diag, &m.offd)
+    }
+
+    /// The device copy, made on first use, with the values of state `a.state`.
+    fn current(
+        &self,
+        cuda: &Arc<Cuda>,
+        a: &Parts<'_, T>,
+    ) -> Result<MutexGuard<'_, Option<DevMat<T>>>> {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let stale = || {
+            Error::new(
+                ErrorKind::ArgWrong,
+                "the device copy holds other values than the matrix, which has no host blocks",
+            )
+        };
+        match &mut *guard {
+            Some(d) if d.state == a.state => d.kernel = a.kernel,
+            Some(d) => {
+                d.kernel = a.kernel;
+                let h = a.host.ok_or_else(stale)?;
+                let _e = log_event!("MatCopyToDevice");
+                d.diag.values.copy_from_host(h.diag.values())?;
+                d.offd.values.copy_from_host(h.offd.values())?;
+                d.state = a.state;
+            }
+            slot @ None => {
+                let h = a.host.ok_or_else(stale)?;
+                let _e = log_event!("MatCopyToDevice");
+                kernels_for::<T>()?;
+                let mut d = DevMat::new(
+                    cuda,
+                    DevCsr::new(cuda, &h.diag)?,
+                    DevCsr::new(cuda, &h.offd)?,
+                    a.kernel,
+                )?;
+                d.state = a.state;
+                *slot = Some(d);
+            }
+        }
+        Ok(guard)
+    }
+}
+
+/// Checks that `T` has CUDA kernels.
+#[track_caller]
+fn kernels_for<T: 'static>() -> Result<char> {
+    match suffix::<T>() {
+        Some(s) => Ok(s),
+        None => bail!(
+            Unsupported,
+            "{} has no CUDA kernels",
+            std::any::type_name::<T>()
+        ),
+    }
+}
+
+/// The node blocks of a [`crate::NodeBlocks`] in CUDA memory, made on first use or formed
+/// there. Clones share them.
+#[derive(Default)]
+pub(crate) struct DeviceBlocks<T>(OnceLock<Arc<DevBlocks<T>>>);
+
+struct DevBlocks<T> {
+    row_node: DeviceArray<LocalIndex>,
+    ptr: DeviceArray<LocalIndex>,
+    offset: DeviceArray<u64>,
+    inverse: DeviceArray<T>,
+}
+
+impl<T> Clone for DeviceBlocks<T> {
+    fn clone(&self) -> Self {
+        DeviceBlocks(self.0.clone())
+    }
+}
+
+impl<T> std::fmt::Debug for DeviceBlocks<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceBlocks")
+    }
+}
+
+/// The row nodes, node offsets, and inverse offsets of node blocks, in CUDA memory.
+fn node_maps(
+    cuda: &Arc<Cuda>,
+    ptr: &[usize],
+    offset: &[usize],
+) -> Result<(
+    DeviceArray<LocalIndex>,
+    DeviceArray<LocalIndex>,
+    DeviceArray<u64>,
+)> {
+    let mut row_node = Vec::with_capacity(ptr.last().copied().unwrap_or(0));
+    for (n, w) in ptr.windows(2).enumerate() {
+        row_node.extend(std::iter::repeat_n(n as LocalIndex, w[1] - w[0]));
+    }
+    let ptr: Vec<LocalIndex> = ptr.iter().map(|&p| p as LocalIndex).collect();
+    let offset: Vec<u64> = offset.iter().map(|&o| o as u64).collect();
+    Ok((
+        DeviceArray::from_host(cuda, &row_node)?,
+        DeviceArray::from_host(cuda, &ptr)?,
+        DeviceArray::from_host(cuda, &offset)?,
+    ))
+}
+
+impl<T: Scalar> DeviceCopy<T> {
+    /// The inverses of the matrix's diagonal node blocks (`ptr`, inverses at `offset`, `entries`
+    /// in all), formed in CUDA memory as the host forms them.
+    pub(crate) fn node_blocks(
+        &self,
+        cuda: &Arc<Cuda>,
+        a: &Parts<'_, T>,
+        ptr: &[usize],
+        offset: &[usize],
+        entries: usize,
+    ) -> Result<DeviceBlocks<T>> {
+        let s = kernels_for::<T>()?;
+        let (row_node, dptr, doffset) = node_maps(cuda, ptr, offset)?;
+        let inverse = DeviceArray::<T>::zeros(cuda, entries)?;
+        let nn = ptr.len().saturating_sub(1);
+        self.with_blocks(cuda, a, |d, _| {
+            // SAFETY: invert_blocks_S reads each node's rows of the diagonal block and writes
+            // its k * k inverse at its offset, within the entries.
+            unsafe {
+                launch(
+                    cuda,
+                    MODULE,
+                    source(),
+                    &format!("invert_blocks_{s}"),
+                    nn,
+                    &[
+                        KernelArg::U64(nn as u64),
+                        KernelArg::U64(dptr.ptr()),
+                        KernelArg::U64(doffset.ptr()),
+                        KernelArg::U64(d.rowptr.ptr()),
+                        KernelArg::U64(d.cols.ptr()),
+                        KernelArg::U64(d.values.ptr()),
+                        KernelArg::U64(inverse.ptr()),
+                    ],
+                )
+            }
+        })?;
+        let blocks = DeviceBlocks::default();
+        let _ = blocks.0.set(Arc::new(DevBlocks {
+            row_node,
+            ptr: dptr,
+            offset: doffset,
+            inverse,
+        }));
+        Ok(blocks)
+    }
+}
+
+impl<T: Scalar> DeviceBlocks<T> {
+    /// The blocks in CUDA memory, uploaded from `inverse()` on first use: the addresses of the
+    /// node offsets, the inverse offsets, and the inverses.
+    pub(crate) fn get<'a>(
+        &self,
+        cuda: &Arc<Cuda>,
+        ptr: &[usize],
+        offset: &[usize],
+        inverse: impl FnOnce() -> &'a [T],
+    ) -> Result<(u64, u64, u64)>
+    where
+        T: 'a,
+    {
+        let d = self.blocks(cuda, ptr, offset, inverse)?;
+        Ok((d.ptr.ptr(), d.offset.ptr(), d.inverse.ptr()))
+    }
+
+    fn blocks<'a>(
+        &self,
+        cuda: &Arc<Cuda>,
+        ptr: &[usize],
+        offset: &[usize],
+        inverse: impl FnOnce() -> &'a [T],
+    ) -> Result<&Arc<DevBlocks<T>>>
+    where
+        T: 'a,
+    {
+        if let Some(d) = self.0.get() {
+            return Ok(d);
+        }
+        let (row_node, ptr, offset) = node_maps(cuda, ptr, offset)?;
+        let d = Arc::new(DevBlocks {
+            row_node,
+            ptr,
+            offset,
+            inverse: DeviceArray::from_host(cuda, inverse())?,
+        });
+        Ok(self.0.get_or_init(|| d))
+    }
+
+    /// The `entries` inverses in host memory.
+    pub(crate) fn download(&self, entries: usize) -> Result<Vec<T>> {
+        let Some(d) = self.0.get() else {
+            bail!(ArgWrong, "the node blocks are in neither memory");
+        };
+        let mut v = vec![T::zero(); entries];
+        d.inverse.copy_to_host(&mut v)?;
+        Ok(v)
+    }
+
+    /// `y = D^-1 x` for vectors in CUDA memory on `cuda`, uploading the blocks on first use.
+    pub(crate) fn apply<'a>(
+        &self,
+        cuda: &Arc<Cuda>,
+        ptr: &[usize],
+        offset: &[usize],
+        inverse: impl FnOnce() -> &'a [T],
+        x: &Vector<T>,
+        y: &mut Vector<T>,
+    ) -> Result<()>
+    where
+        T: 'a,
+    {
+        let s = kernels_for::<T>()?;
+        let d = self.blocks(cuda, ptr, offset, inverse)?;
+        let (Some(xp), Some(yp)) = (x.device_ptr(), y.device_ptr_mut()) else {
+            bail!(Unsupported, "a device product needs vectors in CUDA memory");
+        };
+        let n = d.row_node.len();
+        // SAFETY: nodes_S reads row_node[0..n], the node pointers and offsets it names, the
+        // inverse entries of each node (k by k from its offset), and x at the node's rows; it
+        // writes y[0..n]. The vectors hold the n owned rows.
+        unsafe {
+            launch(
+                cuda,
+                MODULE,
+                source(),
+                &format!("nodes_{s}"),
+                n,
+                &[
+                    KernelArg::U64(n as u64),
+                    KernelArg::U64(d.row_node.ptr()),
+                    KernelArg::U64(d.ptr.ptr()),
+                    KernelArg::U64(d.offset.ptr()),
+                    KernelArg::U64(d.inverse.ptr()),
+                    KernelArg::U64(xp),
+                    KernelArg::U64(yp),
+                ],
+            )
+        }
+    }
+}
+
+/// The rows of a dense matrix in CUDA memory, with a buffer for the vectors they multiply.
+pub(crate) struct DeviceDense<T> {
+    m: OnceLock<DeviceArray<T>>,
+    b: Mutex<Option<DeviceArray<T>>>,
+}
+
+impl<T> Default for DeviceDense<T> {
+    fn default() -> Self {
+        DeviceDense {
+            m: OnceLock::new(),
+            b: Mutex::new(None),
+        }
+    }
+}
+
+impl<T: Scalar> DeviceDense<T> {
+    /// `y = M b` for the `nrows` by `b.len()` matrix `m`, stored by columns, with `y` in CUDA
+    /// memory on `cuda`. `m` is uploaded on first use.
+    pub(crate) fn apply(
+        &self,
+        cuda: &Arc<Cuda>,
+        m: &[T],
+        b: &[T],
+        y: &mut Vector<T>,
+    ) -> Result<()> {
+        let s = kernels_for::<T>()?;
+        let dm = match self.m.get() {
+            Some(d) => d,
+            None => {
+                let d = DeviceArray::from_host(cuda, m)?;
+                self.m.get_or_init(|| d)
+            }
+        };
+        let mut guard = self.b.lock().unwrap_or_else(PoisonError::into_inner);
+        let db = match &mut *guard {
+            Some(d) if d.len() == b.len() => d,
+            slot => slot.insert(DeviceArray::zeros(cuda, b.len())?),
+        };
+        db.copy_from_host(b)?;
+        let Some(yp) = y.device_ptr_mut() else {
+            bail!(Unsupported, "a device product needs vectors in CUDA memory");
+        };
+        let nrows = y.layout().local_size();
+        // SAFETY: dense_S reads m[0..nrows * ncols] and b[0..ncols], and writes y[0..nrows].
+        unsafe {
+            launch(
+                cuda,
+                MODULE,
+                source(),
+                &format!("dense_{s}"),
+                nrows,
+                &[
+                    KernelArg::U64(nrows as u64),
+                    KernelArg::U64(b.len() as u64),
+                    KernelArg::U64(dm.ptr()),
+                    KernelArg::U64(db.ptr()),
+                    KernelArg::U64(yp),
+                ],
+            )
+        }
+    }
+}
+
+/// Converts indices to [`LocalIndex`], which the caller has checked they fit.
+fn local_indices(v: &[usize]) -> Vec<LocalIndex> {
+    v.iter().map(|&i| i as LocalIndex).collect()
+}
+
+/// What the values of a product `C = A B` need in CUDA memory besides the three matrices: the
+/// pattern of B's rows from other processes in the product's columns, and where B's and C's
+/// off-diagonal columns are among them.
+pub(crate) struct DeviceProduct<T> {
+    nloc: usize,
+    remote_ptr: DeviceArray<LocalIndex>,
+    remote_index: DeviceArray<LocalIndex>,
+    offd_index: DeviceArray<LocalIndex>,
+    kept: DeviceArray<LocalIndex>,
+    // The remote entries sorted by column within each row, as positions among those fetched,
+    // and their values in that order.
+    order: Vec<usize>,
+    sorted: Vec<T>,
+    remote_values: DeviceArray<T>,
+}
+
+impl<T: Scalar> DeviceProduct<T> {
+    /// The maps of a product with `nloc` owned columns: each remote row's entries
+    /// (`remote_ptr`) and their columns, each of B's off-diagonal columns' column, and the
+    /// column of each of C's off-diagonal columns (`kept`, which [`DeviceProduct::set_kept`]
+    /// can give later).
+    pub(crate) fn new(
+        cuda: &Arc<Cuda>,
+        nloc: usize,
+        remote_ptr: &[usize],
+        remote_index: &[usize],
+        offd_index: &[usize],
+        kept: &[usize],
+    ) -> Result<Self> {
+        kernels_for::<T>()?;
+        ensure!(
+            remote_index.len() <= LocalIndex::MAX as usize,
+            OutOfRange,
+            "{} entries of rows from other processes exceed the local index limit",
+            remote_index.len()
+        );
+        let mut order: Vec<usize> = (0..remote_index.len()).collect();
+        for w in remote_ptr.windows(2) {
+            order[w[0]..w[1]].sort_unstable_by_key(|&e| remote_index[e]);
+        }
+        let sorted_index: Vec<usize> = order.iter().map(|&e| remote_index[e]).collect();
+        Ok(DeviceProduct {
+            nloc,
+            remote_ptr: DeviceArray::from_host(cuda, &local_indices(remote_ptr))?,
+            remote_index: DeviceArray::from_host(cuda, &local_indices(&sorted_index))?,
+            offd_index: DeviceArray::from_host(cuda, &local_indices(offd_index))?,
+            kept: DeviceArray::from_host(cuda, &local_indices(kept))?,
+            sorted: vec![T::zero(); order.len()],
+            order,
+            remote_values: DeviceArray::zeros(cuda, remote_index.len())?,
+        })
+    }
+
+    /// Sets the column of each of C's off-diagonal columns.
+    pub(crate) fn set_kept(&mut self, cuda: &Arc<Cuda>, kept: &[usize]) -> Result<()> {
+        self.kept = DeviceArray::from_host(cuda, &local_indices(kept))?;
+        Ok(())
+    }
+
+    /// Copies the values of B's remote rows to the device, sorted as their columns.
+    pub(crate) fn load_remote(&mut self, remote: &[T]) -> Result<()> {
+        for (v, &e) in self.sorted.iter_mut().zip(&self.order) {
+            *v = remote[e];
+        }
+        self.remote_values.copy_from_host(&self.sorted)
+    }
+
+    /// What forming the product's pattern reads besides the factors.
+    pub(crate) fn inputs<'a>(
+        &'a self,
+        cstart: GlobalIndex,
+        ghosts: &'a [GlobalIndex],
+    ) -> ProductInputs<'a, T> {
+        ProductInputs {
+            remote: (&self.remote_ptr, &self.remote_index, &self.remote_values),
+            offd_index: &self.offd_index,
+            nloc: self.nloc,
+            cstart,
+            ghosts,
+        }
+    }
+
+    /// Computes the values of `c = a b` in `c`'s device copy from the device copies of `a`
+    /// and `b` and the values of B's remote rows. The host values of `c` are left stale.
+    pub(crate) fn values(
+        &mut self,
+        cuda: &Arc<Cuda>,
+        a: DeviceOperand<'_, T>,
+        b: DeviceOperand<'_, T>,
+        c: DeviceOperand<'_, T>,
+        remote: &[T],
+    ) -> Result<()> {
+        let s = kernels_for::<T>()?;
+        self.load_remote(remote)?;
+        // Matrices that share a copy (a matrix and its clones) lock it once, so they must
+        // have the same values.
+        let shared =
+            |x: &DeviceOperand<'_, T>, y: &DeviceOperand<'_, T>| Arc::ptr_eq(&x.0.0, &y.0.0);
+        ensure!(
+            !shared(&a, &c) && !shared(&b, &c) && (!shared(&a, &b) || a.1.state == b.1.state),
+            Unsupported,
+            "a device product's factors and result must not be clones with other values"
+        );
+        let ga = a.0.current(cuda, &a.1)?;
+        let gb = if shared(&a, &b) {
+            None
+        } else {
+            Some(b.0.current(cuda, &b.1)?)
+        };
+        let mut gc = c.0.current(cuda, &c.1)?;
+        let da = ga.as_ref().expect("made by current");
+        let db = gb
+            .as_ref()
+            .map_or(da, |g| g.as_ref().expect("made by current"));
+        let dc = gc.as_mut().expect("made by current");
+        let rows = dc.diag.nrows;
+        // SAFETY: product_S reads the rows of A's blocks below nrows, the rows of B's blocks
+        // and of the remote rows they name, and the maps at the columns stored there, all
+        // within the arrays uploaded from the host product's pattern; it writes C's values in
+        // C's rows below nrows.
+        unsafe {
+            launch(
+                cuda,
+                MODULE,
+                source(),
+                &format!("product_{s}"),
+                32 * rows,
+                &[
+                    KernelArg::U64(rows as u64),
+                    KernelArg::U64(self.nloc as u64),
+                    KernelArg::U64(da.diag.rowptr.ptr()),
+                    KernelArg::U64(da.diag.cols.ptr()),
+                    KernelArg::U64(da.diag.values.ptr()),
+                    KernelArg::U64(da.offd.rowptr.ptr()),
+                    KernelArg::U64(da.offd.cols.ptr()),
+                    KernelArg::U64(da.offd.values.ptr()),
+                    KernelArg::U64(db.diag.rowptr.ptr()),
+                    KernelArg::U64(db.diag.cols.ptr()),
+                    KernelArg::U64(db.diag.values.ptr()),
+                    KernelArg::U64(db.offd.rowptr.ptr()),
+                    KernelArg::U64(db.offd.cols.ptr()),
+                    KernelArg::U64(db.offd.values.ptr()),
+                    KernelArg::U64(self.remote_ptr.ptr()),
+                    KernelArg::U64(self.remote_index.ptr()),
+                    KernelArg::U64(self.remote_values.ptr()),
+                    KernelArg::U64(self.offd_index.ptr()),
+                    KernelArg::U64(self.kept.ptr()),
+                    KernelArg::U64(dc.diag.rowptr.ptr()),
+                    KernelArg::U64(dc.diag.cols.ptr()),
+                    KernelArg::U64(dc.diag.values.ptr()),
+                    KernelArg::U64(dc.offd.rowptr.ptr()),
+                    KernelArg::U64(dc.offd.cols.ptr()),
+                    KernelArg::U64(dc.offd.values.ptr()),
+                ],
+            )
+        }
+    }
+}
+
+/// The LU factors of a dense matrix in CUDA memory, by cuSOLVER, with a buffer for the
+/// right-hand side.
+pub(crate) struct DevLu<T> {
+    n: usize,
+    m: i32,
+    lu: DeviceArray<T>,
+    pivots: DeviceArray<i32>,
+    info: DeviceArray<i32>,
+    rhs: Mutex<DeviceArray<T>>,
+}
+
+#[track_caller]
+fn cusolver_check(status: cudarc::cusolver::sys::cusolverStatus_t) -> Result<()> {
+    if status == cudarc::cusolver::sys::cusolverStatus_t::CUSOLVER_STATUS_SUCCESS {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::Device,
+            format!("cuSOLVER: {status:?}"),
+        ))
+    }
+}
+
+impl<T: Scalar> DevLu<T> {
+    /// Factors the `n` by `n` matrix with entry `(i, j)` at `values[j * n + i]`.
+    pub(crate) fn new(cuda: &Arc<Cuda>, n: usize, values: &[T]) -> Result<Self> {
+        use cudarc::cusolver::sys as cs;
+        let s = kernels_for::<T>()?;
+        ensure!(
+            s == 's' || s == 'd',
+            Unsupported,
+            "the cuSOLVER LU takes real scalars, not {}",
+            std::any::type_name::<T>()
+        );
+        let m = i32::try_from(n)
+            .map_err(|_| Error::new(ErrorKind::OutOfRange, format!("{n} rows are too many")))?;
+        let lu = DeviceArray::from_host(cuda, values)?;
+        let pivots = DeviceArray::<i32>::zeros(cuda, n)?;
+        let info = DeviceArray::<i32>::zeros(cuda, 1)?;
+        cuda.with_cusolver(|h| {
+            let mut lwork = 0;
+            // SAFETY: lu holds n * n values of the type the suffix names; the calls write the
+            // workspace size, then the factors in place, the n pivots, and the info.
+            unsafe {
+                if s == 'd' {
+                    let a = lu.ptr() as *mut f64;
+                    cusolver_check(cs::cusolverDnDgetrf_bufferSize(h, m, m, a, m, &mut lwork))?;
+                    let work = DeviceArray::<f64>::zeros(cuda, lwork.max(1) as usize)?;
+                    cusolver_check(cs::cusolverDnDgetrf(
+                        h,
+                        m,
+                        m,
+                        a,
+                        m,
+                        work.ptr() as *mut f64,
+                        pivots.ptr() as *mut i32,
+                        info.ptr() as *mut i32,
+                    ))
+                } else {
+                    let a = lu.ptr() as *mut f32;
+                    cusolver_check(cs::cusolverDnSgetrf_bufferSize(h, m, m, a, m, &mut lwork))?;
+                    let work = DeviceArray::<f32>::zeros(cuda, lwork.max(1) as usize)?;
+                    cusolver_check(cs::cusolverDnSgetrf(
+                        h,
+                        m,
+                        m,
+                        a,
+                        m,
+                        work.ptr() as *mut f32,
+                        pivots.ptr() as *mut i32,
+                        info.ptr() as *mut i32,
+                    ))
+                }
+            }
+        })?;
+        let mut info_host = [0];
+        info.copy_to_host(&mut info_host)?;
+        ensure!(
+            info_host[0] == 0,
+            ZeroPivot,
+            "the dense LU met a zero pivot at row {}",
+            info_host[0] - 1
+        );
+        Ok(DevLu {
+            n,
+            m,
+            lu,
+            pivots,
+            info,
+            rhs: Mutex::new(DeviceArray::zeros(cuda, n)?),
+        })
+    }
+
+    /// Solves with the right-hand side `b` of length n and copies the solution's entries
+    /// `offset..offset + len`, `len` the local size of `y`, to `y` in CUDA memory.
+    pub(crate) fn solve(
+        &self,
+        cuda: &Arc<Cuda>,
+        b: &[T],
+        offset: usize,
+        y: &mut Vector<T>,
+    ) -> Result<()> {
+        use cudarc::cusolver::sys as cs;
+        let len = y.layout().local_size();
+        ensure!(
+            b.len() == self.n && offset + len <= self.n,
+            Incompatible,
+            "a right-hand side of {} and entries {offset}..{} for a matrix of size {}",
+            b.len(),
+            offset + len,
+            self.n
+        );
+        let Some(yp) = y.device_ptr_mut() else {
+            bail!(
+                Unsupported,
+                "the dense LU solve needs a vector in CUDA memory"
+            );
+        };
+        let mut rhs = self.rhs.lock().unwrap_or_else(PoisonError::into_inner);
+        rhs.copy_from_host(b)?;
+        let m = self.m;
+        let op = cs::cublasOperation_t::CUBLAS_OP_N;
+        cuda.with_cusolver(|h| {
+            // SAFETY: the factors and pivots of new() and the n values of rhs, of the type the
+            // constructor checked; the solve overwrites rhs.
+            unsafe {
+                if suffix::<T>() == Some('d') {
+                    cusolver_check(cs::cusolverDnDgetrs(
+                        h,
+                        op,
+                        m,
+                        1,
+                        self.lu.ptr() as *const f64,
+                        m,
+                        self.pivots.ptr() as *const i32,
+                        rhs.ptr() as *mut f64,
+                        m,
+                        self.info.ptr() as *mut i32,
+                    ))
+                } else {
+                    cusolver_check(cs::cusolverDnSgetrs(
+                        h,
+                        op,
+                        m,
+                        1,
+                        self.lu.ptr() as *const f32,
+                        m,
+                        self.pivots.ptr() as *const i32,
+                        rhs.ptr() as *mut f32,
+                        m,
+                        self.info.ptr() as *mut i32,
+                    ))
+                }
+            }
+        })?;
+        let size = size_of::<T>();
+        // SAFETY: both ranges lie in live device buffers on the device's one stream: rhs holds
+        // n values and y holds len.
+        let r = unsafe {
+            cudarc::driver::result::memcpy_dtod_async(
+                yp,
+                rhs.ptr() + (offset * size) as u64,
+                len * size,
+                cuda.stream().cu_stream(),
+            )
+        };
+        cuda.result(r)
+    }
+}

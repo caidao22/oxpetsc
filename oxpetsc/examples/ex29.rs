@@ -129,7 +129,9 @@ fn rhs(da: &Da, nu: f64, neumann: bool) -> Result<Vector<f64>> {
     let mut b = da.global_vector();
     let r = da.owned();
     {
-        let mut v = da.owned_view_mut::<f64, 1>(&mut b)?;
+        // Filled in host memory, then copied to the device with -device cuda.
+        let mut host = b.host_view_mut();
+        let mut v = da.owned_view::<f64, 1>(&mut host)?;
         for j in r.ys..r.ye {
             for i in r.xs..r.xe {
                 let (x, y) = (i as f64 * hx, j as f64 * hy);

@@ -5,7 +5,7 @@
 use super::eig::hessenberg_eigenvalues;
 use crate::ksp::Context;
 use crate::{BlockPc, Jacobi, NullSpace, Pc, gmres};
-use oxpetsc_core::{GlobalIndex, RealScalar, ReduceOp, Result, Scalar, bail};
+use oxpetsc_core::{GlobalIndex, MemSpace, RealScalar, ReduceOp, Result, Scalar, bail};
 use oxpetsc_mat::{CsrMat, NodeBlocks};
 use oxpetsc_vec::Vector;
 use std::sync::Arc;
@@ -33,6 +33,8 @@ pub(crate) struct Chebyshev<T: Scalar> {
 pub(crate) enum LevelJacobi<T: Scalar> {
     Point(BlockPc<T>),
     Blocks(NodeBlocks<T>),
+    // The inverse diagonal, from the matrix in CUDA memory.
+    Diagonal(Vector<T>),
 }
 
 impl<T: Scalar> Pc<T> for LevelJacobi<T> {
@@ -43,16 +45,18 @@ impl<T: Scalar> Pc<T> for LevelJacobi<T> {
                 *b = NodeBlocks::new(pmat);
                 Ok(())
             }
+            LevelJacobi::Diagonal(d) => {
+                *d = pmat.diagonal_inverse()?;
+                Ok(())
+            }
         }
     }
 
     fn apply(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         match self {
             LevelJacobi::Point(p) => p.apply(x, y),
-            LevelJacobi::Blocks(b) => {
-                b.apply(x.cpu()?, y.cpu_mut()?);
-                Ok(())
-            }
+            LevelJacobi::Blocks(b) => b.apply_vector(x, y),
+            LevelJacobi::Diagonal(d) => y.pointwise_mult(d, x),
         }
     }
 }
@@ -61,11 +65,14 @@ impl<T: Scalar> Pc<T> for LevelJacobi<T> {
 /// process has nodes of several rows. Collective.
 pub(crate) fn jacobi<T: Scalar>(a: &CsrMat<T>, blocks: bool) -> Result<LevelJacobi<T>> {
     if blocks {
-        let b = NodeBlocks::new(a);
-        let several = u64::from(!b.is_pointwise());
-        if a.comm().all_reduce(several, ReduceOp::Max)? > 0 {
-            return Ok(LevelJacobi::Blocks(b));
+        // One node per row means pointwise blocks.
+        let has_blocks = u64::from(a.has_node_blocks());
+        if a.comm().all_reduce(has_blocks, ReduceOp::Max)? > 0 {
+            return Ok(LevelJacobi::Blocks(NodeBlocks::new(a)));
         }
+    }
+    if a.rows().space() == MemSpace::Cuda {
+        return Ok(LevelJacobi::Diagonal(a.diagonal_inverse()?));
     }
     let mut jacobi = BlockPc::new(Box::new(Jacobi::new()));
     jacobi.setup(a)?;

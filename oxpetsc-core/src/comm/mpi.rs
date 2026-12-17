@@ -452,6 +452,125 @@ impl<T: CommData> Drop for Pending<T> {
     }
 }
 
+/// Point-to-point messages in flight between buffers the caller owns, such as device memory
+/// that a GPU-aware MPI reads and writes.
+pub(crate) struct RawPending {
+    comm: Arc<MpiComm>,
+    requests: Vec<ffi::MPI_Request>,
+}
+
+impl RawPending {
+    /// Posts the receives, then the sends. Each message is `(rank, address, length)`.
+    ///
+    /// # Safety
+    ///
+    /// Every address with a nonzero length must be aligned and point to an allocation of at
+    /// least that many values of `T`, in memory MPI can reach. Send buffers must not be
+    /// modified, and receive buffers must not be accessed, until the messages complete.
+    #[track_caller]
+    pub(crate) unsafe fn start<T: CommData>(
+        comm: &Arc<MpiComm>,
+        sends: &[(usize, u64, usize)],
+        recvs: &[(usize, u64, usize)],
+    ) -> Result<RawPending> {
+        let mut pending = RawPending {
+            comm: comm.clone(),
+            requests: Vec::with_capacity(sends.len() + recvs.len()),
+        };
+        for &(source, address, len) in recvs {
+            let n = count(len)?;
+            // SAFETY: the rsmpi constant is a C global that is never written.
+            let mut request = unsafe { ffi::RSMPI_REQUEST_NULL };
+            // SAFETY: the caller guarantees the buffer.
+            comm.env.call("MPI_Irecv", || unsafe {
+                ffi::MPI_Irecv(
+                    address as *mut std::ffi::c_void,
+                    n,
+                    T::mpi_datatype(),
+                    source as c_int,
+                    EXCHANGE_TAG,
+                    comm.raw,
+                    &mut request,
+                )
+            })?;
+            pending.requests.push(request);
+        }
+        for &(dest, address, len) in sends {
+            let n = count(len)?;
+            // SAFETY: as above.
+            let mut request = unsafe { ffi::RSMPI_REQUEST_NULL };
+            // SAFETY: as above.
+            comm.env.call("MPI_Isend", || unsafe {
+                ffi::MPI_Isend(
+                    address as *const std::ffi::c_void,
+                    n,
+                    T::mpi_datatype(),
+                    dest as c_int,
+                    EXCHANGE_TAG,
+                    comm.raw,
+                    &mut request,
+                )
+            })?;
+            pending.requests.push(request);
+        }
+        Ok(pending)
+    }
+
+    /// Waits for all messages.
+    #[track_caller]
+    pub(crate) fn wait(mut self) -> Result<()> {
+        self.wait_all()
+    }
+
+    #[track_caller]
+    fn wait_all(&mut self) -> Result<()> {
+        if self.requests.is_empty() {
+            return Ok(());
+        }
+        let n = count(self.requests.len())?;
+        let requests = self.requests.as_mut_ptr();
+        // SAFETY: requests holds n active or null requests. The rsmpi constant is never written.
+        self.comm.env.call("MPI_Waitall", || unsafe {
+            ffi::MPI_Waitall(n, requests, ffi::RSMPI_STATUSES_IGNORE)
+        })?;
+        self.requests.clear();
+        Ok(())
+    }
+}
+
+impl Drop for RawPending {
+    fn drop(&mut self) {
+        if self.wait_all().is_err() {
+            eprintln!("oxpetsc: waiting for dropped messages failed");
+        }
+    }
+}
+
+/// Whether the MPI library reports that it reads and writes CUDA memory through
+/// `MPIX_Query_cuda_support`. Returns false if the library does not provide the query.
+pub(crate) fn cuda_support() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        #[link(name = "dl")]
+        unsafe extern "C" {
+            fn dlsym(handle: *mut std::ffi::c_void, symbol: *const c_char)
+            -> *mut std::ffi::c_void;
+        }
+        // SAFETY: a null handle is RTLD_DEFAULT on Linux, which searches the loaded libraries.
+        let f = unsafe { dlsym(ptr::null_mut(), c"MPIX_Query_cuda_support".as_ptr()) };
+        if f.is_null() {
+            return false;
+        }
+        // SAFETY: MPICH and Open MPI declare it as int MPIX_Query_cuda_support(void), and MPI
+        // is initialized.
+        let query: unsafe extern "C" fn() -> c_int = unsafe { std::mem::transmute(f) };
+        // SAFETY: as above.
+        unsafe { query() == 1 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
 /// The committed MPI datatype of `count` contiguous `base` values that describes `T`, created on
 /// first use. MPI must be initialized.
 pub(crate) fn contiguous_datatype<T: 'static>(

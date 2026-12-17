@@ -10,6 +10,10 @@
 //! when aggregates come out too small, and coarse levels move to fewer processes when they get
 //! small.
 
+#[cfg(feature = "cuda")]
+#[path = "aggregation_cuda.rs"]
+mod cuda;
+
 use super::chebyshev;
 use crate::NullSpace;
 use oxpetsc_core::{Comm, GlobalIndex, RealScalar, ReduceOp, Result, Scalar, log_event};
@@ -74,7 +78,7 @@ pub(crate) fn build<T: Scalar>(
     let n = a.rows().local_size();
     let mut b = vec![T::zero(); n * k];
     for (j, v) in basis.iter().enumerate() {
-        for (i, &x) in v.as_slice().iter().enumerate() {
+        for (i, &x) in v.host_view().iter().enumerate() {
             b[i * k + j] = x;
         }
     }
@@ -88,7 +92,15 @@ pub(crate) fn build<T: Scalar>(
         if ps.len() + 1 >= max_levels || nfine <= COARSE_ROWS {
             break;
         }
-        let Some((p, coarse, e)) = coarsen(al, &nodes, k, ps.len(), blocks)? else {
+        #[cfg(feature = "cuda")]
+        let level = if cuda::applies(al, k) {
+            cuda::coarsen(al, &nodes, k, ps.len(), blocks)?
+        } else {
+            coarsen(al, &nodes, k, ps.len(), blocks)?
+        };
+        #[cfg(not(feature = "cuda"))]
+        let level = coarsen(al, &nodes, k, ps.len(), blocks)?;
+        let Some((p, coarse, e)) = level else {
             break;
         };
         let nc = p.cols().global_size();
@@ -254,7 +266,7 @@ fn coarsen<T: Scalar>(
         let _e = log_event!("SASmooth");
         let node_blocks = match &jacobi {
             chebyshev::LevelJacobi::Blocks(b) => Some(b),
-            chebyshev::LevelJacobi::Point(_) => None,
+            chebyshev::LevelJacobi::Point(_) | chebyshev::LevelJacobi::Diagonal(_) => None,
         };
         smooth(a, &p0, 4.0 / (3.0 * emax), node_blocks)?
     };
@@ -715,10 +727,8 @@ fn tentative<T: Scalar>(
     let leaf_aggs: Vec<GlobalIndex> = leaves.iter().map(|&n| agg[n]).collect();
     let sf = Sf::from_global_indices(node_layout, &leaf_aggs)?;
     let is_root = |n: usize| agg[n] == start + n as GlobalIndex;
-    // The Gram matrix of a node's rows of `b` times `m`.
-    let gram = |n: usize, m: &[f64]| {
-        let mut g = vec![0.0_f64; kk];
-        let mut q = vec![0.0_f64; k];
+    // Adds to `g` the Gram matrix of a node's rows of `b` times `m`; `q` is scratch.
+    let gram = |n: usize, m: &[f64], g: &mut [f64], q: &mut [f64]| {
         for row in nodes.ptr[n]..nodes.ptr[n + 1] {
             let b = &nodes.b[row * k..(row + 1) * k];
             for (j, qj) in q.iter_mut().enumerate() {
@@ -730,7 +740,6 @@ fn tentative<T: Scalar>(
                 }
             }
         }
-        g
     };
     let identity: Vec<f64> = (0..kk)
         .map(|e| {
@@ -745,22 +754,26 @@ fn tentative<T: Scalar>(
     let mut root_m = vec![0.0_f64; nl * kk];
     let mut root_r = identity.repeat(nl);
     let mut rank = vec![0_usize; nl];
+    let mut contributions = vec![0.0_f64; leaves.len() * kk];
+    let mut q = vec![0.0_f64; k];
     for _ in 0..2 {
-        let contributions: Vec<f64> = leaves
-            .iter()
-            .enumerate()
-            .flat_map(|(l, &n)| gram(n, &leaf_m[l * kk..(l + 1) * kk]))
-            .collect();
+        contributions.fill(0.0);
+        for (l, &n) in leaves.iter().enumerate() {
+            let range = l * kk..(l + 1) * kk;
+            gram(n, &leaf_m[range.clone()], &mut contributions[range], &mut q);
+        }
         let mut sums = vec![0.0_f64; nl * kk];
         sf.reduce_blocks(&contributions, &mut sums, kk, |r, v| *r += v)?;
         for n in (0..nl).filter(|&n| is_root(n)) {
             let (m2, r2, r) = orthonormalize(&sums[n * kk..(n + 1) * kk], k);
-            let m1 = if root_m[n * kk..(n + 1) * kk].iter().all(|&x| x == 0.0) {
-                identity.clone()
+            let previous = &root_m[n * kk..(n + 1) * kk];
+            let m1 = if previous.iter().all(|&x| x == 0.0) {
+                identity.as_slice()
             } else {
-                root_m[n * kk..(n + 1) * kk].to_vec()
+                previous
             };
-            root_m[n * kk..(n + 1) * kk].copy_from_slice(&matmul(&m1, &m2, k));
+            let m = matmul(m1, &m2, k);
+            root_m[n * kk..(n + 1) * kk].copy_from_slice(&m);
             let r1 = root_r[n * kk..(n + 1) * kk].to_vec();
             root_r[n * kk..(n + 1) * kk].copy_from_slice(&matmul(&r2, &r1, k));
             rank[n] = r;
@@ -897,7 +910,7 @@ fn smooth<T: Scalar>(
     let mut ap = a.matmul(p0)?;
     let diag = a.diagonal()?;
     let weights: Vec<T> = diag
-        .as_slice()
+        .host_view()
         .iter()
         .map(|&d| {
             if d == T::zero() {

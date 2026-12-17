@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex};
 /// A CUDA device as oxpetsc uses it: one context and one stream, so stream order alone orders
 /// every kernel, copy, and free. Kernels come from CUDA C compiled with NVRTC on first use.
 pub struct Cuda {
-    // The cuSPARSE handle, made on first use. Declared first, so it is destroyed before the
-    // stream and context it uses.
+    // The cuSPARSE and cuSOLVER handles, made on first use. Declared first, so they are
+    // destroyed before the stream and context they use.
     cusparse: Mutex<Option<Cusparse>>,
+    cusolver: Mutex<Option<Cusolver>>,
     ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
     arch: String,
@@ -76,10 +77,34 @@ impl Cuda {
         // SAFETY: all work on this context goes through the one stream below, so stream order
         // already orders every use and free of a buffer, which is what event tracking ensures.
         unsafe { ctx.disable_event_tracking() };
+        // Freed memory stays in the stream-ordered pool: by default the pool returns it at each
+        // synchronization, and mapping it again makes large temporary buffers slow.
+        {
+            use cudarc::driver::sys;
+            let mut pool = std::ptr::null_mut();
+            let mut keep = u64::MAX;
+            // SAFETY: the context is current on this thread after `new`; pool and keep are valid
+            // pointers for the calls.
+            let r = unsafe {
+                ctx.bind_to_thread().map_err(device_error)?;
+                let r = sys::cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device());
+                if r == sys::CUresult::CUDA_SUCCESS {
+                    sys::cuMemPoolSetAttribute(
+                        pool,
+                        sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+                        (&raw mut keep).cast(),
+                    )
+                } else {
+                    r
+                }
+            };
+            r.result().map_err(device_error)?;
+        }
         let stream = ctx.new_stream().map_err(device_error)?;
         let (major, minor) = ctx.compute_capability().map_err(device_error)?;
         let cuda = Cuda {
             cusparse: Mutex::default(),
+            cusolver: Mutex::default(),
             ctx,
             stream,
             arch: format!("sm_{major}{minor}"),
@@ -175,6 +200,25 @@ impl Cuda {
         let mut slot = self.cusparse.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
             *slot = Some(Cusparse::new(&self.stream)?);
+        }
+        f(slot.as_ref().expect("made above").0)
+    }
+
+    /// Runs `f` with the device's dense cuSOLVER handle, made on first use, as
+    /// [`Cuda::with_cusparse`].
+    ///
+    /// # Errors
+    ///
+    /// - `Device` if cuSOLVER cannot be loaded or fails to start.
+    /// - The error of `f`.
+    #[track_caller]
+    pub fn with_cusolver<R>(
+        &self,
+        f: impl FnOnce(cudarc::cusolver::sys::cusolverDnHandle_t) -> Result<R>,
+    ) -> Result<R> {
+        let mut slot = self.cusolver.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(Cusolver::new(&self.stream)?);
         }
         f(slot.as_ref().expect("made above").0)
     }
@@ -298,6 +342,51 @@ impl Drop for Cusparse {
     fn drop(&mut self) {
         // SAFETY: the handle is live and dropped once.
         let _ = unsafe { cudarc::cusparse::result::destroy(self.0) };
+    }
+}
+
+/// A dense cuSOLVER handle bound to a stream.
+struct Cusolver(cudarc::cusolver::sys::cusolverDnHandle_t);
+
+// SAFETY: the handle is used by one thread at a time, under the mutex of its `Cuda`.
+unsafe impl Send for Cusolver {}
+
+impl Cusolver {
+    #[track_caller]
+    fn new(stream: &CudaStream) -> Result<Cusolver> {
+        use cudarc::cusolver::sys as cs;
+        // SAFETY: loading the library runs only its own initializers.
+        let present = unsafe { cs::is_culib_present() };
+        crate::ensure!(
+            present,
+            Device,
+            "cuSOLVER (libcusolver) cannot be loaded; add the CUDA lib64 directory to \
+             LD_LIBRARY_PATH"
+        );
+        let status = |s: cs::cusolverStatus_t| {
+            if s == cs::cusolverStatus_t::CUSOLVER_STATUS_SUCCESS {
+                Ok(())
+            } else {
+                Err(Error::new(ErrorKind::Device, format!("cuSOLVER: {s:?}")))
+            }
+        };
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: the call writes a new handle.
+        status(unsafe { cs::cusolverDnCreate(&mut handle) })?;
+        let handle = Cusolver(handle);
+        // SAFETY: the handle is live, and the stream outlives it, since `Cuda` drops the handle
+        // first.
+        status(unsafe {
+            cs::cusolverDnSetStream(handle.0, stream.cu_stream() as cs::cudaStream_t)
+        })?;
+        Ok(handle)
+    }
+}
+
+impl Drop for Cusolver {
+    fn drop(&mut self) {
+        // SAFETY: the handle is live and dropped once.
+        let _ = unsafe { cudarc::cusolver::sys::cusolverDnDestroy(self.0) };
     }
 }
 

@@ -103,7 +103,10 @@ impl<F: Scalar + ComplexField> Factors<F> {
                 let s =
                     lu::factorize_symbolic_lu(pattern, Default::default()).map_err(faer_error)?;
                 let factor = s.factorize_numeric_lu_scratch::<F>(par, Default::default());
-                let solve = s.solve_transpose_in_place_scratch::<F>(1, par);
+                // Solves may transpose or not, so reserve both scratch sizes.
+                let solve = s
+                    .solve_transpose_in_place_scratch::<F>(1, par)
+                    .or(s.solve_in_place_scratch::<F>(1, par));
                 (Symbolic::Lu(s), Numeric::Lu(Box::default()), factor, solve)
             }
             Factorization::Cholesky => {
@@ -180,8 +183,8 @@ impl<F: Scalar + ComplexField> Factors<F> {
         Ok(())
     }
 
-    /// Solves `A y = x`.
-    fn solve<T: Scalar>(&self, x: &[T], y: &mut [T]) {
+    /// Solves `A y = x`, or `A^T y = x` with `transpose`.
+    fn solve<T: Scalar>(&self, x: &[T], y: &mut [T], transpose: bool) {
         let mut scratch = self.solve.lock().expect("a solve does not panic");
         let (rhs, buffer) = &mut *scratch;
         for (r, &xi) in rhs.iter_mut().zip(x) {
@@ -192,11 +195,19 @@ impl<F: Scalar + ComplexField> Factors<F> {
         let stack = MemStack::new(buffer);
         match (&self.symbolic, &self.numeric) {
             // faer holds the factors of A^T.
-            (Symbolic::Lu(s), Numeric::Lu(numeric)) => lu::LuRef::new_unchecked(s, numeric)
-                .solve_transpose_in_place_with_conj(Conj::No, b, Par::Seq, stack),
-            // faer holds the factors of conj(A).
-            (Symbolic::Cholesky(s), Numeric::Cholesky(values)) => cholesky::LltRef::new(s, values)
-                .solve_in_place_with_conj(Conj::Yes, b, Par::Seq, stack),
+            (Symbolic::Lu(s), Numeric::Lu(numeric)) => {
+                let lu = lu::LuRef::new_unchecked(s, numeric);
+                if transpose {
+                    lu.solve_in_place_with_conj(Conj::No, b, Par::Seq, stack);
+                } else {
+                    lu.solve_transpose_in_place_with_conj(Conj::No, b, Par::Seq, stack);
+                }
+            }
+            // faer holds the factors of conj(A), which is A^T.
+            (Symbolic::Cholesky(s), Numeric::Cholesky(values)) => {
+                let conj = if transpose { Conj::No } else { Conj::Yes };
+                cholesky::LltRef::new(s, values).solve_in_place_with_conj(conj, b, Par::Seq, stack);
+            }
             _ => unreachable!("the numeric factors match the symbolic ones"),
         }
         for (yi, r) in y.iter_mut().zip(rhs.iter()) {
@@ -233,11 +244,11 @@ impl<F: Scalar + ComplexField> Slots<F> {
         Ok(factors.flops())
     }
 
-    fn apply<T: Scalar>(&self, x: &[T], y: &mut [T]) {
+    fn apply<T: Scalar>(&self, x: &[T], y: &mut [T], transpose: bool) {
         self.current
             .as_ref()
             .expect("the preconditioner is set up")
-            .solve(x, y);
+            .solve(x, y, transpose);
     }
 }
 
@@ -250,6 +261,25 @@ impl<T: Scalar> Direct<T> {
             flops: 0.0,
             _scalar: std::marker::PhantomData,
         }
+    }
+
+    /// Solves `A^T y = x` after setup (PETSc's `PCApplyTranspose`).
+    ///
+    /// # Panics
+    ///
+    /// If the solve is not set up.
+    pub fn apply_transpose(&self, x: &[T], y: &mut [T]) {
+        self.solve(x, y, true);
+    }
+
+    fn solve(&self, x: &[T], y: &mut [T], transpose: bool) {
+        match self.typed.as_ref().expect("the preconditioner is set up") {
+            Typed::F32(s) => s.apply(x, y, transpose),
+            Typed::F64(s) => s.apply(x, y, transpose),
+            Typed::C32(s) => s.apply(x, y, transpose),
+            Typed::C64(s) => s.apply(x, y, transpose),
+        }
+        log::add_flops(self.flops);
     }
 }
 
@@ -285,13 +315,7 @@ impl<T: Scalar> LocalPc<T> for Direct<T> {
     }
 
     fn apply(&self, x: &[T], y: &mut [T]) {
-        match self.typed.as_ref().expect("the preconditioner is set up") {
-            Typed::F32(s) => s.apply(x, y),
-            Typed::F64(s) => s.apply(x, y),
-            Typed::C32(s) => s.apply(x, y),
-            Typed::C64(s) => s.apply(x, y),
-        }
-        log::add_flops(self.flops);
+        self.solve(x, y, false);
     }
 }
 
@@ -348,6 +372,32 @@ mod tests {
     fn nonsymmetric(i: usize, j: usize, seed: f64) -> f64 {
         let h = ((i * 7 + j * 3) as f64 * seed).sin();
         if i == j { 0.1 * h } else { 1.0 + h }
+    }
+
+    #[test]
+    fn transposed_solves() -> Result<()> {
+        let a = grid(9, |i, j| nonsymmetric(i, j, 0.3));
+        let n = a.nrows();
+        let x: Vec<f64> = (0..n).map(|i| (0.3 * i as f64).sin()).collect();
+        let mut pc = Direct::new(Factorization::Lu);
+        pc.setup(&a)?;
+        let mut y = vec![0.0; n];
+        pc.apply_transpose(&x, &mut y);
+        // A^T y = x, with A^T y summed by rows of A.
+        let mut aty = vec![0.0; n];
+        for (i, &yi) in y.iter().enumerate() {
+            let (cols, vals) = a.row(i);
+            for (&c, &v) in cols.iter().zip(vals) {
+                aty[c as usize] += v * yi;
+            }
+        }
+        let err = aty
+            .iter()
+            .zip(&x)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        assert!(err < 1e-12, "{err}");
+        Ok(())
     }
 
     #[test]

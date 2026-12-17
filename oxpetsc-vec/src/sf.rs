@@ -312,8 +312,9 @@ impl Sf {
     }
 
     /// Starts copying root values in CUDA memory to leaves in CUDA memory. Collective. The roots
-    /// are packed on the device and sent through host memory, so they can change before
-    /// [`SfDeviceBcast::end`].
+    /// are packed on the device and sent from there by a GPU-aware MPI
+    /// ([`Device::gpu_aware_mpi`](oxpetsc_core::Device::gpu_aware_mpi)), else through host
+    /// memory, so they can change before [`SfDeviceBcast::end`].
     ///
     /// # Errors
     ///
@@ -361,6 +362,9 @@ impl Sf {
                 ],
             )?;
         }
+        if roots.comm().device().gpu_aware_mpi() {
+            return self.bcast_device_aware(cuda, buffers);
+        }
         buffers.host.resize(n, T::zero());
         // Without sends, skip the copy, which waits for the stream.
         if n > 0 {
@@ -380,10 +384,57 @@ impl Sf {
         Ok(SfDeviceBcast {
             sf: self,
             cuda: cuda.clone(),
-            exchange: self.comm.exchange(sends, &self.recv_specs())?,
+            exchange: Messages::Host(self.comm.exchange(sends, &self.recv_specs())?),
             buffers,
         })
     }
+
+    /// The messages of [`Sf::bcast_device_begin`] between device buffers, from the packed roots
+    /// into the unpacked leaves.
+    #[cfg(feature = "cuda")]
+    fn bcast_device_aware<'a, T: Scalar>(
+        &'a self,
+        cuda: &Arc<Cuda>,
+        buffers: &'a mut SfDeviceBuffers<T>,
+    ) -> Result<SfDeviceBcast<'a, T>> {
+        let received = self.recv_offsets.last().copied().unwrap_or(0);
+        SfDeviceBuffers::sized(&mut buffers.unpacked, cuda, received)?;
+        let (packed, unpacked) = (
+            buffers.packed.as_ref().expect("sized by the begin"),
+            buffers.unpacked.as_ref().expect("sized above"),
+        );
+        // MPI reads the packed roots once the gather kernel is done.
+        packed.synchronize()?;
+        let size = size_of::<T>() as u64;
+        let segments = |ranks: &[usize], offsets: &[usize], base: u64| -> Vec<_> {
+            ranks
+                .iter()
+                .enumerate()
+                .map(|(k, &r)| {
+                    let at = base + offsets[k] as u64 * size;
+                    (r, at, offsets[k + 1] - offsets[k])
+                })
+                .collect()
+        };
+        let sends = segments(&self.send_ranks, &self.send_offsets, packed.ptr());
+        let recvs = segments(&self.recv_ranks, &self.recv_offsets, unpacked.ptr());
+        // SAFETY: the segments lie in the packed and unpacked device buffers, which the
+        // returned broadcast borrows mutably until its end waits for the messages.
+        let exchange = unsafe { self.comm.exchange_raw::<T>(&sends, &recvs)? };
+        Ok(SfDeviceBcast {
+            sf: self,
+            cuda: cuda.clone(),
+            exchange: Messages::Device(exchange),
+            buffers,
+        })
+    }
+}
+
+/// The messages of a device broadcast: through host memory, or between device buffers.
+#[cfg(feature = "cuda")]
+enum Messages<T: Scalar> {
+    Host(Exchange<T>),
+    Device(oxpetsc_core::RawExchange),
 }
 
 /// Buffers that [`Sf::bcast_device_begin`] reuses from call to call.
@@ -427,7 +478,7 @@ impl<T: Scalar> SfDeviceBuffers<T> {
 pub struct SfDeviceBcast<'a, T: Scalar> {
     sf: &'a Sf,
     cuda: Arc<Cuda>,
-    exchange: Exchange<T>,
+    exchange: Messages<T>,
     buffers: &'a mut SfDeviceBuffers<T>,
 }
 
@@ -451,22 +502,37 @@ impl<T: Scalar> SfDeviceBcast<'_, T> {
             sf.nleaves
         );
         let _e = log_event!("SFBcastEnd");
-        let host = &mut self.buffers.host;
-        host.clear();
-        for data in self.exchange.wait()? {
-            host.extend(data);
-        }
         let idx = sf.device_indices(&self.cuda)?;
-        let Some(recv_leaves) = &idx.recv_leaves else {
-            return if host.is_empty() {
-                Ok(())
-            } else {
-                leaves.copy_from_host(host)
-            };
+        let n = match self.exchange {
+            Messages::Device(exchange) => {
+                exchange.wait()?;
+                let unpacked = self.buffers.unpacked.as_ref().expect("sized by the begin");
+                if idx.recv_leaves.is_none() {
+                    return leaves.copy_from_device(unpacked);
+                }
+                unpacked.len()
+            }
+            Messages::Host(exchange) => {
+                let host = &mut self.buffers.host;
+                host.clear();
+                for data in exchange.wait()? {
+                    host.extend(data);
+                }
+                if idx.recv_leaves.is_none() {
+                    return if host.is_empty() {
+                        Ok(())
+                    } else {
+                        leaves.copy_from_host(host)
+                    };
+                }
+                let n = host.len();
+                SfDeviceBuffers::sized(&mut self.buffers.unpacked, &self.cuda, n)?
+                    .copy_from_host(host)?;
+                n
+            }
         };
-        let n = host.len();
-        let unpacked = SfDeviceBuffers::sized(&mut self.buffers.unpacked, &self.cuda, n)?;
-        unpacked.copy_from_host(host)?;
+        let recv_leaves = idx.recv_leaves.as_ref().expect("checked above");
+        let unpacked = self.buffers.unpacked.as_ref().expect("filled above");
         let scatter = vector_kernel_name::<T>("scatter").expect("the begin checked T");
         // SAFETY: scatter_S(in, idx, n, out) reads the n entries of unpacked and writes leaves at
         // the n indices of recv_leaves, which are below nleaves, the length of leaves.

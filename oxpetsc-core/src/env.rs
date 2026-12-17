@@ -2,7 +2,7 @@
 
 use crate::comm::Comm;
 use crate::options::Options;
-use crate::{Device, MatMultKernel, MemSpace, Result, bail, log};
+use crate::{Device, GpuAwareMpi, MatMultKernel, MemSpace, Result, bail, log};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -102,7 +102,21 @@ impl EnvBuilder {
             MatMultKernel::Library,
             "kernel of matrix products on the device: library or cpu_order",
         )?;
-        let device = Device::on(&world, space)?.with_mat_mult(mat_mult);
+        let aware = options.read(
+            "gpu_aware_mpi",
+            GpuAwareMpi::Auto,
+            "pass device buffers to MPI: auto (when MPI reports CUDA support), on, or off",
+        )?;
+        let cuda = space == MemSpace::Cuda;
+        let reported = cuda && aware != GpuAwareMpi::Off && world.gpu_aware()?;
+        crate::ensure!(
+            aware != GpuAwareMpi::On || !cuda || reported,
+            Unsupported,
+            "-gpu_aware_mpi on: the MPI library reports no CUDA support"
+        );
+        let device = Device::on(&world, space)?
+            .with_mat_mult(mat_mult)
+            .with_gpu_aware_mpi(reported);
         warn_without_mps(&world, &device)?;
         let (world, self_comm) = (
             world.with_device(device.clone()),

@@ -8,6 +8,7 @@ mod csr;
 mod csr_mat;
 #[cfg(feature = "cuda")]
 mod cuda;
+mod dense;
 mod fd_coloring;
 mod gauss_seidel;
 mod node_blocks;
@@ -17,6 +18,9 @@ mod transpose;
 
 pub use csr::Csr;
 pub use csr_mat::{CsrMat, InsertMode, MatBuilder};
+#[cfg(feature = "cuda")]
+pub use cuda::{DeviceBlock, DeviceRows};
+pub use dense::{DenseLu, DenseRows};
 pub use fd_coloring::{FdColoring, FdStep, VectorFn};
 pub use gauss_seidel::GaussSeidel;
 pub use node_blocks::NodeBlocks;

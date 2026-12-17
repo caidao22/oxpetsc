@@ -5,6 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_PATTERN: AtomicU64 = AtomicU64::new(0);
 
+/// A pattern identifier no matrix has.
+pub(crate) fn new_pattern_id() -> u64 {
+    NEXT_PATTERN.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A sequential sparse matrix in compressed sparse row form.
 ///
 /// Row `i` holds the column indices `col_indices()[rowptr()[i]..rowptr()[i + 1]]`, strictly
@@ -108,7 +113,7 @@ impl<T: Scalar> Csr<T> {
             cols,
             values,
             groups,
-            pattern: NEXT_PATTERN.fetch_add(1, Ordering::Relaxed),
+            pattern: new_pattern_id(),
         })
     }
 
@@ -120,6 +125,18 @@ impl<T: Scalar> Csr<T> {
         cols: Vec<LocalIndex>,
         values: Vec<T>,
     ) -> Self {
+        Csr::with_pattern(nrows, ncols, rowptr, cols, values, new_pattern_id())
+    }
+
+    /// As [`Csr::from_parts`], with the pattern identifier `pattern`.
+    pub(crate) fn with_pattern(
+        nrows: usize,
+        ncols: usize,
+        rowptr: Vec<usize>,
+        cols: Vec<LocalIndex>,
+        values: Vec<T>,
+        pattern: u64,
+    ) -> Self {
         debug_assert!(Csr::new(nrows, ncols, rowptr.clone(), cols.clone(), values.clone()).is_ok());
         let groups = find_groups(&rowptr, &cols);
         Csr {
@@ -129,7 +146,7 @@ impl<T: Scalar> Csr<T> {
             cols,
             values,
             groups,
-            pattern: NEXT_PATTERN.fetch_add(1, Ordering::Relaxed),
+            pattern,
         }
     }
 

@@ -33,7 +33,7 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ### Direct solvers (M4)
 
-- Sparse LU and Cholesky from the pure-Rust faer crate (`-pc_type lu|cholesky`, feature `faer`,
+- Sparse LU and Cholesky from the pure-Rust faer crate (`-pc_type (lu|cholesky)`, feature `faer`,
   on by default), on one process or as block Jacobi blocks (`-sub_pc_type lu`), for `f32`,
   `f64`, and their complex types. The analysis of a pattern is reused.
 
@@ -124,6 +124,32 @@ Changes that users see. oxpetsc has not had a release yet.
 - `-log_view` counts copies between host and device; `-log_view_gpu_time` times each kernel.
 - Compiled kernels are cached on disk (`OXPETSC_CACHE_DIR`).
 
+### Multigrid on GPUs (G3)
+
+- Geometric multigrid and smoothed aggregation run in CUDA memory, setup and cycle:
+  products (cuSPARSE's SpGEMM pattern, values in the host's order), transposes, `Da`
+  interpolations, and the aggregation run on the device. `NodeBlocks::apply_vector` applies
+  point-block Jacobi there. Gauss-Seidel stays on the host.
+- `CsrMat::from_device_rows` (`DeviceRows`), `with_device_blocks` (`DeviceBlock`),
+  `with_device_values_mut`, `pattern_ids`, `diagonal_inverse`, `has_node_blocks`, and a
+  public `column_sf`. Matrices built on the device download their host blocks on
+  first use.
+- `oxpetsc::cuda::exclusive_scan`. The CUDA memory pool keeps freed memory for reuse.
+- `Product::update` recomputes values on the device for matrices in CUDA memory, bit for bit
+  as on the host, so setups after the first form the Galerkin operators there.
+- Coarse solvers: `-mg_coarse_solver inverse` (`DenseRows`, each process's rows of the coarse
+  inverse in one kernel; the default in CUDA memory up to 4096 rows) and `dense-lu`
+  (`DenseLu`, cuSOLVER). `Config::coarse_solver` is now an `Option`.
+- `-gpu_aware_mpi (auto|on|off)`: the star forest passes device buffers to MPI when the library
+  reports CUDA support (`Comm::gpu_aware`, `Device::with_gpu_aware_mpi`). `Comm::exchange_raw`
+  sends between buffers the caller owns.
+- `CsrMat::mult_add` adds on the device in one product; `CsrMat::sync_device` copies values
+  ahead of the next product. `Direct::apply_transpose` solves with `A^T`.
+- `CsrMat` clones share the device copy, so multigrid's copy of the operator is not uploaded
+  again. `CsrMat::state` values are unique in the process, and clones keep them.
+- Fixed: device products of blocks with one filled row lost `y` in `y += A x` (a cuSPARSE
+  CSR_ALG2 fault, CUDA 12.8); such blocks now use the row kernel.
+
 ### Time integrators and adjoints (M3)
 
 - `Model`: a time-dependent problem `m(u) u' = stiff + nonstiff` given point by point, written
@@ -162,8 +188,9 @@ Changes that users see. oxpetsc has not had a release yet.
 ### Testing against PETSc
 
 - `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex12, ex17, ex20adj, ex5adj, ex9adj, and
-  ex45 beside their ports in 1016 configurations on 1, 2, and 4 processes; `make compare-cuda` runs ex2 on the GPU beside PETSc's
-  CUDA build in 108, and `make compare-hypre` runs ex2 with BoomerAMG beside PCHYPRE in 126.
+  ex45 beside their ports in 1016 configurations on 1, 2, and 4 processes; `make compare-cuda`
+  runs ex2 on the GPU beside PETSc's CUDA build in 108, and `make compare-hypre` runs ex2 with
+  BoomerAMG beside PCHYPRE in 126.
 - `scripts/bench.py` times the ports against an optimized PETSc, on the CPU, with `GPU=1`, or with
   hypre (`HYPRE=1`);
   ex12, ex17, and ex45 run on meshes it generates with Gmsh.

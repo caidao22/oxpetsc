@@ -1,11 +1,13 @@
-//! Checks the star forest, matrix products, and a CG solve in CUDA memory against host memory.
-//! Run it with any number of processes on a machine with a CUDA GPU.
+//! Checks the star forest, matrix products, a CG solve, and smoothed aggregation in CUDA memory
+//! against host memory. Run it with any number of processes on a machine with a CUDA GPU.
 
 use num_complex::Complex;
 use oxpetsc::cuda::DeviceArray;
+use oxpetsc::mg::{CoarseSolver, Config};
 use oxpetsc::{
-    BlockPc, Comm, Device, Env, GlobalIndex, Jacobi, Ksp, KspType, Layout, MatBuilder,
-    MatMultKernel, MemSpace, RealScalar, Result, Scalar, Sf, SfDeviceBuffers, Vector,
+    BlockPc, Boundary, Comm, CsrMat, DaBuilder, Device, Env, GlobalIndex, Jacobi, Ksp, KspType,
+    Layout, MatBuilder, MatMultKernel, MemSpace, Mg, NodeBlocks, NullSpace, Product, RealScalar,
+    Result, Scalar, Sf, SfDeviceBuffers, Vector,
 };
 use std::sync::Arc;
 
@@ -63,6 +65,119 @@ fn products<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
         ah.scale(a);
         ad.scale(a);
     }
+    // Clones share the device copy, also after their values part.
+    let mut bd = ad.clone();
+    let two = T::from_parts(2.0, 0.0);
+    bd.scale(two);
+    for _ in 0..2 {
+        let (mut ya, mut yb) = (Vector::new(&ld), Vector::new(&ld));
+        ad.mult(&xd, &mut ya)?;
+        bd.mult(&xd, &mut yb)?;
+        let (ya, yb) = (ya.host_view(), yb.host_view());
+        assert!(ya.iter().zip(yb.iter()).all(|(&a, &b)| a * two == b));
+    }
+    // Blocks with one filled row (cuSPARSE's CSR_ALG2 drops y from y += A x there).
+    let mut sums = Vec::new();
+    for l in [&lh, &ld] {
+        let mut b = MatBuilder::<T>::square(l);
+        let last = l.end() - 1;
+        b.add(last, (last + 1) % n, T::one())?;
+        b.add(last, last, T::one())?;
+        let a = b.assemble()?;
+        let x = Vector::from_vec(l, local_values(l, 2.0))?;
+        let mut y = Vector::from_vec(l, local_values(l, 5.0))?;
+        a.mult_add(&x, &mut y)?;
+        sums.push(y.host_view().to_vec());
+    }
+    assert_eq!(sums[0], sums[1]);
+    Ok(())
+}
+
+/// The rows of a matrix, read on the host.
+fn rows_of<T: Scalar>(m: &CsrMat<T>) -> Vec<Vec<(GlobalIndex, T)>> {
+    (0..m.rows().local_size()).map(|i| m.row(i)).collect()
+}
+
+/// Products and transposes formed in CUDA memory, also of matrices formed there, agree bit for
+/// bit with the host's, as do their nodes and inverse diagonals.
+fn formed<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
+    let n = 61;
+    let mut got = Vec::new();
+    for comm in [host, gpu] {
+        let l = Layout::from_global(comm, n)?;
+        let a = matrix::<T>(&l)?;
+        let at = a.transpose()?;
+        let aat = a.matmul(&at)?;
+        let c = aat.matmul(&aat.transpose()?)?;
+        let d = c.matmul(&a)?;
+        // Read before the rows, which copy the matrices to the host.
+        let nodes = (c.nodes(), c.has_node_blocks(), d.has_node_blocks());
+        let inverse = c.diagonal_inverse()?.host_view().to_vec();
+        let all = [&at, &aat, &c, &d].map(|m| (m.garray().to_vec(), rows_of(m)));
+        got.push((all, nodes, inverse));
+    }
+    assert_eq!(got[0], got[1]);
+    Ok(())
+}
+
+/// Grid interpolations formed in CUDA memory agree bit for bit with the host's.
+fn interpolations(host: &Comm, gpu: &Comm) -> Result<()> {
+    let grids = [
+        (1, [17, 1, 1], 1, false),
+        (2, [9, 13, 1], 2, false),
+        (2, [16, 12, 1], 1, true),
+        (3, [9, 5, 9], 2, false),
+        (3, [8, 8, 4], 1, true),
+    ];
+    for (dim, [x, y, z], dof, periodic) in grids {
+        let mut got = Vec::new();
+        for comm in [host, gpu] {
+            let b = match dim {
+                1 => DaBuilder::new_1d(comm, x),
+                2 => DaBuilder::new_2d(comm, x, y),
+                _ => DaBuilder::new_3d(comm, x, y, z),
+            };
+            let b = b.dof(dof);
+            let b = if periodic {
+                b.boundary(&vec![Boundary::Periodic; dim])
+            } else {
+                b
+            };
+            let fine = b.build()?;
+            let p = fine.interpolation::<f64>(&fine.coarsen()?)?;
+            got.push((p.garray().to_vec(), rows_of(&p)));
+        }
+        assert_eq!(got[0], got[1], "{dim}-D, {dof} dof, periodic {periodic}");
+    }
+    Ok(())
+}
+
+/// Galerkin products `P^T (A P)` with new values agree bit for bit in both memories.
+fn galerkin(host: &Comm, gpu: &Comm) -> Result<()> {
+    let (n, m) = (61, 17);
+    let mut want = Vec::new();
+    for comm in [host, gpu] {
+        let (rows, cols) = (Layout::from_global(comm, n)?, Layout::from_global(comm, m)?);
+        let mut a = matrix::<f64>(&rows)?;
+        let mut p = MatBuilder::new(&rows, &cols)?;
+        for g in rows.start()..rows.end() {
+            p.add(g, (g * 3) % m, 0.5 + 0.01 * g as f64)?;
+            p.add(g, (g * 7 + 1) % m, -0.25)?;
+        }
+        let p = p.assemble()?;
+        let r = p.transpose()?;
+        let mut ap = Product::new(&a, &p)?;
+        let mut rap = Product::new(&r, ap.matrix())?;
+        let mut got = vec![rows_of(rap.matrix())];
+        for round in 0..2 {
+            a.scale(1.5 + round as f64);
+            ap.update(&a, &p)?;
+            rap.update(&r, ap.matrix())?;
+            got.push(rows_of(rap.matrix()));
+        }
+        want.push(got);
+    }
+    assert_eq!(want[0], want[1]);
     Ok(())
 }
 
@@ -128,6 +243,175 @@ fn solve(host: &Comm, gpu: &Comm) -> Result<usize> {
     Ok(its[0])
 }
 
+/// A Laplacian on an `m` by `m` grid with two coupled components per point, whole points on
+/// each process, Dirichlet rows held to the diagonal on the boundary.
+fn coupled_laplacian(comm: &Comm, m: i64, scale: f64) -> Result<oxpetsc::CsrMat<f64>> {
+    let points = Layout::from_global(comm, m * m)?;
+    let layout = Layout::from_local(comm, points.local_size() * 2)?;
+    let mut b = MatBuilder::<f64>::square(&layout);
+    let boundary = |i: i64, j: i64| i == 0 || j == 0 || i == m - 1 || j == m - 1;
+    for row in layout.start()..layout.end() {
+        let (point, c) = (row / 2, row % 2);
+        let (i, j) = (point % m, point / m);
+        let comps = [(c, 2.0 * scale), (1 - c, -scale)];
+        for (d, k) in comps {
+            b.add(row, point * 2 + d, 4.0 * k)?;
+        }
+        if boundary(i, j) {
+            continue;
+        }
+        for (p, q) in [(i - 1, j), (i + 1, j), (i, j - 1), (i, j + 1)] {
+            if !boundary(p, q) {
+                for (d, k) in comps {
+                    b.add(row, (q * m + p) * 2 + d, -k)?;
+                }
+            }
+        }
+    }
+    b.assemble()
+}
+
+/// Node blocks inverted in CUDA memory, of a matrix formed there, agree bit for bit with the
+/// host's, singular blocks included.
+fn node_blocks(host: &Comm, gpu: &Comm) -> Result<()> {
+    let mut got = Vec::new();
+    for comm in [host, gpu] {
+        let mut a = coupled_laplacian(comm, 12, 1.5)?;
+        // Point 0's block becomes singular: its rows are equal.
+        let (d, _) = a.blocks_mut();
+        if comm.rank() == 0 {
+            let (rowptr, _, vals) = d.pattern_values_mut();
+            let (lo, mid) = (rowptr[0], rowptr[1]);
+            let first: Vec<f64> = vals[lo..mid].to_vec();
+            vals[mid..mid + first.len()].copy_from_slice(&first);
+        }
+        let formed = a.transpose()?.transpose()?;
+        let blocks = NodeBlocks::new(&formed);
+        let n = blocks.nodes().len() - 1;
+        got.push((
+            blocks.nodes().to_vec(),
+            (0..n)
+                .map(|q| blocks.inverse(q).to_vec())
+                .collect::<Vec<_>>(),
+        ));
+    }
+    assert_eq!(got[0], got[1]);
+    Ok(())
+}
+
+/// CG with smoothed aggregation takes the same steps in both memories, with each coarse solver,
+/// and again after the values change.
+fn multigrid(host: &Comm, gpu: &Comm) -> Result<Vec<usize>> {
+    let mut all = Vec::new();
+    let solvers = [
+        None,
+        Some(CoarseSolver::Lu),
+        Some(CoarseSolver::Inverse),
+        Some(CoarseSolver::DenseLu),
+    ];
+    for solver in solvers {
+        let mut its = Vec::new();
+        let mut norms = Vec::new();
+        for comm in [host, gpu] {
+            let mut config = Config::default();
+            // cuSOLVER runs in CUDA memory only; the host compares with LU.
+            let host_lu = solver == Some(CoarseSolver::DenseLu) && comm.device().cuda().is_none();
+            config.coarse_solver = if host_lu {
+                Some(CoarseSolver::Lu)
+            } else {
+                solver
+            };
+            let mut mg = Mg::new(config);
+            mg.set_aggregation();
+            let mut ksp = Ksp::new(comm);
+            ksp.set_type(KspType::Cg).set_max_it(100).set_rtol(1e-10)?;
+            ksp.set_pc(Box::new(mg));
+            for scale in [1.0, 2.0] {
+                let a = coupled_laplacian(comm, 40, scale)?;
+                // The near-null space: each component's constants.
+                let components = (0..2)
+                    .map(|c| {
+                        let l = a.rows();
+                        let v = (l.start()..l.end())
+                            .map(|r| f64::from(r % 2 == c))
+                            .collect();
+                        Vector::from_vec(l, v)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                ksp.set_near_null_space(Some(NullSpace::new(a.rows(), false, components)?));
+                let rhs = Vector::from_vec(a.rows(), local_values(a.rows(), 2.0))?;
+                let mut x = Vector::new(a.rows());
+                let info = ksp.solve(&a, &rhs, &mut x)?;
+                assert!(info.reason.converged(), "{:?}", info.reason);
+                its.push(info.iterations);
+                norms.push(info.residual_norm);
+            }
+        }
+        assert_eq!(its[..2], its[2..], "{solver:?}");
+        for (h, d) in norms[..2].iter().zip(&norms[2..]) {
+            assert!((h - d).abs() <= 1e-8 * h, "{solver:?}: {norms:?}");
+        }
+        all.push(its[0]);
+    }
+    Ok(all)
+}
+
+/// A singular Neumann Laplacian with its constant null space takes the same steps in both
+/// memories with each coarse solver, which borders the coarse matrix by the null space.
+fn singular(host: &Comm, gpu: &Comm) -> Result<usize> {
+    let m = 50;
+    let mut its = Vec::new();
+    for solver in [
+        CoarseSolver::Lu,
+        CoarseSolver::Inverse,
+        CoarseSolver::DenseLu,
+    ] {
+        for comm in [host, gpu] {
+            let layout = Layout::from_global(comm, m * m)?;
+            let mut b = MatBuilder::<f64>::square(&layout);
+            for row in layout.start()..layout.end() {
+                let (i, j) = (row % m, row / m);
+                let nbrs = [
+                    (i > 0, row - 1),
+                    (i < m - 1, row + 1),
+                    (j > 0, row - m),
+                    (j < m - 1, row + m),
+                ];
+                for (ok, col) in nbrs {
+                    if ok {
+                        b.add(row, col, -1.0)?;
+                        b.add(row, row, 1.0)?;
+                    }
+                }
+            }
+            let a = b.assemble()?;
+            let mut config = Config::default();
+            config.coarse_solver = match solver {
+                CoarseSolver::DenseLu if comm.device().cuda().is_none() => Some(CoarseSolver::Lu),
+                s => Some(s),
+            };
+            let mut mg = Mg::new(config);
+            mg.set_aggregation();
+            let mut ksp = Ksp::new(comm);
+            ksp.set_type(KspType::Cg).set_max_it(100).set_rtol(1e-10)?;
+            ksp.set_null_space(Some(NullSpace::new(&layout, true, Vec::new())?));
+            ksp.set_pc(Box::new(mg));
+            // A consistent right-hand side: no constant part.
+            let mut rhs: Vector<f64> = Vector::from_vec(&layout, local_values(&layout, 5.0))?;
+            let mean = rhs.sum()? / (m * m) as f64;
+            let mut ones = Vector::new(&layout);
+            ones.set(1.0);
+            rhs.axpy(-mean, &ones)?;
+            let mut x = Vector::new(&layout);
+            let info = ksp.solve(&a, &rhs, &mut x)?;
+            assert!(info.reason.converged(), "{solver:?}: {:?}", info.reason);
+            its.push(info.iterations);
+        }
+    }
+    assert!(its.chunks(2).all(|p| p[0] == p[1]), "{its:?}");
+    Ok(its[0])
+}
+
 fn main() -> Result<()> {
     let env = Env::init()?;
     let world = env.world();
@@ -140,10 +424,28 @@ fn main() -> Result<()> {
         products::<f32>(world, comm)?;
         products::<Complex<f64>>(world, comm)?;
     }
+    formed::<f64>(world, &gpu)?;
+    formed::<f32>(world, &gpu)?;
+    formed::<Complex<f64>>(world, &gpu)?;
+    interpolations(world, &gpu)?;
+    node_blocks(world, &gpu)?;
+    galerkin(world, &gpu)?;
     let its = solve(world, &gpu)?;
+    let mg = multigrid(world, &gpu)?;
+    let neumann = singular(world, &gpu)?;
+    // Device buffers straight through MPI, when it reads and writes CUDA memory.
+    let aware = world.gpu_aware()?;
+    if aware {
+        let direct = world.with_device(gpu.device().clone().with_gpu_aware_mpi(true));
+        bcast::<f64>(world, &direct)?;
+        bcast::<Complex<f32>>(world, &direct)?;
+        products::<f64>(world, &direct)?;
+        assert_eq!(multigrid(world, &direct)?, mg);
+    }
     if world.rank() == 0 {
         println!(
-            "gpu-check: ok on {} processes, cg iterations {its}",
+            "gpu-check: ok on {} processes, cg iterations {its}, with aggregation {mg:?}, \
+             singular {neumann}, gpu-aware MPI {aware}",
             world.size()
         );
     }

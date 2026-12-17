@@ -10,6 +10,7 @@ publish.workspace = true
 [features]
 default = ["mpi"]
 mpi = ["oxpetsc-core/mpi", "oxpetsc-vec/mpi", "oxpetsc-mat/mpi", "oxpetsc-snes/mpi"]
+cuda = ["oxpetsc-core/cuda", "oxpetsc-vec/cuda", "oxpetsc-mat/cuda"]
 
 [dependencies]
 oxpetsc-core.workspace = true

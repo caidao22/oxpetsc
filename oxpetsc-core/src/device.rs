@@ -43,6 +43,25 @@ crate::option_choices!(MatMultKernel {
     "cpu_order" => MatMultKernel::CpuOrder,
 });
 
+/// Whether messages between device buffers go straight through MPI (`-gpu_aware_mpi`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GpuAwareMpi {
+    /// Pass device buffers when the MPI library reports that it reads and writes CUDA memory
+    /// ([`Comm::gpu_aware`](crate::Comm::gpu_aware)). Otherwise, copy them through host memory.
+    #[default]
+    Auto,
+    /// Always pass device buffers. Device setup fails if the MPI library reports no CUDA support.
+    On,
+    /// Never pass device buffers. Copy them through host memory.
+    Off,
+}
+
+crate::option_choices!(GpuAwareMpi {
+    "auto" => GpuAwareMpi::Auto,
+    "on" => GpuAwareMpi::On,
+    "off" => GpuAwareMpi::Off,
+});
+
 /// The device of a [`Comm`](crate::Comm): every vector and matrix created on the communicator
 /// lives in its memory space. [`Env`](crate::Env) chooses it with `-device`, and
 /// [`Comm::with_device`](crate::Comm::with_device) gives a communicator another one.
@@ -54,6 +73,7 @@ pub struct Device {
     // Processes that use the same GPU, counted when the device was chosen.
     gpu_ranks: usize,
     mat_mult: MatMultKernel,
+    gpu_aware_mpi: bool,
 }
 
 impl Default for Device {
@@ -64,6 +84,7 @@ impl Default for Device {
             cuda: None,
             gpu_ranks: 1,
             mat_mult: MatMultKernel::default(),
+            gpu_aware_mpi: false,
         }
     }
 }
@@ -185,6 +206,23 @@ impl Device {
     /// compare equal, so their vectors and matrices mix.
     pub fn with_mat_mult(self, mat_mult: MatMultKernel) -> Device {
         Device { mat_mult, ..self }
+    }
+
+    /// Whether the star forest passes device buffers to MPI instead of copying them through
+    /// host memory.
+    pub fn gpu_aware_mpi(&self) -> bool {
+        self.gpu_aware_mpi
+    }
+
+    /// Returns this device with GPU-aware MPI enabled or disabled. If it is enabled, the MPI
+    /// library must read and write the device's memory
+    /// ([`Comm::gpu_aware`](crate::Comm::gpu_aware)). Devices that differ only in this setting
+    /// compare equal.
+    pub fn with_gpu_aware_mpi(self, gpu_aware_mpi: bool) -> Device {
+        Device {
+            gpu_aware_mpi,
+            ..self
+        }
     }
 
     /// The CUDA device, for a device in CUDA memory.

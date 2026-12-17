@@ -14,6 +14,8 @@
 #![doc = include_str!("../options.md")]
 
 mod ad;
+#[cfg(feature = "cuda")]
+mod cuda;
 mod da;
 mod distribute;
 mod gmsh;

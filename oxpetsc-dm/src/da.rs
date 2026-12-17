@@ -1143,6 +1143,20 @@ impl Da {
         }
         let [p0, p1, _] = coarse.procs;
         let (ranges, dof) = (coarse.layout.ranges(), self.dof as GlobalIndex);
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = self.layout.comm().device().cuda() {
+            let tables = crate::cuda::InterpTables {
+                dim: self.dim,
+                dof,
+                fine: &fine,
+                axes: &axes,
+                ranges,
+                procs: [p0, p1],
+            };
+            if let Some(rows) = crate::cuda::interpolation_rows::<T>(cuda, &tables)? {
+                return CsrMat::from_device_rows(&self.layout, &coarse.layout, &rows);
+            }
+        }
         let n = self.layout.local_size();
         let mut rowptr = Vec::with_capacity(n + 1);
         rowptr.push(0);

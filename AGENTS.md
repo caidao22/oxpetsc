@@ -46,7 +46,7 @@ published.
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
 make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (261), ex14 (90), ex78 (30), ex12 (156), ex17 (144), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (172), ex29 (252)
-make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 on the GPU (108) against C PETSc's CUDA build
+make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (108) and ex29 (207) on the GPU against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19|ex5adj|ex12|ex17|ex45|ex29; GMSH names gmsh); C_OPTS adds options to the C runs only; CONFIGS and PROCS select runs
@@ -76,7 +76,16 @@ selects the launcher.
   with the host's iteration counts and matches C PETSc's CUDA build in 108 configurations.
   KSPSolve takes 0.82 to 0.94 of C's time. Products use cuSPARSE, or the CPU's order with
   `-device_mat_mult cpu_order`. VecMDot (1.09 to 1.32) is slower than C's. NCCL reductions
-  and GPU-aware MPI are left for a machine with several GPUs.
+  are left for a machine with several GPUs.
+- G3 started (decision 19): multigrid in CUDA memory and GPU-aware MPI are done. Setup and
+  cycle run on the device: Galerkin products (SpGEMM pattern, values in the host's order, bit
+  for bit), transposes, `Da` interpolations, and smoothed aggregation; device-built matrices
+  download host blocks only on use. The cycle: Chebyshev, point-block Jacobi, coarse inverse
+  in one kernel or cuSOLVER LU. `-gpu_aware_mpi auto|on|off`. ex29 matches PCMG on C's CUDA
+  build in 207 configurations; totals 0.50 to 0.83 of C's, PCSetUp 0.39 to 0.54, KSPSolve
+  0.83 to 0.89 (kernel timing on). Smoothed aggregation against GAMG on the GPU: totals 0.32
+  to 0.46, setup 0.17 to 0.29, solves 0.62 to 0.69. Residuals, AD, and assembly on the
+  device and CUDA Graphs remain.
 - Known gaps: matrix products have no inodes (C's are 9 percent faster on 2-component
   elasticity). VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
   vector width). The ex2 matrix product is up to 7 percent slower on 2 and 4 processes. In ex19,

@@ -27,8 +27,8 @@ pub mod scalar;
 #[doc(hidden)]
 pub use mpi_sys;
 
-pub use comm::{Comm, CommData, DataKind, Exchange, ReduceOp};
-pub use device::{Device, MatMultKernel, MemSpace};
+pub use comm::{Comm, CommData, DataKind, Exchange, RawExchange, ReduceOp};
+pub use device::{Device, GpuAwareMpi, MatMultKernel, MemSpace};
 pub use dual::Dual;
 pub use env::{Env, EnvBuilder, ThreadLevel};
 pub use error::{Error, ErrorKind, Result, ResultExt};
