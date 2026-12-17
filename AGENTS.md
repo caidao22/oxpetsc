@@ -88,9 +88,10 @@ selects the launcher.
 - Pointwise residuals, AD Jacobians, and AD products on the device are done (decision 20):
   `oxpetsc-kernel` (no_std on nvptx64), `oxpetsc-build` (build script compiles the residual's
   own file to PTX), `load_device_kernels(device_kernels!(file))`, linked with CUDA C at run
-  time; bit for bit with the host. ex19 matches C's CUDA build in 126 configurations; totals
-  0.43 to 0.67 of C's, SNESSolve 0.31 to 0.52, Jacobian 0.11 to 0.17. Assembly on the device
-  (the pattern is built on the host) and CUDA Graphs remain.
+  time; bit for bit with the host. Grid matrices are assembled on the device
+  (`Da::create_matrix`, and the AD Jacobian's positions). ex19 matches C's CUDA build in 126
+  configurations; totals 0.26 to 0.54 of C's, SNESSolve 0.27 to 0.44, Jacobian 0.02 to 0.07.
+  CUDA Graphs remain.
 - Known gaps: matrix products have no inodes (C's are 9 percent faster on 2-component
   elasticity). VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
   vector width). The ex2 matrix product is up to 7 percent slower on 2 and 4 processes. In ex19,

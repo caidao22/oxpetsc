@@ -168,6 +168,9 @@ Changes that users see. oxpetsc has not had a release yet.
 - `Dual` has C layout. `Cuda::linked_function` links Rust PTX with CUDA C at run time.
 - `Da::create_matrix` builds its rows directly (`CsrMat::from_rows`), and `from_rows` no longer
   copies its entries: 0.6 of the time before.
+- On a communicator with a CUDA device, `Da::create_matrix` builds the matrix in CUDA memory
+  (stencils of up to 125 points), and the AD Jacobian finds its entries there, so the
+  Jacobian never passes through the host.
 
 ### Time integrators and adjoints (M3)
 

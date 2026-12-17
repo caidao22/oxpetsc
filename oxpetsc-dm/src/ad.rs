@@ -66,14 +66,6 @@ pub struct AdJacobian<T: RealScalar> {
     work: Work<T>,
 }
 
-/// The stencil offsets, the box, and the positions, for the device passes.
-#[cfg(feature = "cuda")]
-type DeviceParts<'a> = (
-    &'a [[GlobalIndex; 3]],
-    oxpetsc_kernel::device::BoxShape,
-    &'a [u32],
-);
-
 /// The stencil box in dual numbers, with as many lanes as inputs fit in one evaluation, rounded
 /// up to a multiple of 4.
 #[derive(Debug)]
@@ -199,24 +191,16 @@ impl<T: RealScalar> AdJacobian<T> {
         Ok(())
     }
 
-    /// What the device passes need for `mat`: the stencil offsets, the box, and the positions of
-    /// each owned point's stencil in its rows.
+    /// The stencil offsets and their box, for the device passes.
     #[cfg(feature = "cuda")]
-    pub(crate) fn device_parts<const D: usize>(
-        &mut self,
-        mat: &CsrMat<T>,
-    ) -> Result<DeviceParts<'_>> {
-        if self.pattern != Some(mat.id()) {
-            self.find_positions::<D>(mat)?;
-            self.pattern = Some(mat.id());
-        }
+    pub(crate) fn device_stencil(&self) -> (&[[GlobalIndex; 3]], oxpetsc_kernel::device::BoxShape) {
         let w = 2 * self.da.stencil_width() + 1;
         let shape = oxpetsc_kernel::device::BoxShape {
             len: w.pow(self.da.dim() as u32),
             strides: self.box_strides,
             center: self.box_center,
         };
-        Ok((&self.offsets, shape, &self.positions))
+        (&self.offsets, shape)
     }
 
     /// Finds where the columns of each stencil point start in the rows of each owned point. All

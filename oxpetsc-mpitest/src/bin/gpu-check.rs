@@ -416,6 +416,46 @@ fn singular(host: &Comm, gpu: &Comm) -> Result<usize> {
     Ok(its[0])
 }
 
+/// Grid matrices built in CUDA memory have the host's rows and off-process columns: in 1-D,
+/// 2-D, and 3-D, with star and box stencils, periodic directions shorter than the stencil, and
+/// a stencil too large for the device (built on the host).
+fn grid_matrices(host: &Comm, gpu: &Comm) -> Result<()> {
+    let cases = [
+        ([17, 1, 1], 1, 3, Stencil::Star, Boundary::None),
+        ([13, 9, 1], 2, 2, Stencil::Box, Boundary::Periodic),
+        ([3, 17, 1], 2, 2, Stencil::Box, Boundary::Periodic),
+        ([7, 6, 5], 3, 1, Stencil::Star, Boundary::None),
+        ([9, 8, 7], 3, 2, Stencil::Box, Boundary::Periodic),
+        ([9, 9, 9], 3, 3, Stencil::Box, Boundary::None),
+    ];
+    for (sizes, dim, width, stencil, boundary) in cases {
+        let mut got = Vec::new();
+        for comm in [host, gpu] {
+            let b = match dim {
+                1 => DaBuilder::new_1d(comm, sizes[0]),
+                2 => DaBuilder::new_2d(comm, sizes[0], sizes[1]),
+                _ => DaBuilder::new_3d(comm, sizes[0], sizes[1], sizes[2]),
+            };
+            let b = b
+                .dof(dim)
+                .stencil(stencil)
+                .stencil_width(width)
+                .boundary(&[boundary; 3][..dim]);
+            // One process in x, which the periodic case reaches around.
+            let b = if dim > 1 {
+                b.processes(&[Some(1), None, None][..dim])
+            } else {
+                b
+            };
+            let da = b.build()?;
+            let a = da.create_matrix::<f64>()?;
+            got.push((rows_of(&a), a.garray().to_vec()));
+        }
+        assert!(got[0] == got[1], "{sizes:?} {width} {stencil:?}");
+    }
+    Ok(())
+}
+
 /// The residual, AD Jacobian, and AD product of `fun` on `da` at `x` and `a`, given by global
 /// index, as host values and matrix rows.
 #[allow(clippy::type_complexity)]
@@ -506,6 +546,7 @@ fn main() -> Result<()> {
     interpolations(world, &gpu)?;
     node_blocks(world, &gpu)?;
     galerkin(world, &gpu)?;
+    grid_matrices(world, &gpu)?;
     point_functions(world, &gpu)?;
     let its = solve(world, &gpu)?;
     let mg = multigrid(world, &gpu)?;

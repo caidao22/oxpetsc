@@ -195,7 +195,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid, null spaces (done), smoothed aggregation (done; decisions 14 and 17); TAO; quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
-| G3 | step 3 of section 15: multigrid in CUDA memory (decision 19), GPU-aware MPI, residuals, AD Jacobians and products on the device (decision 20; done); assembly on the device; CUDA Graphs | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device (done) |
+| G3 | step 3 of section 15: multigrid in CUDA memory (decision 19), GPU-aware MPI, residuals, AD Jacobians and products on the device (decision 20; done); assembly on the device (done); CUDA Graphs | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device (done) |
 
 G1 and G2 come before M3.
 
@@ -965,8 +965,8 @@ residual.
    reductions, Jacobi. ex2 with `-device cuda` matches C PETSc's CUDA build (`-vec_type cuda
    -mat_type aijcusparse`) and is timed against it.
 3. Residuals, AD Jacobians, and the AD Jacobian-vector product on the device, assembly on the
-   device, CUDA Graphs, and GPU preconditioners. Multigrid in CUDA memory and GPU-aware MPI
-   are done.
+   device, CUDA Graphs, and GPU preconditioners. Multigrid in CUDA memory, GPU-aware MPI,
+   residuals and AD on the device, and assembly on the device are done.
 
 **Progress in G1.**
 
@@ -1112,8 +1112,8 @@ this one has one. GPU-aware MPI came in G3.
   to 1.10.
 
 **Progress in G3.** Multigrid in CUDA memory (decision 19), GPU-aware MPI, and pointwise
-residuals with AD Jacobians and products on the device (decision 20) are done; assembly on the
-device (the matrix pattern is still built on the host and uploaded) and CUDA Graphs remain.
+residuals with AD Jacobians and products on the device (decision 20), and grid matrices
+assembled on the device are done; CUDA Graphs remain.
 
 - `Mg` and `-pc_type sa` set up and cycle in CUDA memory. The cycle runs Chebyshev with
   Jacobi or point-block Jacobi (`NodeBlocks::apply_vector`, one thread per row in the host's
@@ -1189,8 +1189,18 @@ device (the matrix pattern is still built on the host and uploaded) and CUDA Gra
   the function evaluation takes 0.02 to 0.26 of C's time, the Jacobian 0.11 to 0.17 (0.14 s
   against 1.30 s at 769x769, where C colors and evaluates on the host), KSPSolve 0.77 to 0.91,
   and PCSetUp 0.44 to 0.75. Both run out of memory on 1537x1537 (24 GB).
-  `Da::create_matrix` on the host (0.30 s at 769x769, against C's 0.28 s) and its upload are
-  the next cost.
+- Grid matrices are assembled on the device. On a communicator with a CUDA device,
+  `Da::create_matrix` builds its rows there, one thread per owned point, from the numbering
+  of `Da::index_of` in per-direction tables (each coordinate's process, offset, and length),
+  and `CsrMat::from_device_rows` splits them; stencils of more than 125 points stay on the
+  host. The AD Jacobian finds where each stencil point's entries lie in the rows by a kernel
+  (binary searches in the device blocks), as `find_positions` on the host, so the matrix
+  never passes through the host. `gpu-check` finds the host's rows and off-process columns
+  (1-D to 3-D, star and box stencils, periodic directions the stencil wraps around). At
+  769x769, the assembly takes 0.027 s (0.30 s on the host, C's DMCreateMatrix 0.28 s) and
+  the upload is gone. Timing as above: totals 0.26 to 0.54 of C's, SNESSolve 0.27 to 0.44;
+  with `-log_view_gpu_time`, the Jacobian 0.02 to 0.07 (0.027 s against 1.24 s at 769x769)
+  and PCSetUp 0.44 to 0.69.
 
 ## 16. Unstructured meshes
 

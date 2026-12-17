@@ -913,6 +913,44 @@ impl Da {
         (sf, &self.ghost_positions)
     }
 
+    /// The numbering of `Da::index_of` for device kernels.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn numbering(&self) -> crate::cuda::Numbering<'_> {
+        let o = self.owned;
+        let lens = [o.xm(), o.ym(), o.zm()].map(|l| l as GlobalIndex);
+        let mut axes = [Vec::new(), Vec::new(), Vec::new()];
+        let at = self.starts.each_ref().map(|s| {
+            let first = axes[0].len() as GlobalIndex;
+            for (k, w) in s.windows(2).enumerate() {
+                for q in w[0]..w[1] {
+                    axes[0].push(k as GlobalIndex);
+                    axes[1].push(q - w[0]);
+                    axes[2].push(w[1] - w[0]);
+                }
+            }
+            first
+        });
+        let periodic = self
+            .boundary
+            .map(|b| GlobalIndex::from(b == Boundary::Periodic));
+        let mut params = [0; crate::cuda::NUMBERING_PARAMS];
+        params[0..3].copy_from_slice(&[o.xs, o.ys, o.zs]);
+        params[3..6].copy_from_slice(&lens);
+        params[6..9].copy_from_slice(&self.sizes);
+        params[9..12].copy_from_slice(&periodic);
+        params[12..15].copy_from_slice(&at);
+        params[15] = self.procs[0] as GlobalIndex;
+        params[16] = self.procs[1] as GlobalIndex;
+        params[17] = self.dof as GlobalIndex;
+        params[18] = axes[0].len() as GlobalIndex;
+        crate::cuda::Numbering {
+            params,
+            tables: axes.concat(),
+            ranges: self.layout.ranges(),
+            points: o.len(),
+        }
+    }
+
     /// A view of a local vector by point, `D` values per point. `view[p]` is point `p` of the
     /// ghosted region.
     ///
@@ -975,11 +1013,11 @@ impl Da {
 
     /// A matrix with the stencil's sparsity pattern and zero values (PETSc's `DMCreateMatrix()`).
     /// Each degree of freedom couples to all degrees of freedom of the points in its stencil.
-    /// Collective.
+    /// On a communicator with a CUDA device, the matrix is built in CUDA memory. Collective.
     ///
     /// # Errors
     ///
-    /// As [`CsrMat::from_rows`].
+    /// As [`CsrMat::from_rows`], or on a CUDA device, `CsrMat::from_device_rows`.
     pub fn create_matrix<T: Scalar>(&self) -> Result<CsrMat<T>> {
         let s = self.width as GlobalIndex;
         let reach = |d: usize| if d < self.dim { -s..=s } else { 0..=0 };
@@ -991,6 +1029,14 @@ impl Da {
                         deltas.push([di, dj, dk]);
                     }
                 }
+            }
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = self.layout.comm().device().cuda() {
+            let _e = log_event!("MatAssembly");
+            let rows = crate::cuda::grid_rows::<T>(cuda, &self.numbering(), &deltas);
+            if let Some(rows) = self.layout.comm().all_ok(rows)? {
+                return CsrMat::from_device_rows(&self.layout, &self.layout, &rows);
             }
         }
         let inside = |q: [GlobalIndex; 3]| {

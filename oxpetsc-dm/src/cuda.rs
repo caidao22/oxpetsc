@@ -94,6 +94,93 @@ extern "C" __global__ void derivative(u64 n, const double* f, double* y) {
   LOOP(e, n) y[e] = f[2 * e + 1];
 }
 extern "C" __global__ void zero(u64 n, double* y) { LOOP(e, n) y[e] = 0.0; }
+
+// The grid numbering of Da::index_of, with g = Numbering::params and tab its tables.
+__device__ __forceinline__ void grid_point(const gidx* g, u64 pt, gidx* p) {
+  p[0] = g[0] + pt % g[3]; p[1] = g[1] + (pt / g[3]) % g[4]; p[2] = g[2] + pt / (g[3] * g[4]);
+}
+// The first column of point p + o, or false if it lies outside a direction that is not periodic.
+__device__ __forceinline__ bool grid_column(const gidx* g, const gidx* tab, const gidx* ranges,
+    const gidx* p, const gidx* o, gidx* col) {
+  gidx a[3];
+  for (int d = 0; d < 3; d++) {
+    gidx m = g[6 + d], q = p[d] + o[d];
+    if (g[9 + d]) { q %= m; if (q < 0) q += m; }
+    else if (q < 0 || q >= m) return false;
+    a[d] = g[12 + d] + q;
+  }
+  const gidx *k = tab, *off = tab + g[18], *len = tab + 2 * g[18];
+  gidx rank = k[a[0]] + g[15] * (k[a[1]] + g[16] * k[a[2]]);
+  *col = ranges[rank] + ((off[a[2]] * len[a[1]] + off[a[1]]) * len[a[0]] + off[a[0]]) * g[17];
+  return true;
+}
+
+// The rows of Da::create_matrix, one thread per owned point, nd * dof entries per row.
+extern "C" __global__ void grid_rows(const gidx* g, const gidx* tab, const gidx* ranges,
+    u64 npts, const gidx* deltas, int nd, idx* lens, gidx* cols) {
+  LOOP(pt, npts) {
+    gidx p[3], b[MAX_STENCIL];
+    grid_point(g, pt, p);
+    int n = 0;
+    for (int t = 0; t < nd; t++) {
+      gidx c;
+      if (!grid_column(g, tab, ranges, p, deltas + 3 * t, &c)) continue;
+      int k = n++;
+      while (k > 0 && b[k - 1] > c) { b[k] = b[k - 1]; k--; }
+      b[k] = c;
+    }
+    // A periodic direction shorter than the stencil reaches some points twice.
+    int m = 0;
+    for (int e = 0; e < n; e++) if (m == 0 || b[m - 1] != b[e]) b[m++] = b[e];
+    gidx dof = g[17];
+    u64 width = (u64)nd * dof;
+    for (gidx c = 0; c < dof; c++) {
+      u64 r = pt * dof + c;
+      for (int e = 0; e < m; e++)
+        for (gidx cc = 0; cc < dof; cc++) cols[r * width + e * dof + cc] = b[e] + cc;
+      lens[r] = m * dof;
+    }
+  }
+}
+
+// Where the dof columns of each owned point's stencil point t start in the point's rows, as
+// AdJacobian::find_positions finds them: (offset << 1) | block, or -1 (NONE). Counts in bad the
+// stencil points whose columns are not all there in every row.
+extern "C" __global__ void grid_positions(const gidx* g, const gidx* tab, const gidx* ranges,
+    u64 npts, const gidx* offsets, int m, gidx cstart, gidx cend, const gidx* garray, u64 ng,
+    const idx* drow, const idx* dcol, const idx* orow, const idx* ocol, int* pos, u64* bad) {
+  LOOP(e, npts * m) {
+    u64 pt = e / m;
+    int t = e % m;
+    gidx p[3], c;
+    grid_point(g, pt, p);
+    pos[e] = -1;
+    if (!grid_column(g, tab, ranges, p, offsets + 3 * t, &c)) continue;
+    int block = 0;
+    gidx col = c - cstart;
+    if (c < cstart || c >= cend) {
+      u64 lo = 0, hi = ng;
+      while (lo < hi) { u64 mid = (lo + hi) / 2; if (garray[mid] < c) lo = mid + 1; else hi = mid; }
+      if (lo == ng || garray[lo] != c) continue;
+      block = 1;
+      col = lo;
+    }
+    const idx *rp = block ? orow : drow, *cs = block ? ocol : dcol;
+    gidx dof = g[17];
+    u64 r = pt * dof, lo = rp[r], hi = rp[r + 1];
+    while (lo < hi) { u64 mid = (lo + hi) / 2; if (cs[mid] < col) lo = mid + 1; else hi = mid; }
+    if (lo == (u64)rp[r + 1] || cs[lo] != col) continue;
+    u64 off = lo - rp[r];
+    bool complete = true;
+    for (gidx k = 0; k < dof; k++) {
+      u64 start = rp[r + k] + off, end = rp[r + k + 1];
+      complete = complete && end >= start + dof;
+      for (gidx kk = 0; complete && kk < dof; kk++) complete = cs[start + kk] == col + kk;
+    }
+    if (!complete) atomicAdd(bad, 1ull);
+    pos[e] = (int)((off << 1) | block);
+  }
+}
 "#;
 
 fn source() -> &'static str {
@@ -104,8 +191,143 @@ fn source() -> &'static str {
         } else {
             "long long"
         };
-        format!("{HEADER}typedef {idx} idx;\n{KERNELS}")
+        format!("{HEADER}typedef {idx} idx;\n#define MAX_STENCIL {MAX_STENCIL}\n{KERNELS}")
     })
+}
+
+/// The most stencil points a matrix row is built from on the device: a 3-D box of width 2.
+/// Each thread keeps that many columns in local memory.
+const MAX_STENCIL: usize = 125;
+
+/// The number of `Numbering::params`.
+pub(crate) const NUMBERING_PARAMS: usize = 19;
+
+/// The numbering of `Da::index_of` for device kernels. `params`: the owned box's start and
+/// lengths, the grid's sizes, whether each direction is periodic, where each direction starts in
+/// the tables, the processes in x and y, the degrees of freedom, and the tables' length. Per
+/// direction, `tables` holds each coordinate's process, then its offset in that process, then
+/// the process's length; `ranges` holds the processes' first rows.
+pub(crate) struct Numbering<'a> {
+    pub(crate) params: [GlobalIndex; NUMBERING_PARAMS],
+    pub(crate) tables: Vec<GlobalIndex>,
+    pub(crate) ranges: &'a [GlobalIndex],
+    pub(crate) points: usize,
+}
+
+/// A numbering in CUDA memory.
+struct DeviceNumbering {
+    params: DeviceArray<GlobalIndex>,
+    tables: DeviceArray<GlobalIndex>,
+    ranges: DeviceArray<GlobalIndex>,
+}
+
+impl Numbering<'_> {
+    #[track_caller]
+    fn upload(&self, cuda: &Arc<Cuda>) -> Result<DeviceNumbering> {
+        Ok(DeviceNumbering {
+            params: DeviceArray::from_host(cuda, &self.params)?,
+            tables: DeviceArray::from_host(cuda, &self.tables)?,
+            ranges: DeviceArray::from_host(cuda, self.ranges)?,
+        })
+    }
+
+    fn dof(&self) -> usize {
+        self.params[17] as usize
+    }
+}
+
+impl DeviceNumbering {
+    fn args(&self) -> [KernelArg; 3] {
+        [
+            KernelArg::U64(self.params.ptr()),
+            KernelArg::U64(self.tables.ptr()),
+            KernelArg::U64(self.ranges.ptr()),
+        ]
+    }
+}
+
+/// The rows of `Da::create_matrix` with stencil `deltas` in CUDA memory, or `None` if `T` has
+/// no CUDA kernels or the stencil is too large.
+#[track_caller]
+pub(crate) fn grid_rows<T: Scalar>(
+    cuda: &Arc<Cuda>,
+    num: &Numbering<'_>,
+    deltas: &[[GlobalIndex; 3]],
+) -> Result<Option<DeviceRows<T>>> {
+    if suffix::<T>().is_none() || deltas.len() > MAX_STENCIL {
+        return Ok(None);
+    }
+    let dof = num.dof();
+    let rows = num.points * dof;
+    let width = deltas.len() * dof;
+    let dev = num.upload(cuda)?;
+    let flat: Vec<GlobalIndex> = deltas.iter().flatten().copied().collect();
+    let deltas_d = DeviceArray::from_host(cuda, &flat)?;
+    let lens = DeviceArray::<LocalIndex>::zeros(cuda, rows)?;
+    let cols = DeviceArray::<GlobalIndex>::zeros(cuda, rows * width)?;
+    let vals = DeviceArray::<T>::zeros(cuda, rows * width)?;
+    let mut args = dev.args().to_vec();
+    args.extend([
+        KernelArg::U64(num.points as u64),
+        KernelArg::U64(deltas_d.ptr()),
+        KernelArg::I32(deltas.len() as i32),
+        KernelArg::U64(lens.ptr()),
+        KernelArg::U64(cols.ptr()),
+    ]);
+    // SAFETY: grid_rows reads the numbering at coordinates within the grid and writes at most
+    // width entries for each of the points * dof rows.
+    unsafe { launch(cuda, MODULE, source(), "grid_rows", num.points, &args)? };
+    // SAFETY: each row has at most width entries, columns of the grid sorted and merged above.
+    Ok(Some(unsafe {
+        DeviceRows::padded(width, lens, cols, vals)?
+    }))
+}
+
+/// Where the columns of each owned point's stencil points start in its rows of `mat`, in
+/// CUDA memory, as `AdJacobian::find_positions` finds them.
+#[track_caller]
+fn grid_positions(
+    cuda: &Arc<Cuda>,
+    num: &Numbering<'_>,
+    offsets: &[[GlobalIndex; 3]],
+    mat: &CsrMat<f64>,
+) -> Result<DeviceArray<i32>> {
+    let dev = num.upload(cuda)?;
+    let flat: Vec<GlobalIndex> = offsets.iter().flatten().copied().collect();
+    let offsets_d = DeviceArray::from_host(cuda, &flat)?;
+    let garray = DeviceArray::from_host(cuda, mat.garray())?;
+    let len = num.points * offsets.len();
+    let positions = DeviceArray::<i32>::zeros(cuda, len)?;
+    let bad = DeviceArray::<u64>::zeros(cuda, 1)?;
+    mat.with_device_blocks(|diag, offd| {
+        let mut args = dev.args().to_vec();
+        args.extend([
+            KernelArg::U64(num.points as u64),
+            KernelArg::U64(offsets_d.ptr()),
+            KernelArg::I32(offsets.len() as i32),
+            KernelArg::U64(mat.cols().start() as u64),
+            KernelArg::U64(mat.cols().end() as u64),
+            KernelArg::U64(garray.ptr()),
+            KernelArg::U64(garray.len() as u64),
+            KernelArg::U64(diag.rowptr),
+            KernelArg::U64(diag.cols),
+            KernelArg::U64(offd.rowptr),
+            KernelArg::U64(offd.cols),
+            KernelArg::U64(positions.ptr()),
+            KernelArg::U64(bad.ptr()),
+        ]);
+        // SAFETY: grid_positions reads the numbering as grid_rows, the blocks' rows of owned
+        // points (dof each), and garray, and writes one position per point and offset.
+        unsafe { launch(cuda, MODULE, source(), "grid_positions", len, &args) }
+    })?;
+    let mut count = [0];
+    bad.copy_to_host(&mut count)?;
+    ensure!(
+        count[0] == 0,
+        Incompatible,
+        "the matrix does not have the pattern of Da::create_matrix"
+    );
+    Ok(positions)
 }
 
 /// The tables of a Q1 interpolation: per direction, each owned fine coordinate's coarse
@@ -476,11 +698,11 @@ impl DevicePoints {
     }
 
     /// Fills `mat` with the Jacobian at `x`, as `AdJacobian::compute`, with `ad` for the
-    /// stencil and positions. Collective.
+    /// stencil. Collective.
     #[track_caller]
     pub(crate) fn jacobian<const D: usize>(
         &mut self,
-        ad: &mut AdJacobian<f64>,
+        ad: &AdJacobian<f64>,
         x: &Vector<f64>,
         mat: &mut CsrMat<f64>,
     ) -> Result<()> {
@@ -493,7 +715,8 @@ impl DevicePoints {
         let _e = log_event!("MatADPointApply");
         let cuda = self.cuda.clone();
         if self.jacobian.as_ref().is_none_or(|j| j.pattern != mat.id()) {
-            let (offsets, box_shape, positions) = ad.device_parts::<D>(mat)?;
+            let (offsets, box_shape) = ad.device_stencil();
+            let positions = grid_positions(&cuda, &da.numbering(), offsets, mat)?;
             let points = box_shape.len;
             let nbox = points * D;
             let m = offsets.len();
@@ -502,13 +725,12 @@ impl DevicePoints {
             let threads = launch_threads(self.points.min(most));
             let local = LOCAL_BOXES.contains(&points);
             let flat: Vec<GlobalIndex> = offsets.iter().flatten().copied().collect();
-            let positions: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
             self.jacobian = Some(Jacobian {
                 pattern: mat.id(),
                 offsets: DeviceArray::from_host(&cuda, &flat)?,
                 m,
                 box_shape: DeviceArray::from_bytes_of(&cuda, &box_shape)?,
-                positions: DeviceArray::from_host(&cuda, &positions)?,
+                positions,
                 threads,
                 kernel: if local {
                     format!("jacobian{points}")
