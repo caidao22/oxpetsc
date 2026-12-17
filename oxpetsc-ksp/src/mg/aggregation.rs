@@ -2,7 +2,8 @@
 //!
 //! Each level groups the rows of a node (consecutive rows with the same columns, such as the
 //! components of a grid point), measures the strength of the coupling between nodes, and
-//! aggregates nodes around roots chosen by a distance-2 maximal independent set. Root
+//! aggregates nodes around roots chosen by a distance-2 maximal independent set (distance 4 on
+//! the finest level of wide stencils). Root
 //! priorities are a hash of the global node number, so the aggregates do not depend on the
 //! number of processes. The tentative interpolation fits the near-null space on each
 //! aggregate; one Jacobi step smooths it. Nothing needs tuning: the strength threshold falls
@@ -12,7 +13,7 @@
 use super::chebyshev;
 use crate::NullSpace;
 use oxpetsc_core::{Comm, GlobalIndex, RealScalar, ReduceOp, Result, Scalar, log_event};
-use oxpetsc_mat::{CsrMat, Product};
+use oxpetsc_mat::{CsrMat, NodeBlocks, Product};
 use oxpetsc_vec::{Layout, NormType, Sf, Vector};
 use std::sync::Arc;
 
@@ -25,6 +26,10 @@ const ROWS_PER_PROCESS: GlobalIndex = 1000;
 const THETA: f64 = 0.08;
 /// Aggregates averaging fewer nodes than this make the threshold fall.
 const MIN_NODES_PER_AGGREGATE: f64 = 2.0;
+/// Finest levels whose nodes average more neighbors than this (3-D, higher order) aggregate at
+/// distance 4 instead of 2, as GAMG's aggressive coarsening: fewer, larger aggregates and a
+/// sparser coarse operator, for somewhat more iterations.
+const WIDE_STENCIL: f64 = 8.0;
 /// Strengths this close, relatively, are equal when nodes choose an aggregate.
 const TIE: f64 = 1e-8;
 /// GMRES iterations that estimate the largest eigenvalue for smoothing the interpolation.
@@ -61,6 +66,7 @@ pub(crate) fn build<T: Scalar>(
     null: Option<&NullSpace<T>>,
     near: Option<&NullSpace<T>>,
     max_levels: usize,
+    blocks: bool,
 ) -> Result<Levels<T>> {
     let _e = log_event!("PCSetUp_SA");
     let (basis, m) = basis(a.rows(), null, near)?;
@@ -72,10 +78,7 @@ pub(crate) fn build<T: Scalar>(
             b[i * k + j] = x;
         }
     }
-    let mut nodes = Nodes {
-        ptr: detect_nodes(a),
-        b,
-    };
+    let mut nodes = Nodes { ptr: a.nodes(), b };
     let (mut ps, mut products, mut emax) = (Vec::new(), Vec::new(), Vec::new());
     loop {
         let al = products
@@ -85,7 +88,7 @@ pub(crate) fn build<T: Scalar>(
         if ps.len() + 1 >= max_levels || nfine <= COARSE_ROWS {
             break;
         }
-        let Some((p, coarse, e)) = coarsen(al, &nodes, k, ps.len())? else {
+        let Some((p, coarse, e)) = coarsen(al, &nodes, k, ps.len(), blocks)? else {
             break;
         };
         let nc = p.cols().global_size();
@@ -176,23 +179,6 @@ fn basis<T: Scalar>(
     Ok((basis, m))
 }
 
-/// Nodes of `a`: runs of consecutive owned rows with the same columns.
-fn detect_nodes<T: Scalar>(a: &CsrMat<T>) -> Vec<usize> {
-    let (d, o) = (a.diag_block(), a.offd_block());
-    let n = d.nrows();
-    let mut ptr = vec![0];
-    for i in 1..n {
-        let same = d.row(i).0 == d.row(i - 1).0 && o.row(i).0 == o.row(i - 1).0;
-        if !same {
-            ptr.push(i);
-        }
-    }
-    if n > 0 {
-        ptr.push(n);
-    }
-    ptr
-}
-
 /// A bijective hash of a global node number: the priority of the node as a root.
 fn priority(g: GlobalIndex) -> u64 {
     let mut z = (g as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -218,6 +204,7 @@ fn coarsen<T: Scalar>(
     nodes: &Nodes<T>,
     k: usize,
     level: usize,
+    blocks: bool,
 ) -> Result<Option<(CsrMat<T>, Nodes<T>, f64)>> {
     let comm = a.comm();
     let nl = nodes.ptr.len().saturating_sub(1);
@@ -228,9 +215,19 @@ fn coarsen<T: Scalar>(
     };
     // Lower the threshold while aggregates come out too small or not at all.
     let mut theta = THETA * 0.5_f64.powi(level as i32);
+    // Wide stencils aggregate the finest level at distance 4, which keeps its coarse operator
+    // from filling in.
+    let mut radius = 1;
+    if level == 0 {
+        let edges = comm.all_reduce(graph.nbr.len() as u64, ReduceOp::Sum)?;
+        let total = comm.all_reduce(nl as u64, ReduceOp::Sum)?;
+        if edges as f64 > WIDE_STENCIL * total as f64 {
+            radius = 2;
+        }
+    }
     let agg = loop {
         let _e = log_event!("SAAggregate");
-        let (agg, roots, members) = aggregate(&graph, &node_layout, theta)?;
+        let (agg, roots, members) = aggregate(&graph, &node_layout, theta, radius)?;
         if roots == 0 && theta == 0.0 {
             return Ok(None);
         }
@@ -247,14 +244,19 @@ fn coarsen<T: Scalar>(
         let _e = log_event!("SATentative");
         tentative(a, nodes, k, &node_layout, &agg)?
     };
+    // The smoothers' Jacobi, so that its eigenvalue estimate serves them too.
+    let jacobi = chebyshev::jacobi(a, blocks)?;
     let emax = {
         let _e = log_event!("SAEstimate");
-        let jacobi = chebyshev::jacobi(a)?;
         chebyshev::estimate(a, &jacobi, ESTIMATE_STEPS, None)?
     };
     let p = {
         let _e = log_event!("SASmooth");
-        smooth(a, &p0, 4.0 / (3.0 * emax))?
+        let node_blocks = match &jacobi {
+            chebyshev::LevelJacobi::Blocks(b) => Some(b),
+            chebyshev::LevelJacobi::Point(_) => None,
+        };
+        smooth(a, &p0, 4.0 / (3.0 * emax), node_blocks)?
     };
     let (p, coarse) = reduce_processes(p, coarse, k)?;
     Ok(Some((p, coarse, emax)))
@@ -465,14 +467,16 @@ const REMOVED: u32 = 2;
 const ISOLATED: u32 = 3;
 
 /// Aggregates the nodes over the couplings of strength at least `theta`: roots form a
-/// distance-2 maximal independent set by priority, each root takes its neighbors, and the
-/// remaining nodes join the neighboring aggregate they couple to most strongly. Nodes without
-/// strong couplings stay out. Returns each owned node's aggregate (its root's global number, or
-/// -1), the number of aggregates, and the number of aggregated nodes. Collective.
+/// distance-`2 radius` maximal independent set by priority, each root takes its neighbors, and
+/// the remaining nodes join the neighboring aggregate they couple to most strongly, in
+/// `2 radius - 1` rounds; those still left start their own. Nodes without strong couplings stay
+/// out. Returns each owned node's aggregate (its root's global number, or -1), the number of
+/// aggregates, and the number of aggregated nodes. Collective.
 fn aggregate(
     graph: &Graph,
     node_layout: &Arc<Layout>,
     theta: f64,
+    radius: usize,
 ) -> Result<(Vec<GlobalIndex>, GlobalIndex, GlobalIndex)> {
     let comm = node_layout.comm();
     let nl = graph.ptr.len() - 1;
@@ -527,43 +531,44 @@ fn aggregate(
         })
         .collect();
     exchange(&mut state)?;
-    let mut m1 = vec![0_u64; nl + ghosts.len()];
+    // The largest value within distance 1 of each node, `times` times over.
+    let top = |i: usize, v: &[u64]| {
+        adj[ptr[i]..ptr[i + 1]]
+            .iter()
+            .fold(v[i], |m, &j| m.max(v[j]))
+    };
+    let spread = |v: &mut Vec<u64>, times: usize| -> Result<()> {
+        for _ in 0..times {
+            let old = v.clone();
+            for (i, x) in v[..nl].iter_mut().enumerate() {
+                *x = top(i, &old);
+            }
+            exchange(v)?;
+        }
+        Ok(())
+    };
+    let undecided = UNDECIDED as u64;
     loop {
-        let undecided = (0..nl).filter(|&i| state[i] == UNDECIDED as u64).count() as u64;
-        if comm.all_reduce(undecided, ReduceOp::Sum)? == 0 {
+        let left = state[..nl].iter().filter(|&&s| s == undecided).count() as u64;
+        if comm.all_reduce(left, ReduceOp::Sum)? == 0 {
             break;
         }
-        // The largest undecided priority within distance 1, then 2.
-        let top = |i: usize, values: &dyn Fn(usize) -> u64| {
-            adj[ptr[i]..ptr[i + 1]]
-                .iter()
-                .map(|&j| values(j))
-                .fold(values(i), u64::max)
-        };
-        for (i, m) in m1[..nl].iter_mut().enumerate() {
-            *m = top(i, &|j| {
-                if state[j] == UNDECIDED as u64 {
-                    pri[j]
-                } else {
-                    0
-                }
-            });
-        }
-        exchange(&mut m1)?;
+        // Roots: the largest undecided priority within distance 2 radius.
+        let mut m: Vec<u64> = (0..state.len())
+            .map(|j| if state[j] == undecided { pri[j] } else { 0 })
+            .collect();
+        spread(&mut m, 2 * radius)?;
         for i in 0..nl {
-            if state[i] == UNDECIDED as u64 && top(i, &|j| m1[j]) == pri[i] {
+            if state[i] == undecided && m[i] == pri[i] {
                 state[i] = ROOT as u64;
             }
         }
         exchange(&mut state)?;
-        // Nodes within distance 2 of a root cannot be roots.
-        let mut near = vec![0_u64; nl + ghosts.len()];
-        for (i, v) in near[..nl].iter_mut().enumerate() {
-            *v = top(i, &|j| u64::from(state[j] == ROOT as u64));
-        }
-        exchange(&mut near)?;
-        for (i, s) in state[..nl].iter_mut().enumerate() {
-            if *s == UNDECIDED as u64 && top(i, &|j| near[j]) == 1 {
+        // Nodes within that distance of a root cannot be roots.
+        let mut near: Vec<u64> = state.iter().map(|&s| u64::from(s == ROOT as u64)).collect();
+        spread(&mut near, 2 * radius)?;
+        for (s, &n) in state[..nl].iter_mut().zip(&near) {
+            if *s == undecided && n == 1 {
                 *s = REMOVED as u64;
             }
         }
@@ -585,37 +590,46 @@ fn aggregate(
     }
     exchange(&mut agg)?;
     // The others join the aggregate of their strongest assigned neighbor, ties to the lower
-    // root, or start their own.
-    let mut out = vec![-1 as GlobalIndex; nl];
-    for i in 0..nl {
-        if state[i] == ISOLATED as u64 {
-            continue;
-        }
-        if agg[i] != unassigned {
-            out[i] = agg[i] as GlobalIndex;
-            continue;
-        }
-        let mut best: Option<(f64, u64)> = None;
-        for e in ptr[i]..ptr[i + 1] {
-            let a = agg[adj[e]];
-            if a == unassigned {
+    // root, round by round.
+    for _ in 0..2 * radius - 1 {
+        let old = agg.clone();
+        for i in 0..nl {
+            if state[i] == ISOLATED as u64 || old[i] != unassigned {
                 continue;
             }
-            let better = match best {
-                None => true,
-                Some((s, b)) => {
-                    let w = weight[e];
-                    // Strengths within roundoff tie, so that sums in another order agree.
-                    let tie = (w - s).abs() <= TIE * w.max(s);
-                    (w > s && !tie) || (tie && a < b)
+            let mut best: Option<(f64, u64)> = None;
+            for e in ptr[i]..ptr[i + 1] {
+                let a = old[adj[e]];
+                if a == unassigned {
+                    continue;
                 }
-            };
-            if better {
-                best = Some((weight[e], a));
+                let better = match best {
+                    None => true,
+                    Some((s, b)) => {
+                        let w = weight[e];
+                        // Strengths within roundoff tie, so that sums in another order agree.
+                        let tie = (w - s).abs() <= TIE * w.max(s);
+                        (w > s && !tie) || (tie && a < b)
+                    }
+                };
+                if better {
+                    best = Some((weight[e], a));
+                }
+            }
+            if let Some((_, a)) = best {
+                agg[i] = a;
             }
         }
-        out[i] = best.map_or(gid(i), |(_, a)| a as GlobalIndex);
+        exchange(&mut agg)?;
     }
+    // Those still left start their own.
+    let out: Vec<GlobalIndex> = (0..nl)
+        .map(|i| match (state[i] == ISOLATED as u64, agg[i]) {
+            (true, _) => -1,
+            (false, a) if a == unassigned => gid(i),
+            (false, a) => a as GlobalIndex,
+        })
+        .collect();
     let roots = (0..nl).filter(|&i| out[i] == gid(i)).count() as GlobalIndex;
     let members = out.iter().filter(|&&a| a >= 0).count() as GlobalIndex;
     Ok((
@@ -872,8 +886,14 @@ fn orthonormalize(g: &[f64], k: usize) -> (Vec<f64>, Vec<f64>, usize) {
 }
 
 /// `(I - omega D^-1 A) p0`, formed in place in `A p0`, whose pattern holds `p0`'s where `A`
-/// has its diagonal. Collective.
-fn smooth<T: Scalar>(a: &CsrMat<T>, p0: &CsrMat<T>, omega: f64) -> Result<CsrMat<T>> {
+/// has its diagonal; `D` is the diagonal, or the node blocks if given, whose rows have the same
+/// pattern in `A p0` since they have in `A`. Collective.
+fn smooth<T: Scalar>(
+    a: &CsrMat<T>,
+    p0: &CsrMat<T>,
+    omega: f64,
+    blocks: Option<&NodeBlocks<T>>,
+) -> Result<CsrMat<T>> {
     let mut ap = a.matmul(p0)?;
     let diag = a.diagonal()?;
     let weights: Vec<T> = diag
@@ -892,11 +912,41 @@ fn smooth<T: Scalar>(a: &CsrMat<T>, p0: &CsrMat<T>, omega: f64) -> Result<CsrMat
     let pg = p0.garray();
     let (d, o) = ap.blocks_mut();
     let mut missing = false;
+    let mut rows = Vec::new();
     for (block, p, offd) in [(d, pd, false), (o, po, true)] {
         let (rowptr, cols, vals) = block.pattern_values_mut();
+        if let Some(b) = blocks {
+            let ptr = b.nodes();
+            for n in 0..ptr.len() - 1 {
+                let (r0, r1) = (ptr[n], ptr[n + 1]);
+                let (k, len) = (r1 - r0, rowptr[r0 + 1] - rowptr[r0]);
+                if (r0..r1).any(|r| rowptr[r + 1] - rowptr[r] != len) {
+                    missing = true;
+                    continue;
+                }
+                let inverse = b.inverse(n);
+                rows.clear();
+                rows.resize(k * len, T::zero());
+                for r in 0..k {
+                    for q in 0..k {
+                        let f = T::from_f64(-omega) * inverse[r * k + q];
+                        let from = rowptr[r0 + q];
+                        for e in 0..len {
+                            rows[r * len + e] += f * vals[from + e];
+                        }
+                    }
+                }
+                for r in 0..k {
+                    let to = rowptr[r0 + r];
+                    vals[to..to + len].copy_from_slice(&rows[r * len..(r + 1) * len]);
+                }
+            }
+        }
         for (i, &w) in weights.iter().enumerate() {
             let (lo, hi) = (rowptr[i], rowptr[i + 1]);
-            vals[lo..hi].iter_mut().for_each(|v| *v *= w);
+            if blocks.is_none() {
+                vals[lo..hi].iter_mut().for_each(|v| *v *= w);
+            }
             let (pc, pv) = p.row(i);
             for (&c, &v) in pc.iter().zip(pv) {
                 let c = if offd {
@@ -920,7 +970,8 @@ fn smooth<T: Scalar>(a: &CsrMat<T>, p0: &CsrMat<T>, omega: f64) -> Result<CsrMat
     a.comm().all_ok(if missing {
         Err(oxpetsc_core::Error::new(
             oxpetsc_core::ErrorKind::ArgWrong,
-            "smoothed aggregation needs the diagonal in the matrix's pattern",
+            "smoothed aggregation needs the diagonal in the matrix's pattern, and node rows with \
+             the same pattern",
         ))
     } else {
         Ok(())

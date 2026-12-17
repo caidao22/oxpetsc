@@ -60,6 +60,7 @@ Multigrid (MG):
 | `-mg_levels` | `int` | `the grid hierarchy's` | number of levels, the finest included |
 | `-mg_coarse_operators` | `(galerkin\|rediscretize)` | `galerkin` | coarse operators |
 | `-mg_smoother` | `(chebyshev\|gauss-seidel)` | `chebyshev` | smoother |
+| `-mg_point_blocks` | `bool` | `true` | smooth the rows of each node (rows with the same columns) together |
 | `-mg_sweeps` | `int` | `2` | smoother iterations before and after each coarse correction |
 | `-mg_coarse_solver` | `(lu)` | `lu` | solver on the coarsest level |
 | `-mg_chebyshev_min` | `real` | `0.1` | lower end of the Chebyshev interval, relative to the largest eigenvalue |

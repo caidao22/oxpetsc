@@ -213,6 +213,27 @@ fn grid_laplacian(comm: &oxpetsc::Comm, m: i64, dof: i64, coupled: bool) -> Resu
     b.assemble()
 }
 
+/// A graph Laplacian on an `m` by `m` grid numbered row by row, each point coupled to the 24
+/// others of its 5 by 5 neighborhood, Dirichlet rows held to the diagonal on the boundary.
+fn wide_laplacian(comm: &oxpetsc::Comm, m: i64) -> Result<CsrMat<f64>> {
+    let layout = Layout::from_global(comm, m * m)?;
+    let mut b = MatBuilder::<f64>::square(&layout);
+    let boundary = |i: i64, j: i64| i <= 0 || j <= 0 || i >= m - 1 || j >= m - 1;
+    for row in layout.start()..layout.end() {
+        let (i, j) = (row % m, row / m);
+        b.add(row, row, 24.0)?;
+        if boundary(i, j) {
+            continue;
+        }
+        for (di, dj) in (-2..=2).flat_map(|a| (-2..=2).map(move |b| (a, b))) {
+            if (di, dj) != (0, 0) && !boundary(i + di, j + dj) {
+                b.add(row, (j + dj) * m + i + di, -1.0)?;
+            }
+        }
+    }
+    b.assemble()
+}
+
 /// Solves `A x = A u` with CG and smoothed aggregation; returns the iterations and the final
 /// residual norm.
 fn solve_sa(a: &CsrMat<f64>, near: Option<NullSpace<f64>>) -> Result<(usize, f64)> {
@@ -499,8 +520,8 @@ fn main() -> Result<()> {
         "two components: {its2} iterations, one: {its_sa}"
     );
     // Coupled components: each aggregate's basis has two columns with equal norms, which must
-    // not turn with roundoff, so the hierarchy is again the one on one process. Point Jacobi
-    // smooths the coupled pairs poorly, so it takes about twice the iterations of one.
+    // not turn with roundoff, so the hierarchy is again the one on one process. Point-block
+    // smoothing keeps the iterations of one component (point Jacobi takes twice as many).
     let coupled = |comm: &oxpetsc::Comm| -> Result<(usize, f64)> {
         let a = grid_laplacian(comm, 80, 2, true)?;
         let components = (0..2)
@@ -510,10 +531,19 @@ fn main() -> Result<()> {
     };
     let ((its_c, res_c), (its_c1, res_c1)) = (coupled(comm)?, coupled(&oxpetsc::Comm::serial())?);
     ensure!(
-        its_c == its_c1 && (res_c - res_c1).abs() <= 1e-6 * res_c1 && its_c <= 25,
+        its_c == its_c1 && (res_c - res_c1).abs() <= 1e-6 * res_c1 && its_c <= 15,
         NotConverged,
         "coupled components: {its_c} iterations, residual {res_c:e}; on one process \
          {its_c1}, {res_c1:e}"
+    );
+    // A wide stencil aggregates the finest level at distance 4, again as on one process.
+    let (its_w4, res_w4) = solve_sa(&wide_laplacian(comm, 80)?, None)?;
+    let (its_w1, res_w1) = solve_sa(&wide_laplacian(&oxpetsc::Comm::serial(), 80)?, None)?;
+    ensure!(
+        its_w4 == its_w1 && (res_w4 - res_w1).abs() <= 1e-6 * res_w1 && its_w4 <= 20,
+        NotConverged,
+        "wide stencil: {its_w4} iterations, residual {res_w4:e}; on one process \
+         {its_w1}, {res_w1:e}"
     );
     // A Neumann problem: the null space joins the near-null space and borders the coarse LU.
     let mut ksp = Ksp::<f64>::new(comm);
@@ -533,7 +563,7 @@ fn main() -> Result<()> {
     if comm.rank() == 0 {
         println!(
             "mg-check: ok on {} processes, iterations {its} {its_w}, smoothed aggregation \
-             {its_sa} {its2} {its_c}",
+             {its_sa} {its2} {its_c} {its_w4}",
             comm.size()
         );
     }

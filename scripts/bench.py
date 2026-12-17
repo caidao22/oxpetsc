@@ -130,6 +130,15 @@ EXAMPLES = {
                      "-ksp_type cg -pc_type gamg -ksp_rtol 1e-8")],
         "grids": "petscspace_degree",
         "iterations": r"iterations (\d+)",
+        # oxpetsc's BoomerAMG and smoothed aggregation against PCHYPRE.
+        "hypre_events": ["SNESSolve", "KSPSolve", "PCSetUp", "PCApply"],
+        "hypre_configs": [
+            ("cg+amg", "-ksp_type cg -pc_type boomeramg -ksp_rtol 1e-8",
+             f"-ksp_type cg -ksp_rtol 1e-8 {HYPRE_DEFAULTS}"),
+            ("sa/amg", "-ksp_type cg -pc_type sa -ksp_rtol 1e-8",
+             f"-ksp_type cg -ksp_rtol 1e-8 {HYPRE_DEFAULTS}"),
+        ],
+        "hypre_grids": "petscspace_degree",
     },
     "ex17": {
         "source": "src/snes/tutorials/ex17.c",
@@ -140,6 +149,16 @@ EXAMPLES = {
                      "-sol_type elas_quad -ksp_type cg -pc_type gamg -ksp_rtol 1e-8")],
         "grids": "displacement_petscspace_degree",
         "iterations": r"iterations (\d+)",
+        # PCHYPRE takes the components from the matrix's block size; oxpetsc from {dim}.
+        "hypre_events": ["SNESSolve", "KSPSolve", "PCSetUp", "PCApply"],
+        "hypre_configs": [
+            ("elas+amg", "-sol_type elas_quad -ksp_type cg -pc_type boomeramg -ksp_rtol 1e-8 "
+             "-boomeramg_components {dim}",
+             f"-sol_type elas_quad -ksp_type cg -ksp_rtol 1e-8 {HYPRE_DEFAULTS}"),
+            ("elas+sa/amg", "-sol_type elas_quad -ksp_type cg -pc_type sa -ksp_rtol 1e-8",
+             f"-sol_type elas_quad -ksp_type cg -ksp_rtol 1e-8 {HYPRE_DEFAULTS}"),
+        ],
+        "hypre_grids": "displacement_petscspace_degree",
     },
     # Ten implicit steps reassemble the Jacobian each step; explicit steps divide by the lumped
     # mass (P1 only) and are timed as TSStep.
@@ -174,7 +193,8 @@ def fe_grids(root, degree_option, explicit):
                             "-format", "msh41", "-bin", "-o", path],
                            check=True, capture_output=True)
         for k in [1] if explicit else [1, 2]:
-            grids.append((f"{name} P{k}", f"-dm_plex_filename {path} -{degree_option} {k}"))
+            grids.append((f"{name} P{k}", f"-dm_plex_filename {path} -{degree_option} {k}",
+                          dim[1:]))
     return grids
 
 
@@ -285,7 +305,8 @@ def main():
     cases = [(g, c) for g in grids for c in configs] if isinstance(grids, list) else [
         (g, c) for c in configs for g in fe_grids(root, grids, "-explicit" in c[1])]
     for np in PROCS:
-        for (grid, grid_opts), (config, opts, *c_only) in cases:
+        for (grid, grid_opts, *dim), (config, opts, *c_only) in cases:
+                opts = opts.replace("{dim}", dim[0] if dim else "")
                 common, _, ox_only = opts.partition("|")
                 if c_only:  # separate options for each side
                     common, ox_only, c_only = "", common, c_only[0].split()

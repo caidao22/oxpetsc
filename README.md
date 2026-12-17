@@ -109,14 +109,14 @@ this figure from its logs.
 - On unstructured meshes (ex12, ex17, ex45), finite element residuals take 0.04 to 0.20 of C's
   time and AD Jacobians 0.08 to 0.54 of C's hand-written ones; explicit steps of the heat
   equation take 0.13 to 0.29. Solves on one process take 0.86 to 1.14.
-- With hypre's BoomerAMG, preconditioner setup takes 0.84 to 0.96 of C's time and
-  applications 0.98 to 1.03; whole ex2 runs take 0.65 to 0.95.
+- With hypre's BoomerAMG, preconditioner setup takes 0.84 to 0.96 of C's time on ex2 (0.97 to
+  1.12 on ex12 and ex17) and applications 0.98 to 1.03; whole ex2 runs take 0.65 to 0.95.
 - With geometric multigrid (ex29), whole runs take 0.67 to 0.91 of C's time, preconditioner
   setup 0.57 to 1.16, and applications 0.82 to 1.17.
 - Smoothed aggregation (`-pc_type sa`) has no settings to tune. Against GAMG's defaults on
-  ex12 and ex17 (1, 2, and 4 processes), it takes 0.52 to 0.78 of GAMG's iterations on P2,
-  solves in 0.48 to 1.15 of GAMG's time, and sets up in 0.54 to 1.08 (1.28 to 2.11 on 3-D P2
-  elasticity, whose first coarse level is three times GAMG's).
+  ex12 and ex17 (1, 2, and 4 processes), it sets up in 0.25 to 0.94 of GAMG's time and solves
+  in 0.44 to 1.19. Against hypre's BoomerAMG it sets up in 0.27 to 0.82 and solves in 0.37
+  to 1.93 (BoomerAMG takes fewer iterations on Poisson problems).
 - Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. Matrix products have no
   inodes, so elasticity solves take up to 1.12 times C's time. On the CPU, VecNorm and
   VecMDot are up to 1.3 times slower than OpenBLAS.

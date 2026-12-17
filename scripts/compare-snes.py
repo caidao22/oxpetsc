@@ -15,8 +15,8 @@ example oxpetsc's exact Jacobian by AD against C's finite-difference Jacobian. A
 without "|" gives oxpetsc the example's default options, which choose the Jacobian C uses. Configurations
 with such options also allow JAC_RTOL relative to the previous norm, since the truncation error of
 the finite differences changes each Newton step by that much.
-With -pc_type mg, C also gets oxpetsc's multigrid defaults: Galerkin coarse operators and Jacobi
-inside Chebyshev. A configuration's C options come after these, so -pc_mg_galerkin none overrides.
+With -pc_type mg, C also gets oxpetsc's multigrid defaults: Galerkin coarse operators and
+point-block Jacobi inside Chebyshev. A configuration's C options come after these, so -pc_mg_galerkin none overrides.
 """
 
 import os
@@ -58,7 +58,8 @@ EX19_MG = [
     "-pc_type mg -snes_linesearch_type basic",
     "-pc_type mg | -snes_jacobian fd -mg_cycle w | -pc_mg_cycle_type w",
     "-pc_type mg | -snes_jacobian ad",
-    "-pc_type mg | -snes_jacobian fd -mg_smoother gauss-seidel "
+    # C's SOR on AIJ is pointwise.
+    "-pc_type mg | -snes_jacobian fd -mg_smoother gauss-seidel -mg_point_blocks false "
     "| -mg_levels_ksp_type richardson -mg_levels_pc_type sor -mat_no_inode",
     # Coarse Jacobians of the same function on the coarse grids at the injected solution, by
     # finite differences as the fine one, or by AD here against finite differences in C.
@@ -69,7 +70,7 @@ EX19_MG = [
     "-pc_type mg -snes_mf_operator "
     "| -snes_jacobian fd -mg_coarse_operators rediscretize | -pc_mg_galerkin none",
 ]
-MG_C = "-pc_mg_galerkin pmat -mg_levels_pc_type jacobi"
+MG_C = "-pc_mg_galerkin pmat -mg_levels_pc_type pbjacobi"
 EX14 = [
     "",
     "-snes_linesearch_type basic",

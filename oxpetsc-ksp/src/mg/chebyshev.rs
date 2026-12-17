@@ -1,11 +1,12 @@
-//! Chebyshev smoothing with a Jacobi preconditioner, its interval from a GMRES estimate of the
-//! largest eigenvalue, as PETSc's `KSPCHEBYSHEV` with `PCJACOBI` in `PCMG`.
+//! Chebyshev smoothing with a Jacobi or point-block Jacobi preconditioner, its interval from a
+//! GMRES estimate of the largest eigenvalue, as PETSc's `KSPCHEBYSHEV` with `PCJACOBI` or
+//! `PCPBJACOBI` in `PCMG`.
 
 use super::eig::hessenberg_eigenvalues;
 use crate::ksp::Context;
 use crate::{BlockPc, Jacobi, NullSpace, Pc, gmres};
-use oxpetsc_core::{GlobalIndex, RealScalar, Result, Scalar, bail};
-use oxpetsc_mat::CsrMat;
+use oxpetsc_core::{GlobalIndex, RealScalar, ReduceOp, Result, Scalar, bail};
+use oxpetsc_mat::{CsrMat, NodeBlocks};
 use oxpetsc_vec::Vector;
 use std::sync::Arc;
 
@@ -20,7 +21,7 @@ fn noisy(i: GlobalIndex) -> f64 {
 
 /// Chebyshev iterations on one level.
 pub(crate) struct Chebyshev<T: Scalar> {
-    jacobi: BlockPc<T>,
+    jacobi: LevelJacobi<T>,
     emin: f64,
     emax: f64,
     sweeps: usize,
@@ -28,18 +29,54 @@ pub(crate) struct Chebyshev<T: Scalar> {
     null_space: Option<Arc<NullSpace<T>>>,
 }
 
-/// Jacobi on `a`, for one process's diagonal block.
-pub(crate) fn jacobi<T: Scalar>(a: &CsrMat<T>) -> Result<BlockPc<T>> {
+/// Jacobi, or point-block Jacobi with the inverted node blocks.
+pub(crate) enum LevelJacobi<T: Scalar> {
+    Point(BlockPc<T>),
+    Blocks(NodeBlocks<T>),
+}
+
+impl<T: Scalar> Pc<T> for LevelJacobi<T> {
+    fn setup(&mut self, pmat: &CsrMat<T>) -> Result<()> {
+        match self {
+            LevelJacobi::Point(p) => p.setup(pmat),
+            LevelJacobi::Blocks(b) => {
+                *b = NodeBlocks::new(pmat);
+                Ok(())
+            }
+        }
+    }
+
+    fn apply(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        match self {
+            LevelJacobi::Point(p) => p.apply(x, y),
+            LevelJacobi::Blocks(b) => {
+                b.apply(x.cpu()?, y.cpu_mut()?);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Jacobi on `a`, for one process's diagonal block; with `blocks`, on its node blocks when a
+/// process has nodes of several rows. Collective.
+pub(crate) fn jacobi<T: Scalar>(a: &CsrMat<T>, blocks: bool) -> Result<LevelJacobi<T>> {
+    if blocks {
+        let b = NodeBlocks::new(a);
+        let several = u64::from(!b.is_pointwise());
+        if a.comm().all_reduce(several, ReduceOp::Max)? > 0 {
+            return Ok(LevelJacobi::Blocks(b));
+        }
+    }
     let mut jacobi = BlockPc::new(Box::new(Jacobi::new()));
     jacobi.setup(a)?;
-    Ok(jacobi)
+    Ok(LevelJacobi::Point(jacobi))
 }
 
 /// The largest eigenvalue of `jacobi` times `a`, estimated by `steps` GMRES iterations from the
 /// noisy right-hand side, without the null space if one is given. Collective.
 pub(crate) fn estimate<T: Scalar>(
     a: &CsrMat<T>,
-    jacobi: &BlockPc<T>,
+    jacobi: &LevelJacobi<T>,
     steps: usize,
     null_space: Option<&NullSpace<T>>,
 ) -> Result<f64> {
@@ -70,8 +107,9 @@ pub(crate) fn estimate<T: Scalar>(
 }
 
 impl<T: Scalar> Chebyshev<T> {
-    /// Sets up Jacobi on `a` and estimates the eigenvalues of the Jacobi-preconditioned `a` with
-    /// `steps` GMRES iterations from the noisy right-hand side, unless `emax` gives the largest.
+    /// Sets up Jacobi on `a`, on its node blocks with `blocks`, and estimates the eigenvalues of
+    /// the Jacobi-preconditioned `a` with `steps` GMRES iterations from the noisy right-hand
+    /// side, unless `emax` gives the largest.
     /// The interval is `range` times the largest. A null space is removed from the right-hand
     /// side and from each Jacobi application, here and in the smoothing, as PETSc's level
     /// solvers do. Collective.
@@ -82,8 +120,9 @@ impl<T: Scalar> Chebyshev<T> {
         steps: usize,
         null_space: Option<Arc<NullSpace<T>>>,
         emax: Option<f64>,
+        blocks: bool,
     ) -> Result<Self> {
-        let jacobi = jacobi(a)?;
+        let jacobi = jacobi(a, blocks)?;
         let emax = match emax {
             Some(e) => e,
             None => estimate(a, &jacobi, steps, null_space.as_deref())?,

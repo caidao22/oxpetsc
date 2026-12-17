@@ -1,18 +1,21 @@
 //! Symmetric Gauss-Seidel sweeps local to each process.
 
-use crate::CsrMat;
-use oxpetsc_core::{Result, Scalar, ensure, log, log_event};
+use crate::node_blocks::multiply;
+use crate::{CsrMat, NodeBlocks};
+use oxpetsc_core::{ReduceOp, Result, Scalar, ensure, log, log_event};
 use oxpetsc_vec::Vector;
 
 /// Symmetric Gauss-Seidel sweeps on each process's diagonal block, a forward then a backward
 /// sweep, with the off-process values of `x` updated between sweeps (PETSc's `MatSOR` with
 /// `SOR_LOCAL_SYMMETRIC_SWEEP` and relaxation 1). Holds the inverted diagonal of the matrix it
-/// was built from.
+/// was built from, or its inverted node blocks ([`GaussSeidel::with_node_blocks`]).
 #[derive(Debug)]
 pub struct GaussSeidel<T: Scalar> {
     // The position of each row's diagonal entry, and its inverse.
     diag: Vec<usize>,
     idiag: Vec<T>,
+    // Point-block sweeps: the inverted node blocks.
+    blocks: Option<NodeBlocks<T>>,
     id: u64,
     state: u64,
 }
@@ -57,6 +60,36 @@ impl<T: Scalar> GaussSeidel<T> {
         Ok(GaussSeidel {
             diag,
             idiag,
+            blocks: None,
+            id: a.id(),
+            state: a.state(),
+        })
+    }
+
+    /// Point-block Gauss-Seidel: each sweep solves for a node's rows together, with the
+    /// inverse of its diagonal block ([`NodeBlocks`]). With one-row nodes on every process, as
+    /// [`GaussSeidel::new`]. Collective.
+    ///
+    /// # Errors
+    ///
+    /// As [`GaussSeidel::new`] when every node has one row; else `Incompatible` if `a` is not
+    /// square with equal layouts.
+    #[track_caller]
+    pub fn with_node_blocks(a: &CsrMat<T>) -> Result<Self> {
+        ensure!(
+            a.rows().same(a.cols()),
+            Incompatible,
+            "Gauss-Seidel needs a square matrix with equal row and column layouts"
+        );
+        let blocks = NodeBlocks::new(a);
+        let several = u64::from(!blocks.is_pointwise());
+        if a.comm().all_reduce(several, ReduceOp::Max)? == 0 {
+            return Self::new(a);
+        }
+        Ok(GaussSeidel {
+            diag: Vec::new(),
+            idiag: Vec::new(),
+            blocks: Some(blocks),
             id: a.id(),
             state: a.state(),
         })
@@ -92,7 +125,7 @@ impl<T: Scalar> GaussSeidel<T> {
             return Ok(());
         }
         let _e = log_event!("MatSOR");
-        let n = self.diag.len();
+        let n = a.rows().local_size();
         let (b, x) = (b.cpu()?, x.cpu_mut()?);
         let mut t = a.rows().buffer::<T>(n);
         let t = t.cpu_mut()?;
@@ -136,6 +169,9 @@ impl<T: Scalar> GaussSeidel<T> {
     /// A symmetric sweep from zero, ignoring off-process values: the forward sweep saves
     /// `b - L x` in `t` for the backward one.
     fn zero_sweep(&self, a: &CsrMat<T>, b: &[T], x: &mut [T], t: &mut [T]) {
+        if let Some(blocks) = &self.blocks {
+            return block_sweep(blocks, a, b, x, t, true);
+        }
         let d = a.diag_block();
         let (ptr, cols, vals) = (d.rowptr(), d.col_indices(), d.values());
         for i in 0..self.diag.len() {
@@ -157,6 +193,9 @@ impl<T: Scalar> GaussSeidel<T> {
 
     /// A symmetric sweep from `x` for the right side `b`.
     fn full_sweep(&self, a: &CsrMat<T>, b: &[T], x: &mut [T], t: &mut [T]) {
+        if let Some(blocks) = &self.blocks {
+            return block_sweep(blocks, a, b, x, t, false);
+        }
         let d = a.diag_block();
         let (ptr, cols, vals) = (d.rowptr(), d.col_indices(), d.values());
         for i in 0..self.diag.len() {
@@ -177,6 +216,57 @@ impl<T: Scalar> GaussSeidel<T> {
             }
             x[i] = sum * self.idiag[i];
         }
+    }
+}
+
+/// A symmetric point-block sweep, from zero (ignoring `x` above the diagonal) or from `x`; the
+/// forward sweep saves `b - L x` in `t` for the backward one, `L` the blocks below the diagonal.
+fn block_sweep<T: Scalar>(
+    blocks: &NodeBlocks<T>,
+    a: &CsrMat<T>,
+    b: &[T],
+    x: &mut [T],
+    t: &mut [T],
+    zero: bool,
+) {
+    let d = a.diag_block();
+    let ptr = blocks.nodes();
+    let mut s = Vec::new();
+    for n in 0..ptr.len() - 1 {
+        let (lo, hi) = (ptr[n], ptr[n + 1]);
+        s.clear();
+        for i in lo..hi {
+            let (cols, vals) = d.row(i);
+            let mut sum = b[i];
+            let (mut lower, mut upper) = (T::zero(), T::zero());
+            for (&c, &v) in cols.iter().zip(vals) {
+                let c = c as usize;
+                if c < lo {
+                    lower += v * x[c];
+                } else if c >= hi && !zero {
+                    upper += v * x[c];
+                }
+            }
+            sum -= lower;
+            t[i] = sum;
+            s.push(sum - upper);
+        }
+        multiply(blocks.inverse(n), &s, &mut x[lo..hi]);
+    }
+    for n in (0..ptr.len() - 1).rev() {
+        let (lo, hi) = (ptr[n], ptr[n + 1]);
+        s.clear();
+        for (i, &ti) in t.iter().enumerate().take(hi).skip(lo) {
+            let (cols, vals) = d.row(i);
+            let mut sum = ti;
+            for (&c, &v) in cols.iter().zip(vals) {
+                if c as usize >= hi {
+                    sum -= v * x[c as usize];
+                }
+            }
+            s.push(sum);
+        }
+        multiply(blocks.inverse(n), &s, &mut x[lo..hi]);
     }
 }
 
@@ -226,6 +316,49 @@ mod tests {
         m.add(0, 1, 1.0)?;
         let r = GaussSeidel::new(&m.assemble()?);
         assert_eq!(r.unwrap_err().kind(), ErrorKind::ZeroPivot);
+        Ok(())
+    }
+
+    #[test]
+    fn block_sweeps_solve_coupled_pairs() -> Result<()> {
+        // Four points of two coupled components, the Kronecker product of the 1-D Laplacian
+        // [2 -1; -1 2] stencil with [2 -1; -1 2]: nodes of two rows.
+        let (points, k) = (4_i64, [[2.0, -1.0], [-1.0, 2.0]]);
+        let l = Layout::from_global(&Comm::serial(), 2 * points)?;
+        let mut m = MatBuilder::square(&l);
+        for p in 0..points {
+            for (q, w) in [(p - 1, -1.0), (p, 2.0), (p + 1, -1.0)] {
+                if (0..points).contains(&q) {
+                    for c in 0..2 {
+                        for d in 0..2 {
+                            m.add(2 * p + c, 2 * q + d, w * k[c as usize][d as usize])?;
+                        }
+                    }
+                }
+            }
+        }
+        let a = m.assemble()?;
+        let gs = GaussSeidel::with_node_blocks(&a)?;
+        assert!(gs.blocks.is_some());
+        let u: Vec<f64> = (0..2 * points).map(|i| 1.0 + i as f64).collect();
+        let u = Vector::from_vec(&l, u)?;
+        let mut b = Vector::new(&l);
+        a.mult(&u, &mut b)?;
+        let mut x = Vector::new(&l);
+        gs.sweep(&a, &b, &mut x, true, 60)?;
+        for (v, w) in x.as_slice().iter().zip(u.as_slice()) {
+            assert!((v - w).abs() < 1e-10, "{v} {w}");
+        }
+        // One-row nodes give point sweeps.
+        let mut m = MatBuilder::square(&l);
+        for i in 0..2 * points {
+            m.add(i, i, 2.0)?;
+        }
+        assert!(
+            GaussSeidel::with_node_blocks(&m.assemble()?)?
+                .blocks
+                .is_none()
+        );
         Ok(())
     }
 }

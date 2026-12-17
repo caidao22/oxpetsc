@@ -66,6 +66,10 @@ Changes that users see. oxpetsc has not had a release yet.
   move to fewer processes when small. `-mg_view` prints the levels and operator complexity.
 - `Sf::bcast_blocks` and `Sf::reduce_blocks` move several values per root and combine leaves
   into roots.
+- Point-block smoothing by default (`-mg_point_blocks`): multigrid's Jacobi and Gauss-Seidel
+  invert node blocks (`CsrMat::nodes`, `NodeBlocks`, `GaussSeidel::with_node_blocks`). Smoothed
+  aggregation smooths its interpolation with the same blocks, and aggregates the finest level
+  at distance 4 when its stencil is wide (3-D, higher order).
 - `Product` keeps a sparse product with what depends on its factors' patterns; `update`
   recomputes only the values while the patterns stay. Multigrid's Galerkin operators use it,
   so setups after the first (each Newton step) skip forming the coarse patterns.

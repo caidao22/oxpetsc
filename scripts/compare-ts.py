@@ -55,7 +55,7 @@ EX20ADJ = [
     "-imexform -ts_trajectory_solution_only",
 ]
 G20 = "-da_grid_x 20 -da_grid_y 20"
-MG_C = "-pc_mg_galerkin pmat -mg_levels_pc_type jacobi"
+MG_C = "-pc_mg_galerkin pmat -mg_levels_pc_type pbjacobi"
 EX5ADJ = [
     f"-ts_max_steps 10 {G20}",
     f"-ts_max_steps 10 -ts_time_step 10 {G20}",

@@ -586,28 +586,34 @@ G1 and G2 come before M3.
   null space, as C does.
 - Smoothed aggregation (decision 17, `-pc_type sa`). Nodes are runs of rows with the same
   columns; strength is `|A_IJ| / sqrt(|A_II| |A_JJ|)` on node blocks, symmetrized. Roots form a
-  distance-2 maximal independent set by a hash of the global node number, each takes its strong
-  neighbors, and the rest join their strongest aggregated neighbor (strengths within 1e-8 tie,
-  so roundoff from summation order does not move nodes); nodes with only weak couplings join
-  last, so only uncoupled rows stay out. The near-null space (the null space's vectors first,
+  distance-2 maximal independent set by a hash of the global node number (distance 4 on a
+  finest level whose nodes average more than 8 neighbors: 3-D or higher order), each takes its
+  strong neighbors, and the rest join their strongest aggregated neighbor round by round
+  (strengths within 1e-8 tie, so roundoff from summation order does not move nodes); nodes
+  with only weak couplings join last, so only uncoupled rows stay out. The near-null space (the null space's vectors first,
   then the near-null vectors or the constants) is orthonormalized on each aggregate by a
   Cholesky factorization of its Gram matrix in column order, twice, skipping columns the
   aggregate does not span; unlike an eigendecomposition it changes continuously with the
-  basis, so roundoff does not rotate the coarse basis; one Jacobi step with `4 / (3 emax)` smooths the
-  interpolation, and its eigenvalue estimate serves Chebyshev too. The threshold starts at 0.08,
+  basis, so roundoff does not rotate the coarse basis; one point-block Jacobi step with
+  `4 / (3 emax)` smooths the interpolation, and its eigenvalue estimate serves Chebyshev too. The threshold starts at 0.08,
   halves per level, and falls when aggregates average fewer than two nodes or none form; levels stop at 1000
   rows; a coarse level with fewer than 1000 rows per process moves to every `size / active`th
   process by a layout change `P Q`. On a matrix whose numbering does not change, the hierarchy
   is the same on 1, 2, 3, and 4 processes (mg-check); `Da` and distributed meshes number their
   points by process, so there the iterations vary slightly with the process count.
 - Against GAMG's defaults (`scripts/bench.py ex12|ex17` with `arch-leapfrog-cuda-opt` for
-  ParMETIS, CG to 1e-8) on 1, 2, and 4 processes, SA takes 0.52 to 0.78 of GAMG's iterations
-  on P2 and within one on P1. Its solves take 0.48 to 1.15 of GAMG's time (1.52 on the cube's
-  0.02-second P1 solve on 4 processes), and setup 0.54 to 1.08, except 3-D P2 elasticity at
-  1.28, 1.82, and 2.11. There GAMG squares the graph on the first level and coarsens about
-  three times as hard (17016 coarse rows against 54012, operator complexity 1.13 against
-  1.78), so its Galerkin product does 0.22 of SA's flops, at half SA's rate (0.46 of the
-  time). SA's iterations stay within one on 1, 2, and 4 processes.
+  ParMETIS, CG to 1e-8) on 1, 2, and 4 processes, SA's setup takes 0.25 to 0.94 of GAMG's time
+  and its solves 0.44 to 1.19. It takes 0.76 to 0.95 of GAMG's iterations on P2 and up to 4
+  more on 3-D P1 (15 against 11), where distance-4 aggregation trades iterations for setup.
+  Before that aggregation, 3-D P2 elasticity's first coarse level had three times GAMG's rows
+  and operator complexity 1.78, and its setup took 1.28 to 2.11 of GAMG's time; now 0.43 to
+  0.73, with complexity 1.06. SA's iterations stay within one on 1, 2, and 4 processes.
+- Against C's PCHYPRE (`HYPRE=1 scripts/bench.py ex12|ex17`, hypre's defaults, the components
+  from the block size), oxpetsc's BoomerAMG sets up in 0.97 to 1.12 of C's time and solves in
+  0.96 to 1.08 (0.5 to 2.1 only on ex12's cube P1 runs of under 0.1 seconds on 2 and 4
+  processes). SA sets up in 0.27 to 0.82 of BoomerAMG's time and solves in 0.37 to 1.21 on
+  elasticity and 0.59 to 1.93 on the Poisson problem, where BoomerAMG takes 7 to 10
+  iterations against SA's 12 to 19.
 - `Product` keeps a sparse product with its remote rows' pattern and column maps; `update`
   fetches only values and sums them into the same pattern, in the same order, so the result
   is the same to the bit. Multigrid keeps its Galerkin products across setups, as PETSc's
@@ -786,6 +792,13 @@ G1 and G2 come before M3.
     alternative was coarse operators from the `Hierarchy`, which has no state and so works
     only for linear problems. TS stage solves do not rediscretize yet, since the stage's
     shifted vector must move to the coarse grids too.
+18. **Decided: point-block smoothing by default** (2026-12-16). Multigrid's Jacobi (inside
+    Chebyshev) and Gauss-Seidel invert each node's diagonal block, nodes found from the matrix
+    as smoothed aggregation finds them (consecutive rows with the same columns), so coupled
+    systems need no block size and scalar problems are unchanged; `-mg_point_blocks false`
+    gives point smoothers. C's comparisons use `pbjacobi`; C has no point-block SOR for AIJ.
+    The alternatives were blocks for smoothed aggregation only, and an option that is off by
+    default, which users would have to know about.
 17. **Decided: smoothed aggregation without settings to tune** (2026-12-15). oxpetsc's own
     smoothed aggregation, not a copy of GAMG: GAMG's threshold, aggressive-coarsening, square
     graph, eigenvalue-estimate, process-limit, and reuse options are decisions the solver

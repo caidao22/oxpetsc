@@ -125,7 +125,7 @@ selects the launcher.
   configurations on 1, 2, and 4 processes. PCSetUp takes 0.84 to 0.96 of C's time, PCApply
   0.98 to 1.03 (hypre works on oxpetsc's arrays through `HYPRE_IJVectorSetData`, hypre 2.33+).
 - Geometric multigrid on `Da` is done (`-pc_type mg`, decision 15): a `Hierarchy` trait,
-  Galerkin coarse operators from parallel sparse products, Chebyshev with Jacobi, LU on the
+  Galerkin coarse operators from parallel sparse products, Chebyshev with (point-block) Jacobi, LU on the
   coarsest level, or Gauss-Seidel (PETSc's point SOR). ex29 matches PCMG in 180 configurations
   on 1, 2, and 4 processes and takes 0.67 to 0.91 of C's time (PCSetUp 0.57 to 1.16, PCApply
   0.82 to 1.17). SNES takes the
@@ -136,7 +136,7 @@ selects the launcher.
   `GridResidual`, finite differences with `-snes_jacobian fd`); linear solves use
   `Mg::set_operators`. Without AD: `Scalar::with_derivatives` (known derivatives),
   `CsrMat::set_block` (hand Jacobians in place). TS stage solves do not rediscretize
-  yet. Point-block Gauss-Seidel (blocks from the grid's dof) is planned.
+  yet. Smoothers work on node blocks by default (decision 18, `-mg_point_blocks`).
 - Null spaces are done (decision 16): `NullSpace`, `Ksp::set_null_space` and
   `set_transpose_null_space` (PETSc's removal rules), `NonlinearProblem::null_space`, and
   `Pc::set_null_space`, with which multigrid borders its coarse LU. ex29 with `-bc_type neumann`
@@ -144,6 +144,8 @@ selects the launcher.
 - Smoothed aggregation is done (`-pc_type sa`, decision 17): no settings to tune, near-null
   spaces from the problem (rigid-body modes in FE, component constants in `GridResidual`),
   coarse levels on fewer processes, the same hierarchy on any process count for a fixed
-  numbering. Against GAMG on 1, 2, and 4 processes: 0.52 to 0.78 of its iterations on P2, solves
-  0.48 to 1.15 of its time, setup 0.54 to 1.08 (1.28 to 2.11 on 3-D P2 elasticity).
-  Galerkin products are kept across setups (`Product`): later setups recompute values only. BoomerAMG comparisons on ex12/ex17 are not done.
+  numbering, distance-4 aggregation on wide finest stencils. Against GAMG on 1, 2, and 4
+  processes: setup 0.25 to 0.94 of its time, solves 0.44 to 1.19; against BoomerAMG, setup
+  0.27 to 0.82, solves 0.37 to 1.93 (BoomerAMG takes fewer iterations on Poisson). Our
+  BoomerAMG takes 0.96 to 1.12 of PCHYPRE's time on ex12 and ex17. Galerkin products are kept
+  across setups (`Product`): later setups recompute values only.

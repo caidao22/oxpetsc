@@ -94,6 +94,9 @@ pub struct Config {
     pub coarse_operators: CoarseOperators,
     /// The smoother.
     pub smoother: Smoother,
+    /// Smooth the rows of each node (consecutive rows with the same columns, such as a grid
+    /// point's components) together, with the inverses of the node blocks.
+    pub point_blocks: bool,
     /// Smoother iterations before and after each coarse correction.
     pub sweeps: u32,
     /// The coarse solver.
@@ -115,6 +118,7 @@ impl Default for Config {
             levels: None,
             coarse_operators: CoarseOperators::Galerkin,
             smoother: Smoother::Chebyshev,
+            point_blocks: true,
             sweeps: 2,
             coarse_solver: CoarseSolver::Lu,
             chebyshev_range: (0.1, 1.1),
@@ -144,6 +148,8 @@ impl Config {
         let ops = "coarse operators";
         self.coarse_operators = o.read("coarse_operators", self.coarse_operators, ops)?;
         self.smoother = o.read("smoother", self.smoother, "smoother")?;
+        let blocks = "smooth the rows of each node (rows with the same columns) together";
+        self.point_blocks = o.read("point_blocks", self.point_blocks, blocks)?;
         let sweeps = "smoother iterations before and after each coarse correction";
         self.sweeps = o.read("sweeps", self.sweeps, sweeps)?;
         let coarse = "solver on the coarsest level";
@@ -595,6 +601,7 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                     self.null_space.as_deref(),
                     self.near_null.as_deref(),
                     max,
+                    config.point_blocks,
                 )?;
                 let mut t = Vec::with_capacity(built.interpolations.len());
                 for (p, r) in built.interpolations {
@@ -726,9 +733,15 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                     config.estimate_steps as usize,
                     space,
                     fresh_emax.get(k).copied(),
+                    config.point_blocks,
                 )?),
                 Smoother::GaussSeidel => {
-                    LevelSmoother::GaussSeidel(GaussSeidel::new(&a)?, config.sweeps as usize)
+                    let gs = if config.point_blocks {
+                        GaussSeidel::with_node_blocks(&a)?
+                    } else {
+                        GaussSeidel::new(&a)?
+                    };
+                    LevelSmoother::GaussSeidel(gs, config.sweeps as usize)
                 }
             };
             levels.push(Level {
