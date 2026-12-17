@@ -109,7 +109,9 @@ this figure from its logs.
   because oxpetsc starts cuSPARSE and copies the matrix in the first product. With geometric
   multigrid (ex29), whole runs take 0.49 to 0.60 of C's time, the setup 0.39 to 0.54, and the
   solve 0.56 to 0.81. Smoothed aggregation against GAMG on ex2: whole runs 0.32 to 0.45, setup
-  0.17 to 0.29, solve 0.64 to 0.69.
+  0.17 to 0.29, solve 0.64 to 0.69. ex19 with its residual and AD Jacobian on the GPU: whole
+  runs 0.43 to 0.67 of C's time, Newton solves 0.31 to 0.52, Jacobians 0.11 to 0.17 of C's
+  finite-difference ones.
 - On unstructured meshes (ex12, ex17, ex45), finite element residuals take 0.04 to 0.20 of C's
   time and AD Jacobians 0.08 to 0.54 of C's hand-written ones; explicit steps of the heat
   equation take 0.13 to 0.29. Solves on one process take 0.86 to 1.14.
@@ -133,7 +135,7 @@ and requires the same iteration counts and matching error or function norms.
 | Tutorial | Problem | Configurations | What matches |
 | --- | --- | ---: | --- |
 | [`ex2`](oxpetsc/examples/ex2.rs) | Poisson, linear solve | 162 on the CPU, 108 on the GPU, 126 with hypre's BoomerAMG | iterations; error norms; residual histories to about 1e-11 |
-| [`ex19`](oxpetsc/examples/ex19.rs) | driven cavity, Newton | 261 | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians, and with multigrid (Galerkin or rediscretized coarse Jacobians) |
+| [`ex19`](oxpetsc/examples/ex19/main.rs) | driven cavity, Newton | 261 on the CPU, 126 on the GPU | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians, and with multigrid (Galerkin or rediscretized coarse Jacobians) |
 | [`ex14`](oxpetsc/examples/ex14.rs) | Bratu problem in 3-D | 90 | all steps, with exact, finite-difference, AD, and matrix-free Jacobians |
 | [`ex78`](oxpetsc/examples/ex78.rs) | `u'' = f` on a periodic 1-D grid | 30 | all steps; periodic coupling and colorings |
 | [`ex20adj`](oxpetsc/examples/ex20adj.rs) | van der Pol, sensitivities | 29 | time steps, including adaptive RK and ARKIMEX; gradients for the initial state and `mu`, with every checkpoint schedule |
@@ -225,6 +227,11 @@ directory on `LD_LIBRARY_PATH`.
 - Geometric multigrid and smoothed aggregation set up and cycle on the device: Galerkin
   products, transposes, interpolations, and the aggregation run there, and the cycle applies
   Chebyshev smoothing and the coarse inverse in one kernel.
+- Pointwise residuals run on the device with their AD Jacobians and products, bit for bit as
+  on the CPU. The residual lives in a file of its own, which the program includes as a module
+  and the build script also compiles for the GPU (`oxpetsc_build::point_functions`; see
+  `oxpetsc/build.rs` and [`ex19`](oxpetsc/examples/ex19)); this needs `rustup target add
+  nvptx64-nvidia-cuda` and `rustup component add llvm-bitcode-linker`.
 - With an MPI that reports CUDA support, ghost exchanges pass device buffers to MPI
   (`-gpu_aware_mpi (auto|on|off)`).
 - The ranks of a host take its GPUs round-robin. With more ranks than GPUs, start NVIDIA's MPS
@@ -242,7 +249,7 @@ flowchart LR
   M2 --> G1["G1 · GPU-ready CPU<br/>fused ops, pointwise residuals"]
   G1 --> G2["G2 · CUDA backend<br/>vectors, cuSPARSE, Jacobi"]
   G2 --> M3["M3 · time integrators<br/>with discrete adjoints"]
-  G2 --> G3["G3 · multigrid (done), residuals,<br/>AD, and assembly on the GPU"]
+  G2 --> G3["G3 · multigrid, residuals, AD (done),<br/>assembly on the GPU"]
   M3 --> M4["M4 · direct solvers,<br/>unstructured meshes"]
   M4 --> M5["M5 · multigrid, hypre,<br/>TAO"]
   classDef done fill:#2dd4bf,stroke:#0f766e,color:#0b1020
@@ -262,7 +269,7 @@ User-visible changes are in [`CHANGELOG.md`](CHANGELOG.md).
 make check                                      # formatting, lints, docs, and tests, with and without MPI
 make check-cuda                                 # tests that need a CUDA GPU
 make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, ex45, ex29, and the TS adjoint examples against C PETSc
-make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2 and ex29 on the GPU against C PETSc's CUDA build
+make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2, ex29, and ex19 on the GPU against C PETSc's CUDA build
 make compare-hypre PETSC_DIR=... PETSC_ARCH=... # ex2 with BoomerAMG against C PETSc's PCHYPRE
 python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj, ex29; GPU=1, HYPRE=1)
 python3 scripts/readme_figures.py               # the figures in this README, from the bench logs
@@ -277,6 +284,8 @@ shift with unrelated code changes. A program that uses oxpetsc can set the same 
 | --- | --- |
 | `oxpetsc` | re-exports the crates below |
 | `oxpetsc-core` | communicators, options, errors, logging, scalars and dual numbers, devices |
+| `oxpetsc-kernel` | scalars, dual numbers, and pointwise functions, which also build for GPUs |
+| `oxpetsc-build` | compiles pointwise functions for GPUs from a build script |
 | `oxpetsc-vec` | layouts, distributed vectors, star forests, CUDA vectors |
 | `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
 | `oxpetsc-ksp` | Krylov solvers, preconditioners, sparse direct solvers through faer, geometric multigrid, smoothed aggregation, hypre's BoomerAMG |

@@ -195,7 +195,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid, null spaces (done), smoothed aggregation (done; decisions 14 and 17); TAO; quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
-| G3 | step 3 of section 15: multigrid in CUDA memory (decision 19) and GPU-aware MPI (done); residuals, AD Jacobians and products, and assembly on the device; CUDA Graphs | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device |
+| G3 | step 3 of section 15: multigrid in CUDA memory (decision 19), GPU-aware MPI, residuals, AD Jacobians and products on the device (decision 20; done); assembly on the device; CUDA Graphs | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device (done) |
 
 G1 and G2 come before M3.
 
@@ -244,7 +244,7 @@ G1 and G2 come before M3.
   method with the `bt` and `basic` line searches and PETSc's convergence test. `oxpetsc-mat`
   gains `FdColoring` (MatFDColoring, with the `wp` and `ds` step rules) and `oxpetsc-ksp` gains
   FGMRES.
-- `oxpetsc/examples/ex19.rs` ports SNES ex19, the driven cavity. Over 108 configurations (three
+- `oxpetsc/examples/ex19` ports SNES ex19, the driven cavity. Over 108 configurations (three
   grids; ILU(0), Jacobi, and block Jacobi; GMRES and FGMRES; both line searches and quadratic and
   cubic backtracking; both step rules; matrix-free; Grashof numbers up to 1e5; 1, 2, and 4
   processes), the convergence reasons, Newton and linear iteration counts, and line search steps
@@ -839,6 +839,26 @@ G1 and G2 come before M3.
     the host's bits); requiring GPU-aware MPI, as
     PETSc does unless told otherwise, which fails on MPI builds without CUDA; and the coarse
     solve on the host each cycle, or with cuDSS, a separate install.
+20. **Decided: device residuals from one file compiled twice** (2026-12-17). A residual that
+    runs on the GPU lives in its own file, which the program includes as a module and a
+    build-script call (`oxpetsc-build`) also compiles for `nvptx64-nvidia-cuda` into PTX that
+    the program embeds; it uses only `oxpetsc-kernel`, which holds `Scalar`, `Dual`, and
+    `Patch` and builds without the standard library on the GPU. At run time the PTX is linked
+    with a short NVRTC entry point (decision 7). The AD Jacobian is formed as on the host:
+    one thread per point, derivatives against the whole stencil, values written into the
+    matrix's device copy at positions found once. The alternatives were a separate package
+    per residual (a folder and manifest per application); compiling the residual at run time
+    (rustc on every machine that runs it); colored passes with fewer derivatives per point
+    (one residual evaluation per color); and the Jacobian on the host (a copy per Newton
+    step). Arithmetic gives the host's bits; `exp` and other libdevice functions may differ
+    from the host's by an ulp. As built: the program loads the PTX with
+    `load_device_kernels(device_kernels!(file))`, which keys it by the function's type, and
+    `GridResidual` on a communicator with a device runs the function there or reports why it
+    cannot (no code, or a scalar other than `f64`); there is no host fallback, since the
+    vectors live on the device. The AD Jacobian differentiates 4 inputs per evaluation and
+    keeps each thread's stencil box in local memory for boxes of widths 1 and 2, in scratch
+    memory otherwise: with 20 lanes as on the host and the boxes in scratch memory, the
+    Jacobian took 1.8 to 2.1 times as long on ex19.
 
 ## 15. GPUs
 
@@ -1091,8 +1111,9 @@ this one has one. GPU-aware MPI came in G3.
   evaluation 1.36 to 1.69 times C's. On the GPU, KSPSolve takes 0.82 to 0.94 and the total 1.02
   to 1.10.
 
-**Progress in G3.** Multigrid in CUDA memory (decision 19) and GPU-aware MPI are done;
-residuals, AD, and assembly on the device and CUDA Graphs remain.
+**Progress in G3.** Multigrid in CUDA memory (decision 19), GPU-aware MPI, and pointwise
+residuals with AD Jacobians and products on the device (decision 20) are done; assembly on the
+device (the matrix pattern is still built on the host and uploaded) and CUDA Graphs remain.
 
 - `Mg` and `-pc_type sa` set up and cycle in CUDA memory. The cycle runs Chebyshev with
   Jacobi or point-block Jacobi (`NodeBlocks::apply_vector`, one thread per row in the host's
@@ -1145,6 +1166,31 @@ residuals, AD, and assembly on the device and CUDA Graphs remain.
   2000x2000: totals 0.32 to 0.45 of GAMG's time, KSPSolve 0.64 to 0.69; with
   `-log_view_gpu_time`, PCSetUp 0.17 to 0.29 (0.39 s against 2.23 s at 2000x2000), with 12 and 16
   iterations against 14 and 17. With the aggregation on the host, PCSetUp took 1.56 to 1.62.
+- Pointwise functions on the device (decision 20). `oxpetsc-kernel` builds without the
+  standard library for `nvptx64-nvidia-cuda`; `export_point_function!` instantiates the
+  residual, the AD product (on `Dual<f64, 1>`), and the AD Jacobian passes as `extern "C"`
+  functions, and `Cuda::linked_function` links them with CUDA C entry points and the math
+  wrappers (`CUDA_WRAPPERS`, libdevice) by `cuLink`, cached on disk. The ghost update stays on
+  the device: owned rows copied by a kernel, ghosts through the star forest. LLVM writes
+  `add.rn` and `mul.rn`, so nothing is contracted, and `gpu-check` finds residuals, Jacobians,
+  and products equal to the host's bit for bit (2-D box and star stencils of widths 1 to 3,
+  periodic or not, and a 3-D grid, on 1 to 4 processes).
+- ex19 runs its residual, AD Jacobian, and AD products on the device, also for rediscretized
+  coarse Jacobians. Against C's CUDA build, with C's finite-difference Jacobian
+  (`GPU=1 scripts/compare-snes.py ex19`): 126 configurations (Jacobi, block Jacobi, multigrid,
+  matrix-free AD products; three grids; 1, 2, and 4 processes) match. C's point-block Jacobi
+  with aijcusparse takes point Jacobi's iterations, so multigrid compares point Jacobi.
+  Finite-difference Jacobians (`FdColoring`) are not ported to the device, by choice
+  (2026-12-17), so `-snes_jacobian fd` fails with `-device cuda`: AD gives
+  exact entries in 5 evaluations where coloring takes about 20, and C's coloring runs on the
+  host too; the only gain would be a closer comparison with C.
+- Timing (`GPU=1 scripts/bench.py ex19`, 193x193 to 769x769, Newton with FGMRES and
+  multigrid): totals 0.43 to 0.67 of C's, SNESSolve 0.31 to 0.52. With `-log_view_gpu_time`,
+  the function evaluation takes 0.02 to 0.26 of C's time, the Jacobian 0.11 to 0.17 (0.14 s
+  against 1.30 s at 769x769, where C colors and evaluates on the host), KSPSolve 0.77 to 0.91,
+  and PCSetUp 0.44 to 0.75. Both run out of memory on 1537x1537 (24 GB).
+  `Da::create_matrix` on the host (0.30 s at 769x769, against C's 0.28 s) and its upload are
+  the next cost.
 
 ## 16. Unstructured meshes
 

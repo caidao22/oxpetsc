@@ -1,7 +1,7 @@
 //! Distributed structured grids (PETSc's `DMDA`) in one, two, and three dimensions.
 
 use oxpetsc_core::{Comm, GlobalIndex, MemSpace, Options, Result, Scalar, ensure, log_event};
-use oxpetsc_mat::{CsrMat, MatBuilder};
+use oxpetsc_mat::CsrMat;
 use oxpetsc_vec::{Layout, Sf, Vector};
 use std::fmt::Debug;
 use std::ops::{Index, IndexMut};
@@ -30,45 +30,7 @@ pub enum Boundary {
     Periodic,
 }
 
-/// A grid point: `i` in 1-D, `(i, j)` in 2-D, and `(i, j, k)` in 3-D.
-pub trait GridPoint: Copy + Debug + sealed::Sealed {
-    /// The number of coordinates.
-    const DIM: usize;
-    /// The coordinates, with 0 for the unused ones.
-    fn coords(self) -> [GlobalIndex; 3];
-}
-
-mod sealed {
-    use oxpetsc_core::GlobalIndex;
-    pub trait Sealed {}
-    impl Sealed for GlobalIndex {}
-    impl Sealed for (GlobalIndex, GlobalIndex) {}
-    impl Sealed for (GlobalIndex, GlobalIndex, GlobalIndex) {}
-}
-
-impl GridPoint for GlobalIndex {
-    const DIM: usize = 1;
-    #[inline(always)]
-    fn coords(self) -> [GlobalIndex; 3] {
-        [self, 0, 0]
-    }
-}
-
-impl GridPoint for (GlobalIndex, GlobalIndex) {
-    const DIM: usize = 2;
-    #[inline(always)]
-    fn coords(self) -> [GlobalIndex; 3] {
-        [self.0, self.1, 0]
-    }
-}
-
-impl GridPoint for (GlobalIndex, GlobalIndex, GlobalIndex) {
-    const DIM: usize = 3;
-    #[inline(always)]
-    fn coords(self) -> [GlobalIndex; 3] {
-        [self.0, self.1, self.2]
-    }
-}
+pub use oxpetsc_kernel::GridPoint;
 
 /// A box of grid points `xs..xe` by `ys..ye` by `zs..ze`, in global grid coordinates. Unused
 /// dimensions have the range `0..1`. The ghosted region of a periodic grid extends past its edges.
@@ -944,6 +906,13 @@ impl Da {
         Ok(())
     }
 
+    /// The ghost update: its star forest, and where each leaf goes in a local vector.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn ghost_update(&self) -> (&Sf, &[usize]) {
+        let sf = self.ghost_sf.as_ref().expect("build() sets up the ghosts");
+        (sf, &self.ghost_positions)
+    }
+
     /// A view of a local vector by point, `D` values per point. `view[p]` is point `p` of the
     /// ghosted region.
     ///
@@ -1010,7 +979,7 @@ impl Da {
     ///
     /// # Errors
     ///
-    /// As [`MatBuilder::assemble`].
+    /// As [`CsrMat::from_rows`].
     pub fn create_matrix<T: Scalar>(&self) -> Result<CsrMat<T>> {
         let s = self.width as GlobalIndex;
         let reach = |d: usize| if d < self.dim { -s..=s } else { 0..=0 };
@@ -1029,27 +998,31 @@ impl Da {
                 self.boundary[d] == Boundary::Periodic || (0..self.sizes[d]).contains(&q[d])
             })
         };
-        let mut builder = MatBuilder::square(&self.layout);
+        // Owned points come in the order of their rows, so the rows go straight to the matrix.
+        let rows = self.owned.len() * self.dof;
+        let mut rowptr = Vec::with_capacity(rows + 1);
+        rowptr.push(0);
+        let mut columns = Vec::with_capacity(rows * deltas.len() * self.dof);
         let mut cols = Vec::new();
         for p in Self::points(self.owned) {
             cols.clear();
             for delta in &deltas {
                 let q = [0, 1, 2].map(|d| p[d] + delta[d]);
                 if inside(q) {
-                    cols.extend((0..self.dof).map(|c| self.index_of(q, c)));
+                    let first = self.index_of(q, 0);
+                    cols.extend(first..first + self.dof as GlobalIndex);
                 }
             }
             // A periodic direction shorter than the stencil reaches some points twice.
             cols.sort_unstable();
             cols.dedup();
-            for r in 0..self.dof {
-                let row = self.index_of(p, r);
-                for &col in &cols {
-                    builder.insert(row, col, T::zero())?;
-                }
+            for _ in 0..self.dof {
+                columns.extend_from_slice(&cols);
+                rowptr.push(columns.len());
             }
         }
-        builder.assemble()
+        let values = vec![T::zero(); columns.len()];
+        CsrMat::from_rows(&self.layout, &self.layout, rowptr, columns, values)
     }
 
     /// How many times the grid was refined from the one first given ([`DaBuilder::refine`],
@@ -1103,7 +1076,7 @@ impl Da {
     ///
     /// - `Incompatible` if the grids differ in dimension, degrees of freedom, or boundaries, or
     ///   the sizes are not in an integer ratio: `m - 1 = r (M - 1)`, or `m = r M` periodic.
-    /// - Errors of [`MatBuilder::assemble`].
+    /// - Errors of [`MatBuilder::assemble`](oxpetsc_mat::MatBuilder::assemble).
     #[track_caller]
     pub fn interpolation<T: Scalar>(&self, coarse: &Da) -> Result<CsrMat<T>> {
         let ratio = self.ratio(coarse)?;

@@ -46,11 +46,11 @@ published.
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
 make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (261), ex14 (90), ex78 (30), ex12 (156), ex17 (144), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (172), ex29 (252)
-make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (108) and ex29 (207) on the GPU against C PETSc's CUDA build
+make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (108), ex29 (207), and ex19 (126) on the GPU against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19|ex5adj|ex12|ex17|ex45|ex29; GMSH names gmsh); C_OPTS adds options to the C runs only; CONFIGS and PROCS select runs
-GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing; GPU_TIME=1 adds -log_view_gpu_time
+GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing (ex2|ex19|ex29); GPU_TIME=1 adds -log_view_gpu_time
 HYPRE=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # BoomerAMG timing
 python3 scripts/readme_figures.py                              # README figures from the bench logs
 cargo test -p oxpetsc-ksp                                      # one crate
@@ -84,8 +84,13 @@ selects the launcher.
   in one kernel or cuSOLVER LU. `-gpu_aware_mpi auto|on|off`. ex29 matches PCMG on C's CUDA
   build in 207 configurations; totals 0.49 to 0.60 of C's, PCSetUp 0.39 to 0.54, KSPSolve
   0.56 to 0.81 (blocks under 2^20 entries use the row kernel). Smoothed aggregation against
-  GAMG on the GPU: totals 0.32 to 0.45, setup 0.17 to 0.29, solves 0.64 to 0.69. Residuals, AD, and assembly on the
-  device and CUDA Graphs remain.
+  GAMG on the GPU: totals 0.32 to 0.45, setup 0.17 to 0.29, solves 0.64 to 0.69.
+- Pointwise residuals, AD Jacobians, and AD products on the device are done (decision 20):
+  `oxpetsc-kernel` (no_std on nvptx64), `oxpetsc-build` (build script compiles the residual's
+  own file to PTX), `load_device_kernels(device_kernels!(file))`, linked with CUDA C at run
+  time; bit for bit with the host. ex19 matches C's CUDA build in 126 configurations; totals
+  0.43 to 0.67 of C's, SNESSolve 0.31 to 0.52, Jacobian 0.11 to 0.17. Assembly on the device
+  (the pattern is built on the host) and CUDA Graphs remain.
 - Known gaps: matrix products have no inodes (C's are 9 percent faster on 2-component
   elasticity). VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
   vector width). The ex2 matrix product is up to 7 percent slower on 2 and 4 processes. In ex19,

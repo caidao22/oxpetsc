@@ -276,7 +276,7 @@ exact derivatives, no source transformation.</text>
 <rect x="40" y="96" width="492" height="296" rx="12" fill="#070b17" stroke="{LINE}"/>
 <circle cx="62" cy="116" r="5" fill="#ff5f57"/><circle cx="80" cy="116" r="5" fill="#febc2e"/>
 <circle cx="98" cy="116" r="5" fill="#28c840"/>
-<text class="mono muted" x="116" y="120" font-size="12">examples/ex19.rs</text>
+<text class="mono muted" x="116" y="120" font-size="12">examples/ex19/cavity.rs</text>
 {''.join(lines)}
 {''.join(parts)}
 """

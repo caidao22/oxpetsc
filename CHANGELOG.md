@@ -153,6 +153,22 @@ Changes that users see. oxpetsc has not had a release yet.
   row partition is made once per block. With GPU-aware MPI, a process without messages no
   longer waits on the stream at each product. ex29's W-cycles take 0.57 of C's time.
 
+### Residuals on GPUs (G3)
+
+- Pointwise functions run on the GPU, with their AD Jacobians and AD products, bit for bit as
+  on the host. The function lives in a file of its own, which the program includes as a module
+  and the build script also compiles for GPUs with `oxpetsc_build::point_functions`; the program
+  loads the result with `load_device_kernels(device_kernels!(file))`. `GridResidual` then runs
+  on the communicator's device, including the coarse Jacobians of
+  `-mg_coarse_operators rediscretize`. ex19 is now `examples/ex19/{main.rs,cavity.rs}`.
+- New crates: `oxpetsc-kernel` holds `Scalar`, `Dual`, `Patch`, and `PointFunction`, which build
+  without the standard library on GPUs (`oxpetsc-core` re-exports them as before);
+  `oxpetsc-build` compiles functions for GPUs. The GPU build needs the `nvptx64-nvidia-cuda`
+  target and the `llvm-bitcode-linker` component.
+- `Dual` has C layout. `Cuda::linked_function` links Rust PTX with CUDA C at run time.
+- `Da::create_matrix` builds its rows directly (`CsrMat::from_rows`), and `from_rows` no longer
+  copies its entries: 0.6 of the time before.
+
 ### Time integrators and adjoints (M3)
 
 - `Model`: a time-dependent problem `m(u) u' = stiff + nonstiff` given point by point, written

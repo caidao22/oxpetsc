@@ -40,5 +40,8 @@ oxpetsc-snes.workspace = true
 oxpetsc-ts.workspace = true
 oxpetsc-fe.workspace = true
 
+[build-dependencies]
+oxpetsc-build.workspace = true
+
 [lints]
 workspace = true

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = [
+    "oxpetsc-kernel",
+    "oxpetsc-build",
     "oxpetsc-core",
     "oxpetsc-vec",
     "oxpetsc-mat",
@@ -22,6 +24,8 @@ publish = false
 
 [workspace.dependencies]
 oxpetsc = { path = "oxpetsc", default-features = false }
+oxpetsc-kernel = { path = "oxpetsc-kernel" }
+oxpetsc-build = { path = "oxpetsc-build" }
 oxpetsc-core = { path = "oxpetsc-core", default-features = false }
 oxpetsc-vec = { path = "oxpetsc-vec", default-features = false }
 oxpetsc-mat = { path = "oxpetsc-mat", default-features = false }

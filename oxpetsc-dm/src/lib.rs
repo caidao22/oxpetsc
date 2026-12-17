@@ -17,6 +17,7 @@ mod ad;
 #[cfg(feature = "cuda")]
 mod cuda;
 mod da;
+mod device;
 mod distribute;
 mod gmsh;
 mod mesh;
@@ -26,6 +27,7 @@ mod vtu;
 
 pub use ad::{AdJacobian, AdProduct};
 pub use da::{Boundary, Da, DaBuilder, GhostedView, GridPoint, OwnedViewMut, Region, Stencil};
+pub use device::{DeviceKernels, load_device_kernels};
 pub use mesh::{CellType, Group, Mesh};
 pub use point::{Patch, PointFunction};
 pub use residual::GridResidual;

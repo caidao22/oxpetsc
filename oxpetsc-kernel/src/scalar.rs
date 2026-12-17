@@ -3,11 +3,13 @@
 //! oxpetsc is generic over [`Scalar`]: `f32`, `f64`, `Complex<f32>`, and `Complex<f64>` all work
 //! in one build, and [`Dual`](crate::Dual) gives derivatives of generic code. Index types are fixed (see `docs/design.md`, section 4).
 
-use crate::comm::CommData;
+use crate::CommData;
+use crate::math::Elementary;
+use core::fmt::{Debug, Display};
+use core::iter::Sum;
+use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
+#[cfg(not(target_arch = "nvptx64"))]
 use num_complex::Complex;
-use std::fmt::{Debug, Display};
-use std::iter::Sum;
-use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
 /// A global index: a row or column number in the whole distributed problem.
 pub type GlobalIndex = i64;
@@ -76,7 +78,7 @@ pub trait Scalar:
     /// derivatives.
     ///
     /// ```
-    /// use oxpetsc_core::{Dual, Scalar};
+    /// use oxpetsc_kernel::{Dual, Scalar};
     ///
     /// // exp through its derivatives, as for a function only known in f64.
     /// fn f<S: Scalar>(x: S) -> S {
@@ -150,11 +152,11 @@ macro_rules! real_scalar {
             fn conj(self) -> Self { self }
             fn abs(self) -> Self { $t::abs(self) }
             fn abs_sqr(self) -> Self { self * self }
-            fn sqrt(self) -> Self { $t::sqrt(self) }
-            fn exp(self) -> Self { $t::exp(self) }
-            fn ln(self) -> Self { $t::ln(self) }
-            fn sin(self) -> Self { $t::sin(self) }
-            fn cos(self) -> Self { $t::cos(self) }
+            fn sqrt(self) -> Self { self.sqrt_() }
+            fn exp(self) -> Self { self.exp_() }
+            fn ln(self) -> Self { self.ln_() }
+            fn sin(self) -> Self { self.sin_() }
+            fn cos(self) -> Self { self.cos_() }
             fn is_finite(self) -> bool { $t::is_finite(self) }
         }
 
@@ -174,6 +176,7 @@ real_scalar! {
     f64 => f32;
 }
 
+#[cfg(not(target_arch = "nvptx64"))]
 macro_rules! complex_scalar {
     ($($t:ident => $name:literal;)*) => {$(
         impl Scalar for Complex<$t> {
@@ -200,6 +203,7 @@ macro_rules! complex_scalar {
     )*};
 }
 
+#[cfg(not(target_arch = "nvptx64"))]
 complex_scalar! {
     f32 => "complex<f32>";
     f64 => "complex<f64>";

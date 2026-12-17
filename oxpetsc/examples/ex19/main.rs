@@ -13,6 +13,8 @@
 //! method solves it with the exact Jacobian, which the solver derives from the same residual code
 //! by automatic differentiation. `-snes_jacobian fd` uses finite differences with coloring, as C
 //! PETSc's example does, and `-snes_jacobian ad_product` is matrix-free with exact products.
+//! With `-device cuda` (feature `cuda`), the residual in `cavity.rs`, which `build.rs` also
+//! compiles for GPUs, runs on the GPU with its AD Jacobian and products.
 //!
 //! Options: -lidvelocity, -prandtl, and -grashof set the parameters, -scalar (f64|f32) the scalar
 //! type, the grid reads the -da_ options (default 4 by 4, refine with -da_refine), and the solver
@@ -21,14 +23,13 @@
 //!   mpiexec -n 2 ex19 -da_refine 3 -snes_monitor -ksp_type fgmres
 
 use oxpetsc::{
-    Comm, Da, DaBuilder, Env, GridResidual, Options, Patch, PointFunction, RealScalar, Result,
-    Scalar, Snes, Stencil, Vector, cfmt,
+    Comm, Da, DaBuilder, Env, GridResidual, Options, RealScalar, Result, Scalar, Snes, Stencil,
+    Vector, cfmt,
 };
 
-const U: usize = 0;
-const V: usize = 1;
-const OMEGA: usize = 2;
-const TEMP: usize = 3;
+mod cavity;
+
+use cavity::Cavity;
 
 #[derive(Clone, Copy, PartialEq)]
 enum ScalarType {
@@ -47,96 +48,10 @@ struct Params {
     grashof: f64,
 }
 
-/// The residual at one point, for any scalar type. The difference formulas are scaled by the cell
-/// area `hx * hy`, so the coefficients are of order one. The spacing comes from the patch, so
-/// the same function gives the coarse grids' Jacobians for multigrid.
-struct Cavity {
-    lid: f64,
-    heated: f64,
-    half_grashof: f64,
-    prandtl: f64,
-}
-
-impl Cavity {
-    fn new(p: &Params) -> Self {
-        Cavity {
-            lid: p.lid,
-            heated: if p.grashof > 0.0 { 1.0 } else { 0.0 },
-            half_grashof: 0.5 * p.grashof,
-            prandtl: p.prandtl,
-        }
-    }
-}
-
-impl PointFunction<4> for Cavity {
-    fn eval<T: Scalar>(&self, x: &Patch<T, 4>) -> [T; 4] {
-        let c = T::from_f64;
-        let (i, j) = (x.i(), x.j());
-        let (mx, my) = (x.mx(), x.my());
-        let (dhx, dhy) = ((mx - 1) as f64, (my - 1) as f64);
-        let (hx, hy) = (1.0 / dhx, 1.0 / dhy);
-        let [dhx, dhy, hx, hy, hxdhy, hydhx] = [dhx, dhy, hx, hy, hx * dhy, hy * dhx].map(c);
-        let q = x[(0, 0)];
-        // The x edges come last in PETSc, so they win at the corners.
-        if i == 0 {
-            let e = x[(1, 0)];
-            return [q[U], q[V], q[OMEGA] - (e[V] - q[V]) * dhx, q[TEMP]];
-        }
-        if i == mx - 1 {
-            let w = x[(-1, 0)];
-            let t = q[TEMP] - c(self.heated);
-            return [q[U], q[V], q[OMEGA] - (q[V] - w[V]) * dhx, t];
-        }
-        if j == 0 {
-            let n = x[(0, 1)];
-            return [
-                q[U],
-                q[V],
-                q[OMEGA] + (n[U] - q[U]) * dhy,
-                q[TEMP] - n[TEMP],
-            ];
-        }
-        if j == my - 1 {
-            let s = x[(0, -1)];
-            let u = q[U] - c(self.lid);
-            return [u, q[V], q[OMEGA] + (q[U] - s[U]) * dhy, q[TEMP] - s[TEMP]];
-        }
-
-        let (two, half) = (c(2.0), c(0.5));
-        let (w, e, s, n) = (x[(-1, 0)], x[(1, 0)], x[(0, -1)], x[(0, 1)]);
-        // Convective coefficients for upwinding.
-        let vx = q[U];
-        let avx = T::from_real(vx.abs());
-        let (vxp, vxm) = (half * (vx + avx), half * (vx - avx));
-        let vy = q[V];
-        let avy = T::from_real(vy.abs());
-        let (vyp, vym) = (half * (vy + avy), half * (vy - avy));
-        let lap = |k: usize| {
-            let u = q[k];
-            (two * u - w[k] - e[k]) * hydhx + (two * u - s[k] - n[k]) * hxdhy
-        };
-        let fu = lap(U) - half * (n[OMEGA] - s[OMEGA]) * hx;
-        let fv = lap(V) + half * (e[OMEGA] - w[OMEGA]) * hy;
-        let u = q[OMEGA];
-        let fomega = lap(OMEGA)
-            + (vxp * (u - w[OMEGA]) + vxm * (e[OMEGA] - u)) * hy
-            + (vyp * (u - s[OMEGA]) + vym * (n[OMEGA] - u)) * hx
-            - c(self.half_grashof) * (e[TEMP] - w[TEMP]) * hy;
-        let u = q[TEMP];
-        let ftemp = lap(TEMP)
-            + c(self.prandtl)
-                * ((vxp * (u - w[TEMP]) + vxm * (e[TEMP] - u)) * hy
-                    + (vyp * (u - s[TEMP]) + vym * (n[TEMP] - u)) * hx);
-        [fu, fv, fomega, ftemp]
-    }
-
-    fn flops(&self) -> f64 {
-        84.0
-    }
-}
-
 fn main() -> Result<()> {
     let env = Env::init()?;
+    // The residual's GPU code, for -device cuda.
+    oxpetsc::load_device_kernels(oxpetsc::device_kernels!(cavity));
     let options = env.options();
     options.section("ex19");
     match options.read("scalar", ScalarType::F64, "scalar type")? {
@@ -179,7 +94,7 @@ fn run<T: RealScalar>(comm: &Comm, options: &Options) -> Result<()> {
 
     let mut x = da.global_vector();
     initial_guess(&params, &da, &mut x)?;
-    let cavity = Cavity::new(&params);
+    let cavity = Cavity::new(params.lid, params.prandtl, params.grashof);
     let info = snes.solve(&mut GridResidual::new(&da, &cavity)?, &mut x)?;
     if comm.rank() == 0 {
         println!("Number of SNES iterations = {}", info.iterations);

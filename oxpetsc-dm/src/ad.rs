@@ -66,6 +66,14 @@ pub struct AdJacobian<T: RealScalar> {
     work: Work<T>,
 }
 
+/// The stencil offsets, the box, and the positions, for the device passes.
+#[cfg(feature = "cuda")]
+type DeviceParts<'a> = (
+    &'a [[GlobalIndex; 3]],
+    oxpetsc_kernel::device::BoxShape,
+    &'a [u32],
+);
+
 /// The stencil box in dual numbers, with as many lanes as inputs fit in one evaluation, rounded
 /// up to a multiple of 4.
 #[derive(Debug)]
@@ -191,6 +199,26 @@ impl<T: RealScalar> AdJacobian<T> {
         Ok(())
     }
 
+    /// What the device passes need for `mat`: the stencil offsets, the box, and the positions of
+    /// each owned point's stencil in its rows.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn device_parts<const D: usize>(
+        &mut self,
+        mat: &CsrMat<T>,
+    ) -> Result<DeviceParts<'_>> {
+        if self.pattern != Some(mat.id()) {
+            self.find_positions::<D>(mat)?;
+            self.pattern = Some(mat.id());
+        }
+        let w = 2 * self.da.stencil_width() + 1;
+        let shape = oxpetsc_kernel::device::BoxShape {
+            len: w.pow(self.da.dim() as u32),
+            strides: self.box_strides,
+            center: self.box_center,
+        };
+        Ok((&self.offsets, shape, &self.positions))
+    }
+
     /// Finds where the columns of each stencil point start in the rows of each owned point. All
     /// rows of a point hold the `D` columns of a stencil point at the same place.
     fn find_positions<const D: usize>(&mut self, mat: &CsrMat<T>) -> Result<()> {
@@ -299,13 +327,10 @@ impl<T: RealScalar> Pass<'_, T> {
                         }
                     }
                 }
-                let f = fun.eval(&Patch::new(
-                    &*buf,
-                    self.box_center,
-                    self.box_strides,
-                    p,
-                    walk,
-                ));
+                // SAFETY: the box holds every point of one stencil around its center.
+                let x =
+                    unsafe { Patch::new(&*buf, self.box_center, self.box_strides, p, &walk.shape) };
+                let f = fun.eval(&x);
                 let positions = &self.positions[n * m..(n + 1) * m];
                 for t in offsets.clone() {
                     let pos = positions[t];

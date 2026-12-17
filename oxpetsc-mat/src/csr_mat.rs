@@ -654,8 +654,9 @@ impl<T: Scalar> CsrMat<T> {
             ))
         })?;
         let _e = log_event!("MatAssembly");
-        let entries: Vec<(GlobalIndex, T)> = columns.into_iter().zip(values).collect();
-        build(rows.clone(), cols.clone(), &rowptr, &entries, |&e| e)
+        build(rows.clone(), cols.clone(), &rowptr, |k| {
+            (columns[k], values[k])
+        })
     }
 
     /// Creates a matrix in CUDA memory from the rows this process owns, as kernels computed them
@@ -1238,7 +1239,7 @@ impl<T: Scalar> MatBuilder<T> {
                 |a, b| combine(&mut a.2, b.2),
             );
             entries.truncate(len);
-            return build(self.rows, self.cols, &ptr, &entries, |e| (e.1, e.2));
+            return build(self.rows, self.cols, &ptr, |k| (entries[k].1, entries[k].2));
         }
         // A stable bucket sort by row keeps the order in which values were given.
         let mut next = ptr.clone();
@@ -1256,7 +1257,7 @@ impl<T: Scalar> MatBuilder<T> {
             |a, b| combine(&mut a.1, b.1),
         );
         sorted.truncate(len);
-        build(self.rows, self.cols, &ptr, &sorted, |&e| e)
+        build(self.rows, self.cols, &ptr, |k| sorted[k])
     }
 }
 
@@ -1291,21 +1292,17 @@ fn merge_rows<E: Copy>(
 /// Builds the matrix from this process's rows: row `i` holds `entries[ptr[i]..ptr[i + 1]]`, which
 /// `get` maps to global column and value, sorted by column without duplicates.
 #[track_caller]
-fn build<T: Scalar, E>(
+fn build<T: Scalar>(
     rows: Arc<Layout>,
     cols: Arc<Layout>,
     ptr: &[usize],
-    entries: &[E],
-    get: impl Fn(&E) -> (GlobalIndex, T),
+    get: impl Fn(usize) -> (GlobalIndex, T),
 ) -> Result<CsrMat<T>> {
     let nrows = rows.local_size();
     let (cstart, cend, ncols) = (cols.start(), cols.end(), cols.local_size());
     let owned = |c: &GlobalIndex| (cstart..cend).contains(c);
-    let mut garray: Vec<GlobalIndex> = entries
-        .iter()
-        .map(|e| get(e).0)
-        .filter(|c| !owned(c))
-        .collect();
+    let len = ptr[nrows];
+    let mut garray: Vec<GlobalIndex> = (0..len).map(|k| get(k).0).filter(|c| !owned(c)).collect();
     let noffd = garray.len();
     garray.sort_unstable();
     garray.dedup();
@@ -1322,7 +1319,7 @@ fn build<T: Scalar, E>(
         Ok(())
     })?;
 
-    let ndiag = entries.len() - noffd;
+    let ndiag = len - noffd;
     let (mut drow, mut dcol, mut dval) = (
         Vec::with_capacity(nrows + 1),
         Vec::with_capacity(ndiag),
@@ -1336,8 +1333,8 @@ fn build<T: Scalar, E>(
     drow.push(0);
     orow.push(0);
     for w in ptr.windows(2) {
-        for e in &entries[w[0]..w[1]] {
-            let (c, v) = get(e);
+        for k in w[0]..w[1] {
+            let (c, v) = get(k);
             if owned(&c) {
                 dcol.push((c - cstart) as LocalIndex);
                 dval.push(v);

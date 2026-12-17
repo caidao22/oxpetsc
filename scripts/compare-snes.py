@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares oxpetsc's nonlinear examples with PETSc's src/snes/tutorials over solver configurations.
 
-Usage: compare-snes.py (ex19|ex14|ex78|ex12|ex17)
+Usage: [GPU=1] compare-snes.py (ex19|ex14|ex78|ex12|ex17)
 
 Needs PETSC_DIR and PETSC_ARCH. Builds the C example in target/petsc-ref, outside PETSC_DIR.
 Both runs print the SNES monitor, the line search monitor, and the converged reasons. A
@@ -17,6 +17,10 @@ with such options also allow JAC_RTOL relative to the previous norm, since the t
 the finite differences changes each Newton step by that much.
 With -pc_type mg, C also gets oxpetsc's multigrid defaults: Galerkin coarse operators and
 point-block Jacobi inside Chebyshev. A configuration's C options come after these, so -pc_mg_galerkin none overrides.
+With GPU=1, ex19 runs on the GPU (C with -dm_vec_type cuda -dm_mat_type aijcusparse, oxpetsc with
+-device cuda) with preconditioners that run there; oxpetsc's residual and AD Jacobian run on the
+device against C's finite differences, so every configuration allows JAC_RTOL. PETSC_ARCH must
+have CUDA. The oxpetsc example is then built in target/gpu.
 """
 
 import os
@@ -71,6 +75,28 @@ EX19_MG = [
     "| -snes_jacobian fd -mg_coarse_operators rediscretize | -pc_mg_galerkin none",
 ]
 MG_C = "-pc_mg_galerkin pmat -mg_levels_pc_type pbjacobi"
+# On the GPU, oxpetsc's residual and AD Jacobian run on the device, with preconditioners that run
+# there too. Plain -snes_mf is left out: its unpreconditioned GMRES takes 150 iterations on the
+# 20x11 grid, and roundoff changes the count (C's host and GPU runs differ as well).
+EX19_GPU = [
+    "-pc_type jacobi -ksp_gmres_restart 10",
+    "-pc_type jacobi -snes_linesearch_type basic",
+    "-pc_type jacobi -ksp_type fgmres",
+    "-pc_type bjacobi -sub_pc_type jacobi",
+    "-pc_type jacobi -grashof 1e4 -lidvelocity 10",
+    "| -snes_jacobian ad_product | -snes_mf",
+    "-grashof 1e4 -lidvelocity 10 | -snes_jacobian ad_product | -snes_mf",
+]
+EX19_GPU_MG = [
+    "-pc_type mg",
+    "-pc_type mg -ksp_type fgmres",
+    "-pc_type mg -grashof 1e4 -lidvelocity 10",
+    "-pc_type mg -snes_linesearch_type basic",
+    "-pc_type mg | -mg_cycle w | -pc_mg_cycle_type w",
+    "-pc_type mg | -mg_coarse_operators rediscretize | -pc_mg_galerkin none",
+    "-pc_type mg -grashof 1e4 -lidvelocity 10 | -mg_coarse_operators rediscretize "
+    "| -pc_mg_galerkin none",
+]
 EX14 = [
     "",
     "-snes_linesearch_type basic",
@@ -141,6 +167,9 @@ EXAMPLES = {
     "ex19": ([(["", "-da_refine 2", "-da_grid_x 20 -da_grid_y 11"], EX19, [1, 2, 4]),
               (["-da_refine 2", "-da_refine 3", "-da_grid_x 5 -da_grid_y 9 -da_refine 2"], EX19_MG,
                [1, 2, 4])], None, "-snes_jacobian fd", "", [1, 2, 4]),
+    "ex19-gpu": ([(["", "-da_refine 2", "-da_grid_x 20 -da_grid_y 11"], EX19_GPU, [1, 2, 4]),
+                  (["-da_refine 2", "-da_refine 3", "-da_grid_x 5 -da_grid_y 9 -da_refine 2"],
+                   EX19_GPU_MG, [1, 2, 4])], None, "-snes_jacobian ad", "", [1, 2, 4]),
     "ex14": (EX14, ["", "-da_refine 1", "-da_grid_x 9 -da_grid_y 7 -da_grid_z 6"], "", "",
              [1, 2, 4]),
     "ex78": (EX78, ["-da_refine 3", "-n 7 -da_refine 2"], "", "", [1, 2, 4]),
@@ -177,7 +206,10 @@ def parse(out):
 
 def main():
     example = sys.argv[1] if len(sys.argv) > 1 else "ex19"
-    configs, grids, ox_default, c_default, procs = EXAMPLES[example]
+    gpu = os.environ.get("GPU") == "1"
+    if gpu and example != "ex19":
+        sys.exit(f"{example} has no GPU configurations")
+    configs, grids, ox_default, c_default, procs = EXAMPLES[example + ("-gpu" if gpu else "")]
     petsc_dir, arch = os.environ["PETSC_DIR"], os.environ["PETSC_ARCH"]
     root = Path(__file__).resolve().parent.parent
     out = root / "target" / "petsc-ref"
@@ -191,8 +223,12 @@ def main():
          f"{petsc_dir}/src/snes/tutorials/{example}.c", "-o", str(out / example),
          f"-L{prefix}/lib", f"-Wl,-rpath,{prefix}/lib", "-lpetsc", "-lm"],
         check=True)
-    subprocess.run(["cargo", "build", "-q", "--example", example], cwd=root, check=True)
-    ox = root / "target" / "debug" / "examples" / example
+    target = root / "target" / ("gpu" if gpu else "")
+    features = ["--features", "oxpetsc/cuda"] if gpu else []
+    subprocess.run(["cargo", "build", "-q", "--example", example, "--target-dir", str(target),
+                    *features], cwd=root, check=True)
+    ox = target / "debug" / "examples" / example
+    c_gpu, ox_gpu = ("-dm_vec_type cuda -dm_mat_type aijcusparse", "-device cuda") if gpu else ("", "")
 
     def run(program, np, options):
         cmd = [mpiexec, "-n", str(np), str(program)] + options.split()
@@ -211,10 +247,15 @@ def main():
                 ox_only = ox_default
             if "-pc_type mg" in common:
                 c_only = MG_C + " " + c_only
+                if gpu:
+                    # C's point-block Jacobi with aijcusparse takes point Jacobi's iterations
+                    # (and fails on 2 processes), so both use point Jacobi.
+                    c_only += " -mg_levels_pc_type jacobi"
+                    ox_only += " -mg_point_blocks false"
             options = f"{grid} {common} {MONITOR}"
             c_norms, c_initial, c_lines = parse(run(out / example, np,
-                                                    f"{options} {c_only} {c_default}"))
-            o_norms, _, o_lines = parse(run(ox, np, f"{options} {ox_only}"))
+                                                    f"{options} {c_only} {c_default} {c_gpu}"))
+            o_norms, _, o_lines = parse(run(ox, np, f"{options} {ox_only} {ox_gpu}"))
             ok = c_lines == o_lines and len(c_norms) == len(o_norms) and bool(c_norms)
             worst = 0.0
             if ok:
@@ -223,7 +264,7 @@ def main():
                     d = abs(a - b)
                     worst = max(worst, d / max(abs(a), 1e-300))
                     tol = RTOL * abs(a) + SNES_RTOL * c_initial
-                    ok = ok and d <= tol + (JAC_RTOL * p if "|" in cfg else 0.0)
+                    ok = ok and d <= tol + (JAC_RTOL * p if "|" in cfg or gpu else 0.0)
             failures += not ok
             its = len(c_norms) - 1
             label = re.sub(r"-dm_plex_filename \S*/|-4\.1-ascii|\.msh", "", grid)

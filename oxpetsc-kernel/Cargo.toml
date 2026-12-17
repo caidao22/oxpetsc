@@ -1,0 +1,17 @@
+[package]
+name = "oxpetsc-kernel"
+description = "oxpetsc types that also build for GPUs: scalars, dual numbers, and grid patches"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+local-index-64 = []
+
+[target.'cfg(not(target_arch = "nvptx64"))'.dependencies]
+num-complex.workspace = true
+
+[lints]
+workspace = true

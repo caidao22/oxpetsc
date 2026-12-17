@@ -11,11 +11,11 @@ publish.workspace = true
 default = ["mpi"]
 mpi = ["dep:mpi-sys"]
 cuda = ["dep:cudarc"]
-local-index-64 = []
+local-index-64 = ["oxpetsc-kernel/local-index-64"]
 
 [dependencies]
+oxpetsc-kernel.workspace = true
 mpi-sys = { workspace = true, optional = true }
-num-complex.workspace = true
 cudarc = { workspace = true, optional = true }
 
 [lints]

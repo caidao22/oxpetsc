@@ -8,8 +8,8 @@
 #   Compares the examples ex2, ex19, ex14, ex78, ex12, ex17, ex20adj, ex5adj, ex9adj, ex45, and ex29 with
 #   their PETSc originals over solver configurations and process counts.
 # Usage: make compare-cuda PETSC_DIR=... PETSC_ARCH=...
-#   Compares ex2 and ex29 (multigrid) on the GPU with PETSc's CUDA build (-vec_type cuda
-#   -mat_type aijcusparse).
+#   Compares ex2, ex29 (multigrid), and ex19 (residual and AD Jacobian on the device) on the
+#   GPU with PETSc's CUDA build (-vec_type cuda -mat_type aijcusparse).
 # Usage: make compare-hypre PETSC_DIR=... PETSC_ARCH=...
 #   Compares ex2 with BoomerAMG against PETSc's PCHYPRE; PETSC_ARCH must have hypre.
 
@@ -48,6 +48,7 @@ compare:
 compare-cuda:
 	GPU=1 scripts/compare-ex2.sh
 	GPU=1 scripts/compare-ksp.py ex29
+	GPU=1 scripts/compare-snes.py ex19
 
 compare-hypre:
 	HYPRE=1 scripts/compare-ex2.sh

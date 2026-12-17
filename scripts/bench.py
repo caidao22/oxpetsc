@@ -114,6 +114,16 @@ EXAMPLES = {
         ],
         "grids": [("129x129", "-da_refine 5"), ("257x257", "-da_refine 6")],
         "iterations": r"Number of SNES iterations = (\d+)",
+        # On the GPU: oxpetsc's residual and AD Jacobian on the device against C's
+        # finite-difference Jacobian, with multigrid and point Jacobi (C's point-block Jacobi
+        # with aijcusparse takes point Jacobi's iterations). Both run out of memory on 1537x1537.
+        "gpu_configs": [
+            ("newton+mg", "-ksp_type fgmres -pc_type mg -mg_point_blocks false -snes_jacobian ad",
+             "-ksp_type fgmres -pc_type mg -pc_mg_galerkin pmat -mg_levels_pc_type jacobi"),
+        ],
+        "gpu_grids": [("193x193", "-da_refine 6"), ("385x385", "-da_refine 7"),
+                      ("769x769", "-da_refine 8")],
+        "c_gpu": "-dm_vec_type cuda -dm_mat_type aijcusparse",
     },
     # The forward run and the adjoint. oxpetsc's TSStep times also include the steps the adjoint
     # computes again, and its TSAdjointStep the explicit transposes.

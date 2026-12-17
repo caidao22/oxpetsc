@@ -16,12 +16,11 @@ pub mod comm;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 mod device;
-mod dual;
 pub mod env;
 pub mod error;
 pub mod log;
 pub mod options;
-pub mod scalar;
+pub use oxpetsc_kernel::scalar;
 
 #[cfg(feature = "mpi")]
 #[doc(hidden)]
@@ -29,9 +28,9 @@ pub use mpi_sys;
 
 pub use comm::{Comm, CommData, DataKind, Exchange, RawExchange, ReduceOp};
 pub use device::{Device, GpuAwareMpi, MatMultKernel, MemSpace};
-pub use dual::Dual;
 pub use env::{Env, EnvBuilder, ThreadLevel};
 pub use error::{Error, ErrorKind, Result, ResultExt};
-pub use num_complex::Complex;
 pub use options::{FromOption, Options, Prefixed};
-pub use scalar::{GlobalIndex, LocalIndex, RealScalar, Scalar};
+pub use oxpetsc_kernel::Complex;
+pub use oxpetsc_kernel::Dual;
+pub use oxpetsc_kernel::{GlobalIndex, LocalIndex, RealScalar, Scalar};

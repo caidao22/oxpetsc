@@ -8,7 +8,6 @@
 mod mpi;
 
 use crate::{Device, Error, ErrorKind, Result, ensure};
-use num_complex::Complex;
 use std::fmt;
 #[cfg(feature = "mpi")]
 use std::sync::Arc;
@@ -30,20 +29,7 @@ pub enum ReduceOp {
     Or,
 }
 
-/// The kind of value a [`CommData`] type holds. It decides which reductions apply.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DataKind {
-    /// `bool`.
-    Bool,
-    /// Signed and unsigned integers.
-    Integer,
-    /// `f32` and `f64`.
-    Real,
-    /// `Complex<f32>` and `Complex<f64>`.
-    Complex,
-    /// [`Dual`](crate::Dual) numbers, which are sent but not reduced.
-    Dual,
-}
+pub use oxpetsc_kernel::{CommData, DataKind, Primitive};
 
 impl ReduceOp {
     #[track_caller]
@@ -66,55 +52,6 @@ impl ReduceOp {
         );
         Ok(())
     }
-}
-
-pub(crate) mod sealed {
-    pub trait Sealed {}
-}
-
-#[cfg(feature = "mpi")]
-pub(crate) use mpi::contiguous_datatype;
-
-/// Plain data that communicators send and reduce. This trait is sealed.
-pub trait CommData: sealed::Sealed + Copy + Default + Send + Sync + 'static {
-    /// The kind of value.
-    const KIND: DataKind;
-
-    /// The MPI datatype that describes `Self`.
-    #[cfg(feature = "mpi")]
-    #[doc(hidden)]
-    fn mpi_datatype() -> mpi_sys::MPI_Datatype;
-}
-
-macro_rules! comm_data {
-    ($($t:ty => $kind:ident, $datatype:ident;)*) => {$(
-        impl sealed::Sealed for $t {}
-        impl CommData for $t {
-            const KIND: DataKind = DataKind::$kind;
-            #[cfg(feature = "mpi")]
-            fn mpi_datatype() -> mpi_sys::MPI_Datatype {
-                // SAFETY: the rsmpi datatype constants are C globals that are never written.
-                unsafe { mpi_sys::$datatype }
-            }
-        }
-    )*};
-}
-
-comm_data! {
-    bool => Bool, RSMPI_C_BOOL;
-    i32 => Integer, RSMPI_INT32_T;
-    i64 => Integer, RSMPI_INT64_T;
-    u32 => Integer, RSMPI_UINT32_T;
-    u64 => Integer, RSMPI_UINT64_T;
-    f32 => Real, RSMPI_FLOAT;
-    f64 => Real, RSMPI_DOUBLE;
-    Complex<f32> => Complex, RSMPI_FLOAT_COMPLEX;
-    Complex<f64> => Complex, RSMPI_DOUBLE_COMPLEX;
-}
-
-#[cfg(target_pointer_width = "64")]
-comm_data! {
-    usize => Integer, RSMPI_UINT64_T;
 }
 
 /// A communicator: a group of processes that take part in collective operations together.
@@ -694,7 +631,15 @@ pub(crate) fn mpi_init(level: crate::ThreadLevel) -> Result<(Comm, Comm, crate::
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MemSpace;
+    use crate::{Complex, Dual, MemSpace, Scalar};
+
+    #[test]
+    fn duals_are_not_reduced() {
+        let e = Comm::serial()
+            .all_reduce(Dual::<f64, 2>::one(), ReduceOp::Sum)
+            .unwrap_err();
+        assert_eq!(e.kind(), crate::ErrorKind::Unsupported);
+    }
 
     #[test]
     fn devices_are_kept_and_compared() -> Result<()> {

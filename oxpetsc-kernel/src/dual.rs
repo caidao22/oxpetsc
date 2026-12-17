@@ -1,11 +1,11 @@
 //! Dual numbers for forward-mode automatic differentiation.
 
-use crate::comm::{CommData, DataKind, sealed};
 use crate::scalar::{RealScalar, Scalar};
-use std::cmp::Ordering;
-use std::fmt;
-use std::iter::Sum;
-use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
+use crate::{CommData, DataKind, Primitive, sealed};
+use core::cmp::Ordering;
+use core::fmt;
+use core::iter::Sum;
+use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
 /// A value with its derivatives in `N` directions, for forward-mode automatic differentiation.
 ///
@@ -18,7 +18,7 @@ use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssi
 /// # Examples
 ///
 /// ```
-/// use oxpetsc_core::{Dual, Scalar};
+/// use oxpetsc_kernel::{Dual, Scalar};
 ///
 /// fn f<S: Scalar>(x: S, y: S) -> S {
 ///     x * x * y + y.exp()
@@ -28,7 +28,9 @@ use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssi
 /// assert_eq!(z.value(), 1.0);
 /// assert_eq!(z.derivatives(), &[0.0, 10.0]); // df/dx = 2 x y, df/dy = x^2 + e^y
 /// ```
+// C layout, the value then the derivatives, so host and GPU code share arrays of duals.
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub struct Dual<T, const N: usize> {
     v: T,
     d: [T; N],
@@ -111,7 +113,7 @@ impl<T: RealScalar, const N: usize> Add for Dual<T, N> {
     fn add(self, o: Self) -> Self {
         Dual {
             v: self.v + o.v,
-            d: std::array::from_fn(|k| self.d[k] + o.d[k]),
+            d: core::array::from_fn(|k| self.d[k] + o.d[k]),
         }
     }
 }
@@ -122,7 +124,7 @@ impl<T: RealScalar, const N: usize> Sub for Dual<T, N> {
     fn sub(self, o: Self) -> Self {
         Dual {
             v: self.v - o.v,
-            d: std::array::from_fn(|k| self.d[k] - o.d[k]),
+            d: core::array::from_fn(|k| self.d[k] - o.d[k]),
         }
     }
 }
@@ -135,7 +137,7 @@ impl<T: RealScalar, const N: usize> Mul for Dual<T, N> {
     fn mul(self, o: Self) -> Self {
         Dual {
             v: self.v * o.v,
-            d: std::array::from_fn(|k| self.d[k] * o.v + self.v * o.d[k]),
+            d: core::array::from_fn(|k| self.d[k] * o.v + self.v * o.d[k]),
         }
     }
 }
@@ -149,7 +151,7 @@ impl<T: RealScalar, const N: usize> Div for Dual<T, N> {
         let q = self.v / o.v;
         Dual {
             v: q,
-            d: std::array::from_fn(|k| (self.d[k] - q * o.d[k]) / o.v),
+            d: core::array::from_fn(|k| (self.d[k] - q * o.d[k]) / o.v),
         }
     }
 }
@@ -193,11 +195,8 @@ impl<T: RealScalar, const N: usize> sealed::Sealed for Dual<T, N> {}
 
 impl<T: RealScalar, const N: usize> CommData for Dual<T, N> {
     const KIND: DataKind = DataKind::Dual;
-
-    #[cfg(feature = "mpi")]
-    fn mpi_datatype() -> mpi_sys::MPI_Datatype {
-        crate::comm::contiguous_datatype::<Self>(T::mpi_datatype(), N + 1)
-    }
+    const PRIMITIVE: Primitive = T::PRIMITIVE;
+    const COUNT: usize = T::COUNT * (N + 1);
 }
 
 impl<T: RealScalar, const N: usize> Scalar for Dual<T, N> {
@@ -316,7 +315,6 @@ impl<T: RealScalar, const N: usize> RealScalar for Dual<T, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Comm, ErrorKind, ReduceOp};
 
     type D2 = Dual<f64, 2>;
 
@@ -403,13 +401,5 @@ mod tests {
         assert_eq!(D2::constant(0.0).sqrt().d, [0.0, 0.0]);
         assert_eq!(D2::constant(0.0).ln().d, [0.0, 0.0]);
         assert_eq!(D2::variable(0.0, 1).sqrt().d, [0.0, f64::INFINITY]);
-    }
-
-    #[test]
-    fn duals_are_not_reduced() {
-        let e = Comm::serial()
-            .all_reduce(D2::one(), ReduceOp::Sum)
-            .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Unsupported);
     }
 }

@@ -3,7 +3,7 @@
 //! Every MPI call goes through [`MpiEnv::call`], which enforces the thread level MPI provided.
 //! Communicators use `MPI_ERRORS_RETURN`, so MPI errors become [`Error`] values.
 
-use super::{CommData, ReduceOp};
+use super::{CommData, Primitive, ReduceOp};
 use crate::{Error, ErrorKind, Result, ThreadLevel, ensure};
 use mpi_sys as ffi;
 use std::ffi::{c_char, c_int};
@@ -203,14 +203,14 @@ impl MpiComm {
         op: ReduceOp,
     ) -> Result<()> {
         let n = count(send.len())?;
-        // SAFETY: send and recv each hold n values of T, which T::mpi_datatype() describes. The
+        // SAFETY: send and recv each hold n values of T, which datatype::<T>() describes. The
         // caller checked that op is defined for T.
         self.env.call("MPI_Allreduce", || unsafe {
             ffi::MPI_Allreduce(
                 send.as_ptr().cast(),
                 recv.as_mut_ptr().cast(),
                 n,
-                T::mpi_datatype(),
+                datatype::<T>(),
                 raw_op(op),
                 self.raw,
             )
@@ -225,7 +225,7 @@ impl MpiComm {
             ffi::MPI_Bcast(
                 buf.as_mut_ptr().cast(),
                 n,
-                T::mpi_datatype(),
+                datatype::<T>(),
                 root as c_int,
                 self.raw,
             )
@@ -240,10 +240,10 @@ impl MpiComm {
             ffi::MPI_Allgather(
                 (&value as *const T).cast(),
                 1,
-                T::mpi_datatype(),
+                datatype::<T>(),
                 out.as_mut_ptr().cast(),
                 1,
-                T::mpi_datatype(),
+                datatype::<T>(),
                 self.raw,
             )
         })?;
@@ -259,7 +259,7 @@ impl MpiComm {
                 (&value as *const T).cast(),
                 (&mut out as *mut T).cast(),
                 1,
-                T::mpi_datatype(),
+                datatype::<T>(),
                 raw_op(ReduceOp::Sum),
                 self.raw,
             )
@@ -329,10 +329,10 @@ impl MpiComm {
             ffi::MPI_Alltoall(
                 send.as_ptr().cast(),
                 1,
-                T::mpi_datatype(),
+                datatype::<T>(),
                 out.as_mut_ptr().cast(),
                 1,
-                T::mpi_datatype(),
+                datatype::<T>(),
                 self.raw,
             )
         })?;
@@ -382,7 +382,7 @@ impl<T: CommData> Pending<T> {
                 ffi::MPI_Irecv(
                     buf.cast(),
                     n,
-                    T::mpi_datatype(),
+                    datatype::<T>(),
                     source as c_int,
                     EXCHANGE_TAG,
                     comm.raw,
@@ -402,7 +402,7 @@ impl<T: CommData> Pending<T> {
                 ffi::MPI_Isend(
                     buf.cast(),
                     n,
-                    T::mpi_datatype(),
+                    datatype::<T>(),
                     dest as c_int,
                     EXCHANGE_TAG,
                     comm.raw,
@@ -486,7 +486,7 @@ impl RawPending {
                 ffi::MPI_Irecv(
                     address as *mut std::ffi::c_void,
                     n,
-                    T::mpi_datatype(),
+                    datatype::<T>(),
                     source as c_int,
                     EXCHANGE_TAG,
                     comm.raw,
@@ -504,7 +504,7 @@ impl RawPending {
                 ffi::MPI_Isend(
                     address as *const std::ffi::c_void,
                     n,
-                    T::mpi_datatype(),
+                    datatype::<T>(),
                     dest as c_int,
                     EXCHANGE_TAG,
                     comm.raw,
@@ -571,12 +571,32 @@ pub(crate) fn cuda_support() -> bool {
     false
 }
 
+/// The MPI datatype that describes `T`. MPI must be initialized.
+fn datatype<T: CommData>() -> ffi::MPI_Datatype {
+    // SAFETY: the rsmpi datatype constants are C globals that are never written.
+    let base = unsafe {
+        match T::PRIMITIVE {
+            Primitive::Bool => ffi::RSMPI_C_BOOL,
+            Primitive::I32 => ffi::RSMPI_INT32_T,
+            Primitive::I64 => ffi::RSMPI_INT64_T,
+            Primitive::U32 => ffi::RSMPI_UINT32_T,
+            Primitive::U64 => ffi::RSMPI_UINT64_T,
+            Primitive::F32 => ffi::RSMPI_FLOAT,
+            Primitive::F64 => ffi::RSMPI_DOUBLE,
+            Primitive::C32 => ffi::RSMPI_FLOAT_COMPLEX,
+            Primitive::C64 => ffi::RSMPI_DOUBLE_COMPLEX,
+        }
+    };
+    if T::COUNT == 1 {
+        base
+    } else {
+        contiguous_datatype::<T>(base, T::COUNT)
+    }
+}
+
 /// The committed MPI datatype of `count` contiguous `base` values that describes `T`, created on
 /// first use. MPI must be initialized.
-pub(crate) fn contiguous_datatype<T: 'static>(
-    base: ffi::MPI_Datatype,
-    count: usize,
-) -> ffi::MPI_Datatype {
+fn contiguous_datatype<T: 'static>(base: ffi::MPI_Datatype, count: usize) -> ffi::MPI_Datatype {
     struct Cached(std::any::TypeId, ffi::MPI_Datatype);
     // SAFETY: a datatype handle is an identifier that any thread may hold.
     unsafe impl Send for Cached {}

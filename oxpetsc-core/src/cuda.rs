@@ -161,6 +161,36 @@ impl Cuda {
     /// `Device` if NVRTC or the driver rejects the module or it has no such kernel.
     #[track_caller]
     pub fn function(&self, module: &'static str, source: &str, name: &str) -> Result<CudaFunction> {
+        self.function_with(module, name, || self.load(module, source))
+    }
+
+    /// The kernel `name` of module `module`, linked on first use from the PTX `ptx`, such as
+    /// Rust compiled for `nvptx64-nvidia-cuda`, and the CUDA C `source`, compiled by NVRTC for
+    /// separate linking, so each can call the other's `extern "C"` device functions. Neither
+    /// contracts multiplies and adds. Linked modules are kept on disk as [`Cuda::function`]'s.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if NVRTC, the linker, or the driver rejects the code or it has no such kernel.
+    #[track_caller]
+    pub fn linked_function(
+        &self,
+        module: &'static str,
+        ptx: &str,
+        source: &str,
+        name: &str,
+    ) -> Result<CudaFunction> {
+        self.function_with(module, name, || self.link(module, ptx, source))
+    }
+
+    /// The kernel `name` of module `module`, loading the module with `load` on first use.
+    #[track_caller]
+    fn function_with(
+        &self,
+        module: &'static str,
+        name: &str,
+        load: impl FnOnce() -> Result<Arc<CudaModule>>,
+    ) -> Result<CudaFunction> {
         let mut functions = self.functions.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = functions.get(module).and_then(|m| m.get(name)) {
             return Ok(f.clone());
@@ -170,7 +200,7 @@ impl Cuda {
             match modules.get(module) {
                 Some(m) => m.clone(),
                 None => {
-                    let m = self.load(module, source)?;
+                    let m = load()?;
                     modules.insert(module, m.clone());
                     m
                 }
@@ -279,6 +309,123 @@ impl Cuda {
             store(&p, &ptx.to_src());
         }
         self.ctx.load_module(ptx).map_err(device_error)
+    }
+
+    /// Links module `module` from `ptx` and `source` ([`Cuda::linked_function`]), or loads it
+    /// from the disk cache.
+    #[track_caller]
+    fn link(&self, module: &str, ptx: &str, source: &str) -> Result<Arc<CudaModule>> {
+        let arch = format!("--gpu-architecture={}", self.arch);
+        let mut driver = 0;
+        // SAFETY: the call writes one integer.
+        unsafe { sys::cuDriverGetVersion(&mut driver) };
+        let driver = format!("driver {driver}");
+        let key = [
+            ptx,
+            source,
+            "-rdc=true --fmad=false",
+            &arch,
+            &nvrtc_version(),
+            &driver,
+        ];
+        let file: String = module
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let path = cache_dir().map(|d| d.join(format!("{file}-{}.cubin", hash_hex(&key))));
+        if let Some(bin) = path.as_ref().and_then(|p| std::fs::read(p).ok()) {
+            if let Ok(m) = self.ctx.load_module(Ptx::from_binary(bin)) {
+                return Ok(m);
+            }
+        }
+        let options = CompileOptions {
+            fmad: Some(false),
+            options: vec![arch, "-rdc=true".into()],
+            ..Default::default()
+        };
+        let wrapper = compile_ptx_with_opts(source, options).map_err(|e| {
+            Error::new(
+                ErrorKind::Device,
+                format!("NVRTC failed on {module}: {e:?}"),
+            )
+        })?;
+        let cubin = self.link_ptx(&[(ptx, "rust"), (&wrapper.to_src(), "wrapper")])?;
+        if let Some(p) = path {
+            store_bytes(&p, &cubin);
+        }
+        self.ctx
+            .load_module(Ptx::from_binary(cubin))
+            .map_err(device_error)
+    }
+
+    /// Links PTX modules, given with names for messages, into a cubin.
+    #[track_caller]
+    fn link_ptx(&self, parts: &[(&str, &str)]) -> Result<Vec<u8>> {
+        use std::ffi::{CString, c_char, c_uint, c_void};
+        self.ctx.bind_to_thread().map_err(device_error)?;
+        // The linker's error log, for messages.
+        let mut log = vec![0 as c_char; 1 << 14];
+        let mut options = [
+            sys::CUjit_option::CU_JIT_ERROR_LOG_BUFFER,
+            sys::CUjit_option::CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+        ];
+        let mut values: [*mut c_void; 2] = [log.as_mut_ptr().cast(), log.len() as *mut c_void];
+        let mut link = std::ptr::null_mut();
+        let failed = |r: sys::CUresult, log: &[c_char]| {
+            // SAFETY: the linker writes a nul-terminated log within the buffer, which starts
+            // zeroed.
+            let text = unsafe { std::ffi::CStr::from_ptr(log.as_ptr()) }.to_string_lossy();
+            Error::new(
+                ErrorKind::Device,
+                format!("linking GPU code failed ({r:?}): {text}"),
+            )
+        };
+        // SAFETY: the options and values arrays have two entries and outlive the link state.
+        let r = unsafe {
+            sys::cuLinkCreate_v2(
+                options.len() as c_uint,
+                options.as_mut_ptr(),
+                values.as_mut_ptr(),
+                &mut link,
+            )
+        };
+        if r != sys::CUresult::CUDA_SUCCESS {
+            return Err(failed(r, &log));
+        }
+        let result = (|| {
+            for &(src, name) in parts {
+                let src = CString::new(src).map_err(|_| failed(r, &log))?;
+                let name = CString::new(name).expect("names have no nul");
+                // SAFETY: the source and name are nul-terminated and live through the call,
+                // which copies them.
+                let r = unsafe {
+                    sys::cuLinkAddData_v2(
+                        link,
+                        sys::CUjitInputType::CU_JIT_INPUT_PTX,
+                        src.as_ptr() as *mut c_void,
+                        src.as_bytes_with_nul().len(),
+                        name.as_ptr(),
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if r != sys::CUresult::CUDA_SUCCESS {
+                    return Err(failed(r, &log));
+                }
+            }
+            let (mut cubin, mut size) = (std::ptr::null_mut(), 0usize);
+            // SAFETY: the link state holds the inputs added above.
+            let r = unsafe { sys::cuLinkComplete(link, &mut cubin, &mut size) };
+            if r != sys::CUresult::CUDA_SUCCESS {
+                return Err(failed(r, &log));
+            }
+            // SAFETY: the cubin has size bytes and lives until the link state is destroyed.
+            Ok(unsafe { std::slice::from_raw_parts(cubin as *const u8, size) }.to_vec())
+        })();
+        // SAFETY: the link state was created above and is destroyed once.
+        unsafe { sys::cuLinkDestroy(link) };
+        result
     }
 
     /// Records the error of an operation that cannot return one. [`Cuda::check`] reports it.
@@ -408,9 +555,14 @@ pub fn cache_dir() -> Option<PathBuf> {
 /// Writes `text` to `path` through a temporary file, so processes that compile the same module
 /// at once never read a partial file. Failures leave the cache without the entry.
 fn store(path: &std::path::Path, text: &str) {
+    store_bytes(path, text.as_bytes());
+}
+
+/// Writes `bytes` to `path`, as [`store`].
+fn store_bytes(path: &std::path::Path, bytes: &[u8]) {
     let Some(dir) = path.parent() else { return };
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let ok = std::fs::create_dir_all(dir).is_ok() && std::fs::write(&tmp, text).is_ok();
+    let ok = std::fs::create_dir_all(dir).is_ok() && std::fs::write(&tmp, bytes).is_ok();
     if !ok || std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

@@ -18,6 +18,9 @@ hypre = ["oxpetsc/hypre"]
 oxpetsc.workspace = true
 num-complex.workspace = true
 
+[build-dependencies]
+oxpetsc-build.workspace = true
+
 [[bin]]
 name = "gpu-check"
 required-features = ["cuda"]

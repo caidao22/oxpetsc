@@ -1,15 +1,19 @@
-//! Checks the star forest, matrix products, a CG solve, and smoothed aggregation in CUDA memory
-//! against host memory. Run it with any number of processes on a machine with a CUDA GPU.
+//! Checks the star forest, matrix products, pointwise functions, a CG solve, and smoothed
+//! aggregation in CUDA memory against host memory. Run it with any number of processes on a machine with a CUDA GPU.
 
 use num_complex::Complex;
 use oxpetsc::cuda::DeviceArray;
 use oxpetsc::mg::{CoarseSolver, Config};
 use oxpetsc::{
-    BlockPc, Boundary, Comm, CsrMat, DaBuilder, Device, Env, GlobalIndex, Jacobi, Ksp, KspType,
-    Layout, MatBuilder, MatMultKernel, MemSpace, Mg, NodeBlocks, NullSpace, Product, RealScalar,
-    Result, Scalar, Sf, SfDeviceBuffers, Vector,
+    BlockPc, Boundary, Comm, CsrMat, Da, DaBuilder, Device, Env, GlobalIndex, GridResidual, Jacobi,
+    Ksp, KspType, Layout, MatBuilder, MatMultKernel, MemSpace, Mg, NodeBlocks, NonlinearProblem,
+    NullSpace, PointFunction, Product, RealScalar, Result, Scalar, Sf, SfDeviceBuffers, Stencil,
+    Vector,
 };
 use std::sync::Arc;
+
+#[path = "../kernels/coupled.rs"]
+mod coupled;
 
 /// A matrix with empty rows, pairs of rows with the same columns, and off-process columns.
 fn matrix<T: Scalar>(layout: &Arc<Layout>) -> Result<oxpetsc::CsrMat<T>> {
@@ -412,8 +416,80 @@ fn singular(host: &Comm, gpu: &Comm) -> Result<usize> {
     Ok(its[0])
 }
 
+/// The residual, AD Jacobian, and AD product of `fun` on `da` at `x` and `a`, given by global
+/// index, as host values and matrix rows.
+#[allow(clippy::type_complexity)]
+fn grid_derivatives<F: PointFunction<D>, const D: usize>(
+    da: &Da,
+    fun: &F,
+    x: impl Fn(GlobalIndex) -> f64,
+    a: impl Fn(GlobalIndex) -> f64,
+) -> Result<(Vec<f64>, Vec<Vec<(GlobalIndex, f64)>>, Vec<f64>)> {
+    let layout = da.layout();
+    let values = |g: &dyn Fn(GlobalIndex) -> f64| {
+        Vector::from_vec(layout, (layout.start()..layout.end()).map(g).collect())
+    };
+    let (xv, av) = (values(&x)?, values(&a)?);
+    let mut problem = GridResidual::new(da, fun)?;
+    let mut f = da.global_vector();
+    problem.residual(&xv, &mut f)?;
+    problem.jacobian(&xv)?;
+    let rows = rows_of(problem.matrix().expect("made by jacobian"));
+    let mut y = da.global_vector();
+    problem.product(&xv, &av, &mut y)?;
+    Ok((f.host_view().to_vec(), rows, y.host_view().to_vec()))
+}
+
+/// Pointwise functions compiled for the GPU give the host's residuals, AD Jacobians, and AD
+/// products bit for bit, on 2-D grids with box and star stencils of widths 1 to 3 (boxes in
+/// local and scratch memory), periodic or not, and on a 3-D grid.
+fn point_functions(host: &Comm, gpu: &Comm) -> Result<()> {
+    for (stencil, width, periodic) in [
+        (Stencil::Box, 1, false),
+        (Stencil::Star, 2, false),
+        (Stencil::Box, 2, true),
+        (Stencil::Star, 3, false),
+    ] {
+        let fun = coupled::Coupled {
+            width: width as i64,
+            star: u32::from(stencil == Stencil::Star),
+            periodic: u32::from(periodic),
+            scale: 2.5,
+        };
+        let boundary = if periodic {
+            Boundary::Periodic
+        } else {
+            Boundary::None
+        };
+        let mut got = Vec::new();
+        for comm in [host, gpu] {
+            let da = DaBuilder::new_2d(comm, 13, 9)
+                .dof(2)
+                .stencil(stencil)
+                .stencil_width(width)
+                .boundary(&[boundary, boundary])
+                .build()?;
+            let x = |g: GlobalIndex| 0.05 * (g % 11) as f64 - 0.2;
+            let a = |g: GlobalIndex| 1.0 - 0.3 * (g % 7) as f64;
+            got.push(grid_derivatives(&da, &fun, x, a)?);
+        }
+        assert!(got[0] == got[1], "{stencil:?} {width} {periodic}");
+    }
+    let fun = coupled::Bratu3 { lambda: 0.7 };
+    let mut got = Vec::new();
+    for comm in [host, gpu] {
+        let da = DaBuilder::new_3d(comm, 7, 6, 5).build()?;
+        let x = |g: GlobalIndex| 0.1 * (g % 5) as f64;
+        let a = |g: GlobalIndex| 0.5 - 0.2 * (g % 3) as f64;
+        got.push(grid_derivatives(&da, &fun, x, a)?);
+    }
+    assert!(got[0] == got[1], "3-D");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let env = Env::init()?;
+    oxpetsc::load_device_kernels(oxpetsc::device_kernels!(coupled));
     let world = env.world();
     let gpu = world.with_device(Device::on(world, MemSpace::Cuda)?);
     bcast::<f64>(world, &gpu)?;
@@ -430,6 +506,7 @@ fn main() -> Result<()> {
     interpolations(world, &gpu)?;
     node_blocks(world, &gpu)?;
     galerkin(world, &gpu)?;
+    point_functions(world, &gpu)?;
     let its = solve(world, &gpu)?;
     let mg = multigrid(world, &gpu)?;
     let neumann = singular(world, &gpu)?;
@@ -440,6 +517,7 @@ fn main() -> Result<()> {
         bcast::<f64>(world, &direct)?;
         bcast::<Complex<f32>>(world, &direct)?;
         products::<f64>(world, &direct)?;
+        point_functions(world, &direct)?;
         assert_eq!(multigrid(world, &direct)?, mg);
     }
     if world.rank() == 0 {

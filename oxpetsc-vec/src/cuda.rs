@@ -334,6 +334,39 @@ pub unsafe fn launch(
     cuda.result(run(cuda, &f, blocks, args))
 }
 
+/// The number of threads that [`launch`] and [`launch_linked`] start for `len` entries: blocks
+/// of 256 threads, at most 65535 blocks.
+pub fn launch_threads(len: usize) -> usize {
+    (len as u64).div_ceil(u64::from(NT)).min(65535) as usize * NT as usize
+}
+
+/// As [`launch`], for a kernel of a module linked from PTX and CUDA C
+/// ([`Cuda::linked_function`]).
+///
+/// # Safety
+///
+/// As [`launch`].
+///
+/// # Errors
+///
+/// `Device` if the module does not link or the launch fails.
+pub unsafe fn launch_linked(
+    cuda: &Cuda,
+    module: &'static str,
+    ptx: &str,
+    source: &str,
+    kernel: &str,
+    len: usize,
+    args: &[KernelArg],
+) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let f = cuda.linked_function(module, ptx, source, kernel)?;
+    let blocks = (launch_threads(len) / NT as usize) as u32;
+    cuda.result(run(cuda, &f, blocks, args))
+}
+
 /// Whether `T` is plain data that device buffers may hold: the vector scalar types and the
 /// index types.
 fn plain<T: 'static>() -> bool {
@@ -526,6 +559,36 @@ fn bytes<T: 'static>(x: &[T]) -> &[u8] {
     assert!(plain::<T>());
     // SAFETY: T is an integer, f32, f64, or a repr(C) Complex of one, without padding bytes.
     unsafe { std::slice::from_raw_parts(x.as_ptr().cast(), std::mem::size_of_val(x)) }
+}
+
+impl DeviceArray<u64> {
+    /// The bytes of `value`, padding included, in CUDA memory as words, for kernels that read
+    /// a `repr(C)` struct by address.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if allocation or the copy fails.
+    #[track_caller]
+    pub fn from_bytes_of<V>(cuda: &Arc<Cuda>, value: &V) -> Result<Self> {
+        let size = size_of::<V>();
+        let a = DeviceArray::<u64>::zeros(cuda, size.div_ceil(8).max(1))?;
+        if size > 0 {
+            log::add_copy_to_device(size);
+            // SAFETY: the array holds at least `size` bytes. The driver reads the bytes of
+            // `value` before returning, since they are in pageable memory, and forms no Rust
+            // values from them, so padding bytes may be uninitialized.
+            let r = unsafe {
+                cudarc::driver::sys::cuMemcpyHtoDAsync_v2(
+                    a.ptr(),
+                    (value as *const V).cast(),
+                    size,
+                    cuda.stream().cu_stream(),
+                )
+            };
+            cuda.result(r.result())?;
+        }
+        Ok(a)
+    }
 }
 
 /// `x` viewed as bytes for writing, as [`bytes`].
