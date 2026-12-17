@@ -1036,7 +1036,10 @@ this one has one. GPU-aware MPI came in G3.
   bit-wise repeatable; PETSc's default, `ALG1`, is up to 1.2 times faster but not documented so.
   `-device_mat_mult cpu_order` (`MatMultKernel` on the `Device`) uses instead a kernel with one
   thread per row, summing in column order as the CPU loop does, so `y = A x` gives the CPU's
-  bits in every precision, for checking device runs against host runs. cudarc has only raw
+  bits in every precision, for checking device runs against host runs. Blocks under 2^20
+  entries always use that kernel (G3): one launch against cuSPARSE's two or three, which makes
+  ex29's W-cycles 0.72 of the time. The row partition of `ALG2` is made once per block
+  (`cusparseSpMV_preprocess`), not at each product. cudarc has only raw
   cuSPARSE bindings, so small wrappers own the handle and descriptors. `Cuda` holds one
   cuSPARSE handle on its stream, made on first use and shared by the matrices of the process
   under a lock: the first handle takes 6 ms and each later one 0.8 ms, which clones and casts
@@ -1123,7 +1126,9 @@ residuals, AD, and assembly on the device and CUDA Graphs remain.
 - `-gpu_aware_mpi auto|on|off`: `Comm::gpu_aware` asks MPI through `MPIX_Query_cuda_support`
   (MPICH, Open MPI) on every process. With it, the star forest packs on the device, waits on
   the stream, and passes device buffers to `Comm::exchange_raw`. MPICH 5.0.0 here reports CUDA
-  support; on the one GPU, ex2 on 2 processes solves in about the same time either way.
+  support; on the one GPU, ex2 on 2 processes solves in about the same time either way. A
+  process without messages skips the wait on the stream, which every product paid before
+  (ex29's W-cycles took 1.23 times as long on one process).
 - cuSPARSE's `CSR_ALG2` in CUDA 12.8 drops `y` from `y += A x` when one row of the block has
   entries, which the restriction's off-process blocks on 4 processes have. Such blocks use the
   row kernel; 3000 random blocks then agree with the host.
@@ -1131,14 +1136,14 @@ residuals, AD, and assembly on the device and CUDA Graphs remain.
   -dm_mat_type aijcusparse`): 207 configurations (the 252 of the host comparison without
   Gauss-Seidel) on 1, 2, and 4 processes match.
 - Timing on one RTX 3090 (`GPU=1 scripts/bench.py ex29`, 1025x1025 and 2049x2049): totals
-  0.50 to 0.83 of C's. With `-log_view_gpu_time`, PCSetUp takes 0.39 to 0.54 of C's time
-  (0.29 s against 0.74 s at 2049x2049), and KSPSolve 0.83 to 0.89 with V-cycles and 0.83
-  with W-cycles; without it, KSPSolve takes 0.90 to 1.09 and 1.14 to 1.18, since each launch
-  costs us more than C on the coarse levels. With the setup on the host, PCSetUp took 1.48
-  to 1.88.
+  0.49 to 0.60 of C's, KSPSolve 0.80 to 0.81 with V-cycles and 0.56 to 0.57 with W-cycles.
+  With `-log_view_gpu_time`, PCSetUp takes 0.39 to 0.54 of C's time (0.29 s against 0.74 s
+  at 2049x2049), and KSPSolve 0.74 to 0.77 and 0.66 to 0.67. With the setup on the host,
+  PCSetUp took 1.48 to 1.88; before the row kernel on small blocks and the skipped stream
+  wait, W-cycles took 1.14 to 1.18.
 - ex2 with smoothed aggregation against GAMG on the GPU (`CONFIGS=cg+sa`), 1000x1000 and
-  2000x2000: totals 0.32 to 0.46 of GAMG's time; with `-log_view_gpu_time`, PCSetUp 0.17 to
-  0.29 (0.39 s against 2.23 s at 2000x2000) and KSPSolve 0.62 to 0.69, with 12 and 16
+  2000x2000: totals 0.32 to 0.45 of GAMG's time, KSPSolve 0.64 to 0.69; with
+  `-log_view_gpu_time`, PCSetUp 0.17 to 0.29 (0.39 s against 2.23 s at 2000x2000), with 12 and 16
   iterations against 14 and 17. With the aggregation on the host, PCSetUp took 1.56 to 1.62.
 
 ## 16. Unstructured meshes

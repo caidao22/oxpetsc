@@ -30,7 +30,8 @@ crate::option_choices!(MemSpace {
 #[non_exhaustive]
 pub enum MatMultKernel {
     /// The vendor's library, cuSPARSE for CUDA: fast and repeatable, but rounded differently
-    /// from the CPU.
+    /// from the CPU. Blocks under 2^20 entries use the row kernel of `CpuOrder`, which takes
+    /// one launch.
     #[default]
     Library,
     /// One thread per row, summing in column order as the CPU does, so products give the CPU's

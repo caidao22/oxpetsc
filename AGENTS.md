@@ -82,9 +82,9 @@ selects the launcher.
   for bit), transposes, `Da` interpolations, and smoothed aggregation; device-built matrices
   download host blocks only on use. The cycle: Chebyshev, point-block Jacobi, coarse inverse
   in one kernel or cuSOLVER LU. `-gpu_aware_mpi auto|on|off`. ex29 matches PCMG on C's CUDA
-  build in 207 configurations; totals 0.50 to 0.83 of C's, PCSetUp 0.39 to 0.54, KSPSolve
-  0.83 to 0.89 (kernel timing on). Smoothed aggregation against GAMG on the GPU: totals 0.32
-  to 0.46, setup 0.17 to 0.29, solves 0.62 to 0.69. Residuals, AD, and assembly on the
+  build in 207 configurations; totals 0.49 to 0.60 of C's, PCSetUp 0.39 to 0.54, KSPSolve
+  0.56 to 0.81 (blocks under 2^20 entries use the row kernel). Smoothed aggregation against
+  GAMG on the GPU: totals 0.32 to 0.45, setup 0.17 to 0.29, solves 0.64 to 0.69. Residuals, AD, and assembly on the
   device and CUDA Graphs remain.
 - Known gaps: matrix products have no inodes (C's are 9 percent faster on 2-component
   elasticity). VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not

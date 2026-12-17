@@ -307,6 +307,11 @@ pub(crate) struct DevCsr<T> {
     buffer: Option<DeviceArray<u64>>,
 }
 
+/// Blocks with fewer entries multiply with the row kernel: on the RTX 3090, W-cycles of ex29
+/// solve in 0.72 of the time with cuSPARSE on every level, and larger blocks are faster with
+/// cuSPARSE.
+const ROW_KERNEL_NNZ: usize = 1 << 20;
+
 impl<T: Scalar> DevCsr<T> {
     #[track_caller]
     pub(crate) fn new(cuda: &Arc<Cuda>, a: &Csr<T>) -> Result<Self> {
@@ -448,8 +453,11 @@ impl<T: Scalar> DevCsr<T> {
         if add && self.nnz == 0 {
             return Ok(());
         }
-        // cuSPARSE's CSR_ALG2 (CUDA 12.8) drops `y` from `y += A x` when one row has entries.
-        if kernel == MatMultKernel::CpuOrder || self.filled(cuda)? < 2 {
+        // Blocks below ROW_KERNEL_NNZ entries take the row kernel, one launch against
+        // cuSPARSE's two or three. cuSPARSE's CSR_ALG2 (CUDA 12.8) drops `y` from `y += A x`
+        // when one row has entries.
+        if kernel == MatMultKernel::CpuOrder || self.nnz < ROW_KERNEL_NNZ || self.filled(cuda)? < 2
+        {
             return self.mult_rows(cuda, x, y, add);
         }
         cuda.with_cusparse(|h| self.mult_library(cuda, h, x, y, add))
@@ -539,7 +547,24 @@ impl<T: Scalar> DevCsr<T> {
                     h, op, alpha, mat, vx.0, beta, vy.0, ty, alg, &mut size,
                 )
             })?;
-            self.buffer = Some(DeviceArray::zeros(cuda, size.div_ceil(8).max(1))?);
+            let buffer = DeviceArray::<u64>::zeros(cuda, size.div_ceil(8).max(1))?;
+            // The row partition depends on the pattern only: made once here, not per product.
+            // SAFETY: as above, with the buffer of the size cuSPARSE asked for.
+            check(unsafe {
+                sys::cusparseSpMV_preprocess(
+                    h,
+                    op,
+                    alpha,
+                    mat,
+                    vx.0,
+                    beta,
+                    vy.0,
+                    ty,
+                    alg,
+                    buffer.ptr() as *mut c_void,
+                )
+            })?;
+            self.buffer = Some(buffer);
         }
         let buffer = self.buffer.as_ref().expect("made above").ptr() as *mut c_void;
         let mut status = sys::cusparseStatus_t::CUSPARSE_STATUS_SUCCESS;

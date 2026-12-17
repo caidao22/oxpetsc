@@ -149,6 +149,9 @@ Changes that users see. oxpetsc has not had a release yet.
   again. `CsrMat::state` values are unique in the process, and clones keep them.
 - Fixed: device products of blocks with one filled row lost `y` in `y += A x` (a cuSPARSE
   CSR_ALG2 fault, CUDA 12.8); such blocks now use the row kernel.
+- Device products of blocks under 2^20 entries use the row kernel (one launch), and cuSPARSE's
+  row partition is made once per block. With GPU-aware MPI, a process without messages no
+  longer waits on the stream at each product. ex29's W-cycles take 0.57 of C's time.
 
 ### Time integrators and adjoints (M3)
 

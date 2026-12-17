@@ -107,9 +107,9 @@ this figure from its logs.
   to 1.04.
 - On the GPU, the Krylov solve takes 0.82 to 0.94 of C's time. The total is 1.02 to 1.10, partly
   because oxpetsc starts cuSPARSE and copies the matrix in the first product. With geometric
-  multigrid (ex29), whole runs take 0.50 to 0.83 of C's time, the setup 0.39 to 0.54, and the
-  solve 0.83 to 0.89. Smoothed aggregation against GAMG on ex2: whole runs 0.32 to 0.46, setup
-  0.17 to 0.29, solve 0.62 to 0.69.
+  multigrid (ex29), whole runs take 0.49 to 0.60 of C's time, the setup 0.39 to 0.54, and the
+  solve 0.56 to 0.81. Smoothed aggregation against GAMG on ex2: whole runs 0.32 to 0.45, setup
+  0.17 to 0.29, solve 0.64 to 0.69.
 - On unstructured meshes (ex12, ex17, ex45), finite element residuals take 0.04 to 0.20 of C's
   time and AD Jacobians 0.08 to 0.54 of C's hand-written ones; explicit steps of the heat
   equation take 0.13 to 0.29. Solves on one process take 0.86 to 1.14.

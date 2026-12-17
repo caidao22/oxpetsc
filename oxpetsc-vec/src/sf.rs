@@ -403,8 +403,12 @@ impl Sf {
             buffers.packed.as_ref().expect("sized by the begin"),
             buffers.unpacked.as_ref().expect("sized above"),
         );
-        // MPI reads the packed roots once the gather kernel is done.
-        packed.synchronize()?;
+        // MPI reads the packed roots once the gather kernel is done, and writes the unpacked
+        // buffer once earlier kernels have read it. Without messages, skip the wait, which
+        // would stall every product's launches behind the stream.
+        if !self.send_ranks.is_empty() || !self.recv_ranks.is_empty() {
+            packed.synchronize()?;
+        }
         let size = size_of::<T>() as u64;
         let segments = |ranks: &[usize], offsets: &[usize], base: u64| -> Vec<_> {
             ranks
