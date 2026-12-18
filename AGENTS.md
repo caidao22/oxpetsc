@@ -77,21 +77,23 @@ selects the launcher.
   KSPSolve takes 0.82 to 0.94 of C's time. Products use cuSPARSE, or the CPU's order with
   `-device_mat_mult cpu_order`. VecMDot (1.09 to 1.32) is slower than C's. NCCL reductions
   are left for a machine with several GPUs.
-- G3 started (decision 19): multigrid in CUDA memory and GPU-aware MPI are done. Setup and
+- G3 is done (decision 19): multigrid in CUDA memory and GPU-aware MPI. Setup and
   cycle run on the device: Galerkin products (SpGEMM pattern, values in the host's order, bit
   for bit), transposes, `Da` interpolations, and smoothed aggregation; device-built matrices
   download host blocks only on use. The cycle: Chebyshev, point-block Jacobi, coarse inverse
   in one kernel or cuSOLVER LU. `-gpu_aware_mpi auto|on|off`. ex29 matches PCMG on C's CUDA
-  build in 207 configurations; totals 0.49 to 0.60 of C's, PCSetUp 0.39 to 0.54, KSPSolve
-  0.56 to 0.81 (blocks under 2^20 entries use the row kernel). Smoothed aggregation against
-  GAMG on the GPU: totals 0.32 to 0.45, setup 0.17 to 0.29, solves 0.64 to 0.69.
+  build in 207 configurations; totals 0.46 to 0.59 of C's, PCSetUp 0.39 to 0.54, KSPSolve
+  0.69 to 0.72 with V-cycles and 0.36 to 0.38 with W-cycles (Chebyshev steps in one kernel
+  with the row product, `CsrMat::jacobi_step`; the coarse right-hand side gathered on the
+  device). Smoothed aggregation against GAMG on the GPU: totals 0.31 to 0.45, setup 0.17 to
+  0.29, solves 0.59 to 0.63.
 - Pointwise residuals, AD Jacobians, and AD products on the device are done (decision 20):
   `oxpetsc-kernel` (no_std on nvptx64), `oxpetsc-build` (build script compiles the residual's
   own file to PTX), `load_device_kernels(device_kernels!(file))`, linked with CUDA C at run
   time; bit for bit with the host. Grid matrices are assembled on the device
   (`Da::create_matrix`, and the AD Jacobian's positions). ex19 matches C's CUDA build in 126
-  configurations; totals 0.26 to 0.54 of C's, SNESSolve 0.27 to 0.44, Jacobian 0.02 to 0.07.
-  CUDA Graphs remain.
+  configurations; totals 0.25 to 0.55 of C's, SNESSolve 0.27 to 0.43, Jacobian 0.02 to 0.07.
+  CUDA Graphs are not done: fused smoother steps cut the launches instead (design section 15).
 - Known gaps: matrix products have no inodes (C's are 9 percent faster on 2-component
   elasticity). VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
   vector width). The ex2 matrix product is up to 7 percent slower on 2 and 4 processes. In ex19,

@@ -195,7 +195,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid, null spaces (done), smoothed aggregation (done; decisions 14 and 17); TAO; quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
-| G3 | step 3 of section 15: multigrid in CUDA memory (decision 19), GPU-aware MPI, residuals, AD Jacobians and products on the device (decision 20; done); assembly on the device (done); CUDA Graphs | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device (done) |
+| G3 | step 3 of section 15: multigrid in CUDA memory (decision 19), GPU-aware MPI, residuals, AD Jacobians and products on the device (decision 20; done); assembly on the device (done); fused smoother steps (done; CUDA Graphs not done) | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device (done) |
 
 G1 and G2 come before M3.
 
@@ -965,8 +965,8 @@ residual.
    reductions, Jacobi. ex2 with `-device cuda` matches C PETSc's CUDA build (`-vec_type cuda
    -mat_type aijcusparse`) and is timed against it.
 3. Residuals, AD Jacobians, and the AD Jacobian-vector product on the device, assembly on the
-   device, CUDA Graphs, and GPU preconditioners. Multigrid in CUDA memory, GPU-aware MPI,
-   residuals and AD on the device, and assembly on the device are done.
+   device, CUDA Graphs, and GPU preconditioners. Done, with fused smoother steps in place of
+   CUDA Graphs (2026-12-17).
 
 **Progress in G1.**
 
@@ -1111,9 +1111,11 @@ this one has one. GPU-aware MPI came in G3.
   evaluation 1.36 to 1.69 times C's. On the GPU, KSPSolve takes 0.82 to 0.94 and the total 1.02
   to 1.10.
 
-**Progress in G3.** Multigrid in CUDA memory (decision 19), GPU-aware MPI, and pointwise
-residuals with AD Jacobians and products on the device (decision 20), and grid matrices
-assembled on the device are done; CUDA Graphs remain.
+**Progress in G3** (done 2026-12-17). Multigrid in CUDA memory (decision 19), GPU-aware MPI, and pointwise
+residuals with AD Jacobians and products on the device (decision 20), grid matrices
+assembled on the device, and fused smoother steps are done. CUDA Graphs are not done: once the
+coarse solve stopped waiting on the host, launches were the limit, and fusing the smoother's
+kernels halved them on any number of processes (chosen 2026-12-17).
 
 - `Mg` and `-pc_type sa` set up and cycle in CUDA memory. The cycle runs Chebyshev with
   Jacobi or point-block Jacobi (`NodeBlocks::apply_vector`, one thread per row in the host's
@@ -1157,7 +1159,8 @@ assembled on the device are done; CUDA Graphs remain.
   -dm_mat_type aijcusparse`): 207 configurations (the 252 of the host comparison without
   Gauss-Seidel) on 1, 2, and 4 processes match.
 - Timing on one RTX 3090 (`GPU=1 scripts/bench.py ex29`, 1025x1025 and 2049x2049): totals
-  0.49 to 0.60 of C's, KSPSolve 0.80 to 0.81 with V-cycles and 0.56 to 0.57 with W-cycles.
+  0.49 to 0.60 of C's, KSPSolve 0.80 to 0.81 with V-cycles and 0.56 to 0.57 with W-cycles
+  (0.52 to 0.54 after the coarse gather on the device, below).
   With `-log_view_gpu_time`, PCSetUp takes 0.39 to 0.54 of C's time (0.29 s against 0.74 s
   at 2049x2049), and KSPSolve 0.74 to 0.77 and 0.66 to 0.67. With the setup on the host,
   PCSetUp took 1.48 to 1.88; before the row kernel on small blocks and the skipped stream
@@ -1201,6 +1204,29 @@ assembled on the device are done; CUDA Graphs remain.
   the upload is gone. Timing as above: totals 0.26 to 0.54 of C's, SNESSolve 0.27 to 0.44;
   with `-log_view_gpu_time`, the Jacobian 0.02 to 0.07 (0.027 s against 1.24 s at 769x769)
   and PCSetUp 0.44 to 0.69.
+- Launch overhead (ex29 on one process, `nsys`, per CG iteration from runs of 10 and 30
+  iterations): with V-cycles the GPU is busy 98 percent of the time on 1025x1025 and larger,
+  70 to 77 percent on 257x257 and smaller (0.3 to 0.5 ms per iteration). W-cycles were busy
+  76 to 83 percent on every grid: each coarse solve copied its right-hand side to the host and
+  waited (515 waits per iteration at 2049x2049). The coarse solve now gathers the right-hand
+  side in CUDA memory (`DeviceGather`: a copy on one process, a star forest on several), which
+  leaves CG's 3 reductions as the only waits. W-cycles are then busy 83 to 91 percent and
+  KSPSolve takes 0.52 to 0.54 of C's time (0.56 to 0.57 before). What remains is the launch
+  rate: about 21000 launches per W-cycle iteration at 2049x2049, 2.8 us of host time each
+  (mostly `cuLaunchKernel` in the driver) against 2.3 us of kernel time each.
+- Smoother steps in one kernel. `CsrMat::jacobi_step` computes a Chebyshev step with point
+  Jacobi, `out = a x0 + b x1 + c d (rhs - A x1)`, with the update in the row product kernel
+  (on several processes, in the off-process block's kernel after the diagonal block's), in
+  the order of the separate product, `aypx`, `pointwise_mult`, and `axpbypcz`, so the results
+  agree bit for bit (`gpu-check`); blocks that take cuSPARSE add one pointwise kernel. The
+  step is logged as `MatJacobiStep`, so `MatMult` counts fewer products than C's. Point-block
+  Jacobi and smoothers that remove a null space keep the separate operations. Launches per
+  iteration halve (10380 per W-cycle iteration at 2049x2049), and W-cycle iterations take
+  41.7 ms against 58.7 ms. Timing (`GPU=1 scripts/bench.py`): ex29 totals 0.46 to 0.59 of C's,
+  KSPSolve 0.69 to 0.72 with V-cycles and 0.36 to 0.38 with W-cycles (with
+  `-log_view_gpu_time` 0.58 to 0.66 and 0.37); ex19 totals 0.25 to 0.55, SNESSolve 0.27 to
+  0.43, KSPSolve 0.60 to 0.83 with GPU times; ex2 with smoothed aggregation against GAMG,
+  totals 0.31 to 0.45, KSPSolve 0.59 to 0.63.
 
 ## 16. Unstructured meshes
 

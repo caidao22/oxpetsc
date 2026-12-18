@@ -48,6 +48,32 @@ CSRMV(d, double)
 CSRMV(c, cx<float>)
 CSRMV(z, cx<double>)
 
+// A Jacobi smoother step, as CsrMat::jacobi_step: v is the row product (mode 0), y plus it
+// (mode 1, empty rows left alone), or y (mode 2), and out = a x0 + b x1 + c d (rhs - v), in
+// the order of csrmv, aypx, pmult, and axpbypcz or axpby.
+#define CSRSTEP(S, T, R) \
+extern "C" __global__ void csrstep_##S(u64 nrows, const idx* rowptr, const idx* cols, \
+    const T* vals, const T* x, const T* y, int mode, const T* rhs, const T* d, const T* x0, \
+    const T* x1, R ar, R ai, R br, R bi, R cr, R ci, T* out) { \
+  T a = mk<T>(ar, ai), b = mk<T>(br, bi), c = mk<T>(cr, ci); \
+  LOOP(i, nrows) { \
+    T v; \
+    if (mode == 2) v = y[i]; \
+    else { \
+      idx start = rowptr[i], end = rowptr[i + 1]; \
+      T s = mk<T>(0, 0); \
+      for (idx k = start; k < end; k++) s = s + vals[k] * x[cols[k]]; \
+      v = mode == 0 ? s : (start == end ? y[i] : y[i] + s); \
+    } \
+    T t = d[i] * (rhs[i] + mk<T>(-1, 0) * v); \
+    T u = x0 ? a * x0[i] + b * x1[i] : b * x1[i]; \
+    out[i] = u + c * t; \
+  } }
+CSRSTEP(s, float, float)
+CSRSTEP(d, double, double)
+CSRSTEP(c, cx<float>, float)
+CSRSTEP(z, cx<double>, double)
+
 // The first position in c[lo..hi], increasing, that is not below k.
 __device__ __forceinline__ idx find(const idx* c, idx lo, idx hi, idx k) {
   while (lo < hi) { idx m = lo + (hi - lo) / 2; if (c[m] < k) lo = m + 1; else hi = m; }
@@ -292,6 +318,9 @@ fn data_type<T: 'static>() -> sys::cudaDataType {
     }
 }
 
+/// The arguments of `csrstep_S` after the mode: rhs, d, x0, x1, the coefficients, and out.
+struct StepArgs([KernelArg; 11]);
+
 /// A CSR block in CUDA memory.
 pub(crate) struct DevCsr<T> {
     nrows: usize,
@@ -453,14 +482,40 @@ impl<T: Scalar> DevCsr<T> {
         if add && self.nnz == 0 {
             return Ok(());
         }
-        // Blocks below ROW_KERNEL_NNZ entries take the row kernel, one launch against
-        // cuSPARSE's two or three. cuSPARSE's CSR_ALG2 (CUDA 12.8) drops `y` from `y += A x`
-        // when one row has entries.
-        if kernel == MatMultKernel::CpuOrder || self.nnz < ROW_KERNEL_NNZ || self.filled(cuda)? < 2
-        {
+        if self.row_kernel(cuda, kernel)? {
             return self.mult_rows(cuda, x, y, add);
         }
         cuda.with_cusparse(|h| self.mult_library(cuda, h, x, y, add))
+    }
+
+    /// Whether products take the row kernel: blocks below ROW_KERNEL_NNZ entries, one launch
+    /// against cuSPARSE's two or three. cuSPARSE's CSR_ALG2 (CUDA 12.8) drops `y` from
+    /// `y += A x` when one row has entries.
+    fn row_kernel(&mut self, cuda: &Arc<Cuda>, kernel: MatMultKernel) -> Result<bool> {
+        Ok(
+            kernel == MatMultKernel::CpuOrder
+                || self.nnz < ROW_KERNEL_NNZ
+                || self.filled(cuda)? < 2,
+        )
+    }
+
+    /// The Jacobi step's update with this block's product of `x` (`mode` 0), `y` plus it (1),
+    /// or `y` alone (2), as `csrstep_S`.
+    fn step_rows(&self, cuda: &Cuda, x: u64, y: u64, mode: i32, s: &StepArgs) -> Result<()> {
+        let kernel = format!("csrstep_{}", suffix::<T>().expect("checked at the copy"));
+        let mut args = vec![
+            KernelArg::U64(self.nrows as u64),
+            KernelArg::U64(self.rowptr.ptr()),
+            KernelArg::U64(self.cols.ptr()),
+            KernelArg::U64(self.values.ptr()),
+            KernelArg::U64(x),
+            KernelArg::U64(y),
+            KernelArg::I32(mode),
+        ];
+        args.extend_from_slice(&s.0);
+        // SAFETY: csrstep_S reads the block as csrmv_S (unless mode is 2), and y, rhs, d, x0
+        // (if not null), and x1 at the nrows rows, and writes out there.
+        unsafe { launch(cuda, MODULE, source(), &kernel, self.nrows, &args) }
     }
 
     /// The product with one thread per row, in the CPU's order.
@@ -694,6 +749,74 @@ impl<T: Scalar> DeviceCopy<T> {
         d.diag.mult(cuda, d.kernel, xp, yp, add)?;
         pending.end(&mut d.ghosts)?;
         d.offd.mult(cuda, d.kernel, d.ghosts.ptr(), yp, true)
+    }
+
+    /// [`crate::CsrMat::jacobi_step`] with the vectors in CUDA memory on `cuda`: the update
+    /// rides on the last product kernel when that is the row kernel.
+    pub(crate) fn jacobi_step(
+        &self,
+        cuda: &Arc<Cuda>,
+        a: Parts<'_, T>,
+        step: &crate::JacobiStep<'_, T>,
+        work: &mut Vector<T>,
+        out: &mut Vector<T>,
+    ) -> Result<()> {
+        let mut guard = self.current(cuda, &a)?;
+        let d = guard.as_mut().expect("made by current");
+        let ptr = |v: &Vector<T>| v.device_ptr();
+        let (Some(x1), Some(rhs), Some(dp), Some(wp)) =
+            (ptr(step.x1), ptr(step.rhs), ptr(step.d), ptr(work))
+        else {
+            bail!(
+                Unsupported,
+                "a device Jacobi step needs vectors in CUDA memory"
+            );
+        };
+        let x0 = match step.x0 {
+            Some((_, v)) => match v.device_ptr() {
+                Some(p) => p,
+                None => bail!(
+                    Unsupported,
+                    "a device Jacobi step needs vectors in CUDA memory"
+                ),
+            },
+            None => 0,
+        };
+        let Some(op) = out.device_ptr_mut() else {
+            bail!(
+                Unsupported,
+                "a device Jacobi step needs vectors in CUDA memory"
+            );
+        };
+        let a0 = step.x0.map_or(T::zero(), |x| x.0);
+        let [ar, ai] = oxpetsc_vec::cuda::scalar_args(a0);
+        let [br, bi] = oxpetsc_vec::cuda::scalar_args(step.b);
+        let [cr, ci] = oxpetsc_vec::cuda::scalar_args(step.c);
+        let args = StepArgs([
+            KernelArg::U64(rhs),
+            KernelArg::U64(dp),
+            KernelArg::U64(x0),
+            KernelArg::U64(x1),
+            ar,
+            ai,
+            br,
+            bi,
+            cr,
+            ci,
+            KernelArg::U64(op),
+        ]);
+        let pending = a.sf.bcast_device_begin(step.x1, &mut d.buffers)?;
+        if d.offd.nnz == 0 && d.diag.row_kernel(cuda, d.kernel)? {
+            pending.end(&mut d.ghosts)?;
+            return d.diag.step_rows(cuda, x1, 0, 0, &args);
+        }
+        d.diag.mult(cuda, d.kernel, x1, wp, false)?;
+        pending.end(&mut d.ghosts)?;
+        if d.offd.nnz > 0 && d.offd.row_kernel(cuda, d.kernel)? {
+            return d.offd.step_rows(cuda, d.ghosts.ptr(), wp, 1, &args);
+        }
+        d.offd.mult(cuda, d.kernel, d.ghosts.ptr(), wp, true)?;
+        d.offd.step_rows(cuda, 0, wp, 2, &args)
     }
 
     /// A copy holding the blocks `diag` and `offd` made on the device.
@@ -1147,6 +1270,23 @@ impl<T: Scalar> DeviceDense<T> {
         b: &[T],
         y: &mut Vector<T>,
     ) -> Result<()> {
+        let mut guard = self.b.lock().unwrap_or_else(PoisonError::into_inner);
+        let db = match &mut *guard {
+            Some(d) if d.len() == b.len() => d,
+            slot => slot.insert(DeviceArray::zeros(cuda, b.len())?),
+        };
+        db.copy_from_host(b)?;
+        self.apply_device(cuda, m, db, y)
+    }
+
+    /// As [`DeviceDense::apply`], with `b` in CUDA memory.
+    pub(crate) fn apply_device(
+        &self,
+        cuda: &Arc<Cuda>,
+        m: &[T],
+        db: &DeviceArray<T>,
+        y: &mut Vector<T>,
+    ) -> Result<()> {
         let s = kernels_for::<T>()?;
         let dm = match self.m.get() {
             Some(d) => d,
@@ -1155,12 +1295,6 @@ impl<T: Scalar> DeviceDense<T> {
                 self.m.get_or_init(|| d)
             }
         };
-        let mut guard = self.b.lock().unwrap_or_else(PoisonError::into_inner);
-        let db = match &mut *guard {
-            Some(d) if d.len() == b.len() => d,
-            slot => slot.insert(DeviceArray::zeros(cuda, b.len())?),
-        };
-        db.copy_from_host(b)?;
         let Some(yp) = y.device_ptr_mut() else {
             bail!(Unsupported, "a device product needs vectors in CUDA memory");
         };
@@ -1175,7 +1309,7 @@ impl<T: Scalar> DeviceDense<T> {
                 nrows,
                 &[
                     KernelArg::U64(nrows as u64),
-                    KernelArg::U64(b.len() as u64),
+                    KernelArg::U64(db.len() as u64),
                     KernelArg::U64(dm.ptr()),
                     KernelArg::U64(db.ptr()),
                     KernelArg::U64(yp),
@@ -1451,13 +1585,35 @@ impl<T: Scalar> DevLu<T> {
         offset: usize,
         y: &mut Vector<T>,
     ) -> Result<()> {
+        self.solve_with(cuda, b.len(), |rhs| rhs.copy_from_host(b), offset, y)
+    }
+
+    /// As [`DevLu::solve`], with `b` in CUDA memory.
+    pub(crate) fn solve_device(
+        &self,
+        cuda: &Arc<Cuda>,
+        b: &DeviceArray<T>,
+        offset: usize,
+        y: &mut Vector<T>,
+    ) -> Result<()> {
+        self.solve_with(cuda, b.len(), |rhs| rhs.copy_from_device(b), offset, y)
+    }
+
+    /// The solve with the `nb` values of the right-hand side that `fill` writes.
+    fn solve_with(
+        &self,
+        cuda: &Arc<Cuda>,
+        nb: usize,
+        fill: impl FnOnce(&mut DeviceArray<T>) -> Result<()>,
+        offset: usize,
+        y: &mut Vector<T>,
+    ) -> Result<()> {
         use cudarc::cusolver::sys as cs;
         let len = y.layout().local_size();
         ensure!(
-            b.len() == self.n && offset + len <= self.n,
+            nb == self.n && offset + len <= self.n,
             Incompatible,
-            "a right-hand side of {} and entries {offset}..{} for a matrix of size {}",
-            b.len(),
+            "a right-hand side of {nb} and entries {offset}..{} for a matrix of size {}",
             offset + len,
             self.n
         );
@@ -1468,7 +1624,7 @@ impl<T: Scalar> DevLu<T> {
             );
         };
         let mut rhs = self.rhs.lock().unwrap_or_else(PoisonError::into_inner);
-        rhs.copy_from_host(b)?;
+        fill(&mut rhs)?;
         let m = self.m;
         let op = cs::cublasOperation_t::CUBLAS_OP_N;
         cuda.with_cusolver(|h| {

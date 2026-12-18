@@ -69,6 +69,32 @@ fn products<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
         ah.scale(a);
         ad.scale(a);
     }
+    // Jacobi steps, with and without the first term, as the product and vector operations.
+    for first in [false, true] {
+        let mut outs = Vec::new();
+        for (l, a) in [(&lh, &ah), (&ld, &ad)] {
+            let v = |seed| Vector::<T>::from_vec(l, local_values(l, seed));
+            let (x0, x1, d, rhs) = (v(1.0)?, v(4.0)?, v(6.0)?, v(9.0)?);
+            let step = oxpetsc::JacobiStep {
+                x0: first.then_some((T::from_parts(-0.3, 0.1), &x0)),
+                b: T::from_parts(1.3, 0.0),
+                x1: &x1,
+                c: T::from_parts(0.7, -0.2),
+                d: &d,
+                rhs: &rhs,
+            };
+            let (mut work, mut out) = (Vector::new(l), Vector::new(l));
+            a.jacobi_step(&step, &mut work, &mut out)?;
+            outs.push(out.host_view().to_vec());
+        }
+        if exact {
+            assert_eq!(outs[0], outs[1], "Jacobi step, first term {first}");
+        }
+        for (a, b) in outs[0].iter().zip(&outs[1]) {
+            let err = (*a - *b).abs_sqr().to_f64().sqrt();
+            assert!(err <= tol * (1.0 + a.abs_sqr().to_f64().sqrt()), "{a} {b}");
+        }
+    }
     // Clones share the device copy, also after their values part.
     let mut bd = ad.clone();
     let two = T::from_parts(2.0, 0.0);

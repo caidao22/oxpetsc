@@ -20,6 +20,9 @@ pub(crate) struct CoarseLu<T: Scalar> {
     layout: Arc<Layout>,
     // The number of bordering vectors.
     border: usize,
+    // The whole right-hand side in CUDA memory, for the inverse and the dense LU there.
+    #[cfg(feature = "cuda")]
+    gather: Option<std::sync::Mutex<oxpetsc_vec::DeviceGather<T>>>,
 }
 
 enum Method<T: Scalar> {
@@ -91,16 +94,38 @@ impl<T: Scalar> CoarseLu<T> {
                 DenseLu::new(comm, n, &values).map(Method::DenseLu)
             }
         }))?;
+        let border = border_columns.len();
+        #[cfg(feature = "cuda")]
+        let gather = match &method {
+            _ if layout.space() != MemSpace::Cuda => None,
+            Method::Lu(_) => None,
+            Method::Inverse(_) => Some(oxpetsc_vec::DeviceGather::new(&layout, 0)?),
+            Method::DenseLu(_) => Some(oxpetsc_vec::DeviceGather::new(&layout, border)?),
+        };
         Ok(CoarseLu {
             method,
             layout,
-            border: border_columns.len(),
+            border,
+            #[cfg(feature = "cuda")]
+            gather: gather.map(std::sync::Mutex::new),
         })
     }
 
     /// `x = A^{-1} b`, with `full` as workspace of the global size on more than one process.
     /// Collective.
     pub fn solve(&self, b: &Vector<T>, x: &mut Vector<T>, full: &mut Vec<T>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(gather) = &self.gather {
+            let mut gather = gather
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let whole = gather.gather(b)?;
+            return match &self.method {
+                Method::Inverse(m) => m.apply_device(whole, x),
+                Method::DenseLu(lu) => lu.solve_device(whole, self.layout.start() as usize, x),
+                Method::Lu(_) => unreachable!("the gather serves the device methods"),
+            };
+        }
         let comm = self.layout.comm();
         let host = self.layout.space() == MemSpace::Host;
         match &self.method {

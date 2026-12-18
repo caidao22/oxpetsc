@@ -6,7 +6,7 @@ use super::eig::hessenberg_eigenvalues;
 use crate::ksp::Context;
 use crate::{BlockPc, Jacobi, NullSpace, Pc, gmres};
 use oxpetsc_core::{GlobalIndex, MemSpace, RealScalar, ReduceOp, Result, Scalar, bail};
-use oxpetsc_mat::{CsrMat, NodeBlocks};
+use oxpetsc_mat::{CsrMat, JacobiStep, NodeBlocks};
 use oxpetsc_vec::Vector;
 use std::sync::Arc;
 
@@ -143,6 +143,15 @@ impl<T: Scalar> Chebyshev<T> {
         })
     }
 
+    /// The inverse diagonal, when a step's product and update can go in one
+    /// [`CsrMat::jacobi_step`]: point Jacobi in CUDA memory, without a null space.
+    fn fused(&self) -> Option<&Vector<T>> {
+        match (&self.jacobi, &self.null_space) {
+            (LevelJacobi::Diagonal(d), None) => Some(d),
+            _ => None,
+        }
+    }
+
     /// Jacobi, without the null space.
     fn precondition(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         self.jacobi.apply(x, y)?;
@@ -190,6 +199,16 @@ impl<T: Scalar> Chebyshev<T> {
             if zero {
                 self.precondition(b, k)?;
                 k.scale(T::from_f64(scale));
+            } else if let Some(d) = self.fused() {
+                let step = JacobiStep {
+                    x0: None,
+                    b: T::one(),
+                    x1: km1,
+                    c: T::from_f64(scale),
+                    d,
+                    rhs: b,
+                };
+                a.jacobi_step(&step, r, k)?;
             } else {
                 a.mult(km1, r)?;
                 r.aypx(-T::one(), b)?;
@@ -199,12 +218,27 @@ impl<T: Scalar> Chebyshev<T> {
         }
         for _ in 1..self.sweeps {
             let (km1, k, kp1) = rotate(&mut p, s);
-            a.mult(k, r)?;
-            r.aypx(-T::one(), b)?;
-            self.precondition(r, kp1)?;
             let c_kp1 = 2.0 * mu * c_k - c_km1;
             let omega = omegaprod * c_k / c_kp1;
             let (o, g) = (T::from_f64(omega), T::from_f64(omega * scale));
+            if let Some(d) = self.fused() {
+                let step = JacobiStep {
+                    x0: (!(zero && s == 0)).then_some((T::one() - o, &*km1)),
+                    b: o,
+                    x1: k,
+                    c: g,
+                    d,
+                    rhs: b,
+                };
+                a.jacobi_step(&step, r, kp1)?;
+                c_km1 = c_k;
+                c_k = c_kp1;
+                s += 1;
+                continue;
+            }
+            a.mult(k, r)?;
+            r.aypx(-T::one(), b)?;
+            self.precondition(r, kp1)?;
             if zero && s == 0 {
                 kp1.axpby(o, g, k)?;
             } else {

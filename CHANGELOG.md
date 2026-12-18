@@ -152,6 +152,14 @@ Changes that users see. oxpetsc has not had a release yet.
 - Device products of blocks under 2^20 entries use the row kernel (one launch), and cuSPARSE's
   row partition is made once per block. With GPU-aware MPI, a process without messages no
   longer waits on the stream at each product. ex29's W-cycles take 0.57 of C's time.
+- The coarse solve in CUDA memory gathers its right-hand side there (`DeviceGather`;
+  `DenseRows::apply_device`, `DenseLu::solve_device`) instead of copying it to the host and
+  waiting at every coarse visit. ex29's W-cycles take 0.52 to 0.54 of C's time.
+- `CsrMat::jacobi_step` (`JacobiStep`): a Chebyshev step with point Jacobi, `out = a x0 + b x1
+  + c d (rhs - A x1)`, in one kernel with the row product in CUDA memory (two on several
+  processes), bit for bit as the separate operations; logged as `MatJacobiStep`. Chebyshev
+  smoothers use it, which halves multigrid's launches: ex29's KSPSolve takes 0.69 to 0.72 of
+  C's time with V-cycles and 0.36 to 0.38 with W-cycles.
 
 ### Residuals on GPUs (G3)
 

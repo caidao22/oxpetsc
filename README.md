@@ -107,11 +107,11 @@ this figure from its logs.
   to 1.04.
 - On the GPU, the Krylov solve takes 0.82 to 0.94 of C's time. The total is 1.02 to 1.10, partly
   because oxpetsc starts cuSPARSE and copies the matrix in the first product. With geometric
-  multigrid (ex29), whole runs take 0.49 to 0.60 of C's time, the setup 0.39 to 0.54, and the
-  solve 0.56 to 0.81. Smoothed aggregation against GAMG on ex2: whole runs 0.32 to 0.45, setup
-  0.17 to 0.29, solve 0.64 to 0.69. ex19 with its residual, AD Jacobian, and matrix assembly on
-  the GPU: whole runs 0.26 to 0.54 of C's time, Newton solves 0.27 to 0.44, Jacobians 0.02 to
-  0.07 of C's finite-difference ones.
+  multigrid (ex29), whole runs take 0.46 to 0.59 of C's time, the setup 0.39 to 0.54, and the
+  solve 0.69 to 0.72 with V-cycles and 0.36 to 0.38 with W-cycles. Smoothed aggregation against
+  GAMG on ex2: whole runs 0.31 to 0.45, setup 0.17 to 0.29, solve 0.59 to 0.63. ex19 with its
+  residual, AD Jacobian, and matrix assembly on the GPU: whole runs 0.25 to 0.55 of C's time,
+  Newton solves 0.27 to 0.43, Jacobians 0.02 to 0.07 of C's finite-difference ones.
 - On unstructured meshes (ex12, ex17, ex45), finite element residuals take 0.04 to 0.20 of C's
   time and AD Jacobians 0.08 to 0.54 of C's hand-written ones; explicit steps of the heat
   equation take 0.13 to 0.29. Solves on one process take 0.86 to 1.14.
@@ -249,13 +249,13 @@ flowchart LR
   M2 --> G1["G1 · GPU-ready CPU<br/>fused ops, pointwise residuals"]
   G1 --> G2["G2 · CUDA backend<br/>vectors, cuSPARSE, Jacobi"]
   G2 --> M3["M3 · time integrators<br/>with discrete adjoints"]
-  G2 --> G3["G3 · multigrid, residuals, AD,<br/>assembly (done), CUDA Graphs"]
+  G2 --> G3["G3 · GPU multigrid, residuals,<br/>AD, assembly"]
   M3 --> M4["M4 · direct solvers,<br/>unstructured meshes"]
   M4 --> M5["M5 · multigrid, hypre,<br/>TAO"]
   classDef done fill:#2dd4bf,stroke:#0f766e,color:#0b1020
   classDef next fill:#fbbf24,stroke:#b45309,color:#0b1020
-  class M0,M1,M2,G1,G2,M3,M4 done
-  class G3,M5 next
+  class M0,M1,M2,G1,G2,G3,M3,M4 done
+  class M5 next
 ```
 
 The design, its decisions, and the GPU plan are in [`docs/design.md`](docs/design.md).

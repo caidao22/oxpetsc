@@ -17,7 +17,7 @@ mod product;
 mod transpose;
 
 pub use csr::Csr;
-pub use csr_mat::{CsrMat, InsertMode, MatBuilder};
+pub use csr_mat::{CsrMat, InsertMode, JacobiStep, MatBuilder};
 #[cfg(feature = "cuda")]
 pub use cuda::{DeviceBlock, DeviceRows};
 pub use dense::{DenseLu, DenseRows};

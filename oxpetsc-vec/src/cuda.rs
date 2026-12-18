@@ -499,6 +499,38 @@ impl<T: Copy + Default + 'static> DeviceArray<T> {
         self.cuda.result(r)
     }
 
+    /// Copies `len` entries from device address `src` to entries `at..at + len`, queued on the
+    /// stream.
+    ///
+    /// # Safety
+    ///
+    /// `src` must address `len` entries of `T` in live CUDA memory of this device.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if the copy fails.
+    #[track_caller]
+    pub(crate) unsafe fn copy_in(&mut self, at: usize, src: u64, len: usize) -> Result<()> {
+        assert!(
+            at + len <= self.len,
+            "a copy past the end of a device array"
+        );
+        if len == 0 {
+            return Ok(());
+        }
+        let size = std::mem::size_of::<T>();
+        // SAFETY: the destination lies in this array, the source by the caller's contract.
+        let r = unsafe {
+            cudarc::driver::result::memcpy_dtod_async(
+                self.ptr() + (at * size) as u64,
+                src,
+                len * size,
+                self.cuda.stream().cu_stream(),
+            )
+        };
+        self.cuda.result(r)
+    }
+
     /// Waits for the work queued on the device, so that MPI can read what it wrote.
     ///
     /// # Errors

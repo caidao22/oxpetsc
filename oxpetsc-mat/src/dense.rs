@@ -70,6 +70,34 @@ impl<T: Scalar> DenseRows<T> {
         }
         Ok(())
     }
+
+    /// As [`DenseRows::apply`], with `b` in CUDA memory and `y` there.
+    ///
+    /// # Errors
+    ///
+    /// As [`DenseRows::apply`], and `Incompatible` if `y`'s communicator has no CUDA device.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    pub fn apply_device(
+        &self,
+        b: &oxpetsc_vec::cuda::DeviceArray<T>,
+        y: &mut Vector<T>,
+    ) -> Result<()> {
+        ensure!(
+            b.len() == self.ncols && y.layout().local_size() == self.nrows,
+            Incompatible,
+            "a {} by {} matrix cannot multiply {} values into {}",
+            self.nrows,
+            self.ncols,
+            b.len(),
+            y.layout().local_size()
+        );
+        let Some(cuda) = y.comm().device().cuda().cloned() else {
+            oxpetsc_core::bail!(Incompatible, "the vector's communicator has no CUDA device");
+        };
+        log::add_flops(2.0 * self.values.len() as f64);
+        self.device.apply_device(&cuda, &self.values, b, y)
+    }
 }
 
 /// The LU factors of a dense matrix that every process holds whole, factored in CUDA memory by
@@ -126,6 +154,25 @@ impl<T: Scalar> DenseLu<T> {
             return self.lu.solve(&cuda, b, offset, y);
         }
         oxpetsc_core::bail!(Unsupported, "the dense LU runs in CUDA memory")
+    }
+
+    /// As [`DenseLu::solve`], with `b` in CUDA memory.
+    ///
+    /// # Errors
+    ///
+    /// As [`DenseLu::solve`].
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    pub fn solve_device(
+        &self,
+        b: &oxpetsc_vec::cuda::DeviceArray<T>,
+        offset: usize,
+        y: &mut Vector<T>,
+    ) -> Result<()> {
+        let Some(cuda) = y.comm().device().cuda().cloned() else {
+            oxpetsc_core::bail!(Unsupported, "the dense LU runs in CUDA memory");
+        };
+        self.lu.solve_device(&cuda, b, offset, y)
     }
 }
 

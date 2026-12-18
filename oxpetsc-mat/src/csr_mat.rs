@@ -16,6 +16,24 @@ fn next_state() -> u64 {
     NEXT_STATE.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The vectors and coefficients of [`CsrMat::jacobi_step`]: `out = a x0 + b x1 + c d (rhs - A
+/// x1)`, with `x0 = Some((a, x0))`.
+#[derive(Clone, Copy, Debug)]
+pub struct JacobiStep<'a, T: Scalar> {
+    /// The coefficient and vector of the first term, if any.
+    pub x0: Option<(T, &'a Vector<T>)>,
+    /// The coefficient of `x1`.
+    pub b: T,
+    /// The vector the matrix multiplies.
+    pub x1: &'a Vector<T>,
+    /// The coefficient of the preconditioned residual.
+    pub c: T,
+    /// The Jacobi scaling, such as the inverse diagonal.
+    pub d: &'a Vector<T>,
+    /// The right-hand side.
+    pub rhs: &'a Vector<T>,
+}
+
 /// How [`MatBuilder`] combines entries given more than once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InsertMode {
@@ -558,6 +576,52 @@ impl<T: Scalar> CsrMat<T> {
             .mult_add_groups_unchecked(&b.offd_groups, ghosts.cpu()?, y);
         log::add_flops(flops);
         Ok(())
+    }
+
+    /// One step of a polynomial smoother with Jacobi, as Chebyshev's: `out = a x0 + b x1 + c d
+    /// (rhs - A x1)`, entry by entry, `x0` dropped when `a` is not given. In CUDA memory the
+    /// product and the update take one kernel when the product uses the row kernel; the values
+    /// are those of [`CsrMat::mult`] and the vector operations in turn, bit for bit, and the
+    /// step is logged as `MatJacobiStep`. `work` is workspace of the row layout. Collective.
+    ///
+    /// # Errors
+    ///
+    /// As [`CsrMat::mult`], and `Incompatible` if a vector does not have the row layout.
+    #[track_caller]
+    pub fn jacobi_step(
+        &self,
+        step: &JacobiStep<'_, T>,
+        work: &mut Vector<T>,
+        out: &mut Vector<T>,
+    ) -> Result<()> {
+        self.check_vectors(step.x1, out)?;
+        for v in [step.rhs, step.d, &*work]
+            .into_iter()
+            .chain(step.x0.map(|x| x.1))
+        {
+            ensure!(
+                v.layout().same(&self.rows),
+                Incompatible,
+                "the vectors of a Jacobi step need the matrix's row layout"
+            );
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = self.comm().device().cuda() {
+            let _e = log_event!("MatJacobiStep");
+            let n = self.shape.nrows;
+            let flops = (2 * self.local_nnz()).saturating_sub(n) + 7 * n;
+            let (copy, parts) = self.device_parts();
+            copy.jacobi_step(cuda, parts, step, work, out)?;
+            log::add_flops(flops as f64);
+            return Ok(());
+        }
+        self.mult(step.x1, work)?;
+        work.aypx(-T::one(), step.rhs)?;
+        out.pointwise_mult(step.d, work)?;
+        match step.x0 {
+            Some((a, x0)) => out.axpbypcz(a, step.b, step.c, x0, step.x1),
+            None => out.axpby(step.b, step.c, step.x1),
+        }
     }
 
     /// Copies the values to the device now, in CUDA memory, instead of at the next product.

@@ -16,7 +16,7 @@ mod vector;
 pub use layout::Layout;
 pub use pool::Buffer;
 pub use reduce::{PendingDot, PendingNorm, Reduced, Reductions};
-pub use sf::{Sf, SfBcast};
 #[cfg(feature = "cuda")]
-pub use sf::{SfDeviceBcast, SfDeviceBuffers};
+pub use sf::{DeviceGather, SfDeviceBcast, SfDeviceBuffers};
+pub use sf::{Sf, SfBcast};
 pub use vector::{HostView, HostViewMut, NormType, Vector};

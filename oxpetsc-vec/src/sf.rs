@@ -591,6 +591,90 @@ impl<T: CommData> SfBcast<'_, T> {
     }
 }
 
+/// The whole of a vector on every process in CUDA memory, followed by zeros, as multigrid's
+/// coarse solve needs it. The values stay on the device: on one process a copy, on several a
+/// star forest from the other processes' entries.
+#[cfg(feature = "cuda")]
+#[derive(Debug)]
+pub struct DeviceGather<T: Scalar> {
+    layout: Arc<Layout>,
+    // The other processes' entries, in order; none on one process.
+    sf: Option<Sf>,
+    leaves: DeviceArray<T>,
+    buffers: SfDeviceBuffers<T>,
+    whole: DeviceArray<T>,
+}
+
+#[cfg(feature = "cuda")]
+impl<T: Scalar> DeviceGather<T> {
+    /// Gathers vectors of `layout`, followed by `zeros` zeros. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if the layout's communicator has no CUDA device.
+    /// - `Unsupported` if `T` cannot live in CUDA memory.
+    /// - `Comm` if the communication library fails.
+    #[track_caller]
+    pub fn new(layout: &Arc<Layout>, zeros: usize) -> Result<Self> {
+        let Some(cuda) = layout.comm().device().cuda() else {
+            oxpetsc_core::bail!(Incompatible, "a device gather needs a CUDA device");
+        };
+        let n = layout.global_size();
+        let sf = if layout.comm().size() == 1 {
+            None
+        } else {
+            let others: Vec<GlobalIndex> = (0..layout.start()).chain(layout.end()..n).collect();
+            Some(Sf::from_global_indices(layout, &others)?)
+        };
+        Ok(DeviceGather {
+            layout: layout.clone(),
+            leaves: DeviceArray::zeros(cuda, sf.as_ref().map_or(0, Sf::nleaves))?,
+            sf,
+            buffers: SfDeviceBuffers::default(),
+            whole: DeviceArray::zeros(cuda, n as usize + zeros)?,
+        })
+    }
+
+    /// The whole of `v`, followed by the zeros. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `v` has another layout.
+    /// - `Unsupported` if `v` is not in CUDA memory.
+    /// - `Comm` if the communication library fails, and `Device` if a copy fails.
+    #[track_caller]
+    pub fn gather(&mut self, v: &Vector<T>) -> Result<&DeviceArray<T>> {
+        ensure!(
+            v.layout().same(&self.layout),
+            Incompatible,
+            "the vector does not have the gather's layout"
+        );
+        let Some(src) = v.device_ptr() else {
+            oxpetsc_core::bail!(Unsupported, "a device gather needs a vector in CUDA memory");
+        };
+        let (start, end) = (self.layout.start() as usize, self.layout.end() as usize);
+        let pending = match &self.sf {
+            Some(sf) => Some(sf.bcast_device_begin(v, &mut self.buffers)?),
+            None => None,
+        };
+        // SAFETY: v holds its end - start local entries at src, in CUDA memory of this device.
+        unsafe { self.whole.copy_in(start, src, end - start)? };
+        if let Some(pending) = pending {
+            pending.end(&mut self.leaves)?;
+            let n = self.layout.global_size() as usize;
+            let size = size_of::<T>() as u64;
+            // SAFETY: the leaves hold the start entries before this process's and the n - end
+            // after them.
+            unsafe {
+                self.whole.copy_in(0, self.leaves.ptr(), start)?;
+                self.whole
+                    .copy_in(end, self.leaves.ptr() + start as u64 * size, n - end)?;
+            }
+        }
+        Ok(&self.whole)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
