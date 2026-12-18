@@ -13,7 +13,10 @@
 //! Smoothed aggregation (`-pc_type sa`, [`Mg::set_aggregation`]) builds the interpolations from
 //! the matrix instead, fitting a near-null space such as the rigid-body modes of elasticity, and
 //! needs no settings of its own: the strength threshold, the number of levels, and the processes
-//! that hold coarse levels are chosen as it goes. `-mg_view` prints the levels.
+//! that hold coarse levels are chosen as it goes. When the hierarchy chooses the number of
+//! levels and its coarsest Galerkin operator still has more than 1000 rows, smoothed
+//! aggregation continues below it (`-mg_aggregate_coarse`), so a P2 discretization coarsens to
+//! P1 by degree and then by aggregation; `-mg_levels` gives exactly that many levels. `-mg_view` prints the levels.
 
 mod aggregation;
 mod chebyshev;
@@ -23,7 +26,9 @@ mod eig;
 use crate::{NullSpace, Pc};
 use chebyshev::Chebyshev;
 use coarse::CoarseLu;
-use oxpetsc_core::{MemSpace, Prefixed, Result, Scalar, bail, ensure, log_event, option_choices};
+use oxpetsc_core::{
+    GlobalIndex, MemSpace, Prefixed, Result, Scalar, bail, ensure, log_event, option_choices,
+};
 use oxpetsc_mat::{CsrMat, GaussSeidel, Product};
 use oxpetsc_vec::{Layout, Vector};
 use std::sync::{Arc, Mutex};
@@ -117,6 +122,10 @@ pub struct Config {
     pub chebyshev_range: (f64, f64),
     /// GMRES iterations that estimate the largest eigenvalue.
     pub estimate_steps: u32,
+    /// Below the coarsest level of the hierarchy, while it has more than 1000 rows, build
+    /// more levels by smoothed aggregation, as on a mesh whose finest grid is the only one.
+    /// Needs Galerkin coarse operators, and applies only when `levels` is not set.
+    pub aggregate_coarse: bool,
     /// Print each level's rows and nonzeros and the operator complexity after setup.
     pub view: bool,
 }
@@ -134,6 +143,7 @@ impl Default for Config {
             coarse_solver: None,
             chebyshev_range: (0.1, 1.1),
             estimate_steps: 10,
+            aggregate_coarse: true,
             view: false,
         }
     }
@@ -174,6 +184,8 @@ impl Config {
         self.chebyshev_range.1 = o.read("chebyshev_max", self.chebyshev_range.1, high)?;
         let steps = "GMRES iterations that estimate the largest eigenvalue";
         self.estimate_steps = o.read("estimate_steps", self.estimate_steps, steps)?;
+        let below = "continue below the coarsest level by smoothed aggregation";
+        self.aggregate_coarse = o.read("aggregate_coarse", self.aggregate_coarse, below)?;
         let view = "print the levels and the operator complexity after setup";
         self.view = o.read("view", self.view, view)?;
         self.check()?;
@@ -244,6 +256,17 @@ enum Source<T: Scalar> {
 struct Aggregated<T: Scalar> {
     key: Option<(Arc<Layout>, u64, u64, usize, usize)>,
     // The null space on the coarsest level.
+    null: Vec<Vector<T>>,
+}
+
+/// Levels that smoothed aggregation built below the hierarchy's coarsest, from its operator:
+/// what they were built from, the transfers and Galerkin products, coarsest first, and the null
+/// space on the coarsest.
+struct Below<T: Scalar> {
+    key: (Arc<Layout>, u64, u64, usize, usize),
+    #[allow(clippy::type_complexity)]
+    transfers: Vec<(Arc<CsrMat<T>>, Arc<CsrMat<T>>)>,
+    products: Vec<(Product<T>, Product<T>)>,
     null: Vec<Vector<T>>,
 }
 
@@ -326,6 +349,8 @@ pub struct Mg<T: Scalar> {
     null_space: Option<Arc<NullSpace<T>>>,
     // The near-null space of smoothed aggregation.
     near_null: Option<Arc<NullSpace<T>>>,
+    // Smoothed aggregation below the hierarchy (`Config::aggregate_coarse`).
+    below: Option<Below<T>>,
     state: Option<State<T>>,
 }
 
@@ -342,6 +367,7 @@ impl<T: Scalar> Mg<T> {
             products: Vec::new(),
             null_space: None,
             near_null: None,
+            below: None,
             state: None,
         }
     }
@@ -401,6 +427,17 @@ impl<T: Scalar> Mg<T> {
             (Source::Matrices(m), None) => m.len() + 1,
             (Source::None, None) => 1,
         }
+    }
+
+    /// The rows of each level the cycle visits, finest first, levels built by smoothed
+    /// aggregation below the hierarchy included; empty before setup.
+    pub fn level_rows(&self) -> Vec<GlobalIndex> {
+        let Some(s) = &self.state else {
+            return Vec::new();
+        };
+        let coarsest = s.levels.first().map_or(&s.layout, |l| l.p.cols());
+        let above = s.levels.iter().rev().map(|l| l.a.rows().global_size());
+        above.chain([coarsest.global_size()]).collect()
     }
 
     /// Moves the state `x` to each level below the finest, coarsest first, into `states`, as
@@ -642,6 +679,24 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                 }
             }
         }
+        // Smoothed aggregation may continue below the hierarchy's coarsest level, fitting the
+        // near-null space moved there.
+        let may_extend = config.aggregate_coarse
+            && config.levels.is_none()
+            && config.coarse_operators == CoarseOperators::Galerkin
+            && !matches!(self.source, Source::Aggregation(_));
+        let mut near_moved: Vec<Vector<T>> = Vec::new();
+        if let Some(near) = self
+            .near_null
+            .clone()
+            .filter(|_| may_extend && self.levels() > 1)
+        {
+            let mut states = Vec::new();
+            for v in near.vectors() {
+                self.restrict_state(v, &mut states)?;
+                near_moved.extend(states.drain(..1));
+            }
+        }
         let border = sa_border.or_else(|| {
             self.null_space.as_ref().map(|ns| {
                 let coarsest = moved
@@ -709,6 +764,90 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                 ops
             }
         };
+        let mut all = transfers.clone();
+        let mut emax: Vec<Option<f64>> =
+            (0..all.len()).map(|k| fresh_emax.get(k).copied()).collect();
+        let (mut ops, mut border) = (ops, border);
+        if may_extend && ops[0].rows().global_size() > aggregation::COARSE_ROWS {
+            let a = ops[0].clone();
+            let address =
+                |n: &Option<Arc<NullSpace<T>>>| n.as_ref().map_or(0, |n| Arc::as_ptr(n) as usize);
+            let key = (
+                a.rows().clone(),
+                a.pattern_ids().0,
+                a.pattern_ids().1,
+                address(&self.null_space),
+                address(&self.near_null),
+            );
+            let same = self.below.as_ref().is_some_and(|b| {
+                Arc::ptr_eq(&b.key.0, &key.0)
+                    && (b.key.1, b.key.2, b.key.3, b.key.4) == (key.1, key.2, key.3, key.4)
+            });
+            let below_emax = if same {
+                // New values on the same pattern: recompute the Galerkin products' values.
+                let b = self.below.as_mut().expect("checked above");
+                for k in (0..b.products.len()).rev() {
+                    let (lower, upper) = b.products.split_at_mut(k + 1);
+                    let fine = upper.first().map_or(&a, |(_, rap)| rap.matrix());
+                    let (ap, rap) = &mut lower[k];
+                    ap.update(fine, &b.transfers[k].0)?;
+                    rap.update(&b.transfers[k].1, ap.matrix())?;
+                }
+                vec![None; b.transfers.len()]
+            } else {
+                let on_coarsest = |ns: &Arc<NullSpace<T>>, moved: &[Vector<T>], constant| {
+                    if all.is_empty() {
+                        Ok(ns.clone())
+                    } else {
+                        NullSpace::new(a.rows(), constant, moved.to_vec()).map(Arc::new)
+                    }
+                };
+                let null = match &self.null_space {
+                    Some(ns) => Some(on_coarsest(
+                        ns,
+                        moved.first().map_or(&[][..], |m| &m[..]),
+                        ns.has_constant(),
+                    )?),
+                    None => None,
+                };
+                let near = match &self.near_null {
+                    Some(ns) => Some(on_coarsest(ns, &near_moved, ns.has_constant())?),
+                    None => None,
+                };
+                let built = aggregation::build(
+                    &a,
+                    null.as_deref(),
+                    near.as_deref(),
+                    usize::MAX,
+                    config.point_blocks,
+                )?;
+                let transfers = built
+                    .interpolations
+                    .into_iter()
+                    .map(|(p, r)| (Arc::new(p), Arc::new(r)))
+                    .collect();
+                self.below = Some(Below {
+                    key,
+                    transfers,
+                    products: built.products,
+                    null: built.null,
+                });
+                built.emax.into_iter().map(Some).collect()
+            };
+            let b = self.below.as_ref().expect("set above");
+            if !b.transfers.is_empty() {
+                let below_ops = b.products.iter().map(|(_, rap)| rap.matrix().clone());
+                ops = below_ops.chain(ops).collect();
+                all = b.transfers.iter().cloned().chain(all).collect();
+                emax = below_emax.into_iter().chain(emax).collect();
+                if self.null_space.is_some() {
+                    border = Some((false, b.null.clone()));
+                }
+            }
+        } else {
+            self.below = None;
+        }
+        let transfers = &all;
         let mut ops = ops.into_iter();
         let coarse_op = ops.next().expect("at least one level");
         let coarse = CoarseLu::new(&coarse_op, border.as_ref(), config.coarse_solver)?;
@@ -746,7 +885,7 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                     range,
                     config.estimate_steps as usize,
                     space,
-                    fresh_emax.get(k).copied(),
+                    emax[k],
                     config.point_blocks,
                 )?),
                 Smoother::GaussSeidel => {

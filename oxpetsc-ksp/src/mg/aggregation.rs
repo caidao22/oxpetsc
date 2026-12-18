@@ -22,7 +22,7 @@ use oxpetsc_vec::{Layout, NormType, Sf, Vector};
 use std::sync::Arc;
 
 /// Levels with at most this many rows are solved directly.
-const COARSE_ROWS: GlobalIndex = 1000;
+pub(crate) const COARSE_ROWS: GlobalIndex = 1000;
 /// Coarse levels keep at least this many rows on each process that has rows.
 const ROWS_PER_PROCESS: GlobalIndex = 1000;
 /// The strength threshold on the finest level, halved on each coarser one (Vanek, Mandel, and

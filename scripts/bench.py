@@ -148,6 +148,9 @@ EXAMPLES = {
         "events": ["SNESSolve", "SNESFunctionEval", "SNESJacobianEval", "KSPSolve", "PCSetUp"],
         "configs": [("cg+jacobi", "-ksp_type cg -pc_type jacobi -ksp_rtol 1e-8"),
                     ("cg+sa", "-ksp_type cg -pc_type sa -ksp_rtol 1e-8",
+                     "-ksp_type cg -pc_type gamg -ksp_rtol 1e-8"),
+                    # p-multigrid (P2 only): P1, then smoothed aggregation.
+                    ("cg+pmg", "-ksp_type cg -pc_type mg -ksp_rtol 1e-8",
                      "-ksp_type cg -pc_type gamg -ksp_rtol 1e-8")],
         "grids": "petscspace_degree",
         "iterations": r"iterations (\d+)",
@@ -158,6 +161,8 @@ EXAMPLES = {
              f"-ksp_type cg -ksp_rtol 1e-8 {HYPRE_DEFAULTS}"),
             ("sa/amg", "-ksp_type cg -pc_type sa -ksp_rtol 1e-8",
              f"-ksp_type cg -ksp_rtol 1e-8 {HYPRE_DEFAULTS}"),
+            ("pmg/amg", "-ksp_type cg -pc_type mg -ksp_rtol 1e-8",
+             f"-ksp_type cg -ksp_rtol 1e-8 {HYPRE_DEFAULTS}"),
         ],
         "hypre_grids": "petscspace_degree",
     },
@@ -167,6 +172,8 @@ EXAMPLES = {
         "events": ["SNESSolve", "SNESFunctionEval", "SNESJacobianEval", "KSPSolve", "PCSetUp"],
         "configs": [("elas+cg", "-sol_type elas_quad -ksp_type cg -pc_type jacobi -ksp_rtol 1e-8"),
                     ("elas+sa", "-sol_type elas_quad -ksp_type cg -pc_type sa -ksp_rtol 1e-8",
+                     "-sol_type elas_quad -ksp_type cg -pc_type gamg -ksp_rtol 1e-8"),
+                    ("elas+pmg", "-sol_type elas_quad -ksp_type cg -pc_type mg -ksp_rtol 1e-8",
                      "-sol_type elas_quad -ksp_type cg -pc_type gamg -ksp_rtol 1e-8")],
         "grids": "displacement_petscspace_degree",
         "iterations": r"iterations (\d+)",
@@ -177,6 +184,8 @@ EXAMPLES = {
              "-boomeramg_components {dim}",
              f"-sol_type elas_quad -ksp_type cg -ksp_rtol 1e-8 {HYPRE_DEFAULTS}"),
             ("elas+sa/amg", "-sol_type elas_quad -ksp_type cg -pc_type sa -ksp_rtol 1e-8",
+             f"-sol_type elas_quad -ksp_type cg -ksp_rtol 1e-8 {HYPRE_DEFAULTS}"),
+            ("elas+pmg/amg", "-sol_type elas_quad -ksp_type cg -pc_type mg -ksp_rtol 1e-8",
              f"-sol_type elas_quad -ksp_type cg -ksp_rtol 1e-8 {HYPRE_DEFAULTS}"),
         ],
         "hypre_grids": "displacement_petscspace_degree",
@@ -201,8 +210,9 @@ EXAMPLES = {
 MESHES = [("square", "square.geo", "-2", "0.01"), ("cube", "cube.geo", "-3", "0.06")]
 
 
-def fe_grids(root, degree_option, explicit):
-    """The meshes as grids, generated on first use; P2 has no lumped mass."""
+def fe_grids(root, degree_option, opts):
+    """The meshes as grids, generated on first use; P2 has no lumped mass, and p-multigrid
+    needs P2."""
     out = os.path.join(root, "target/petsc-bench/meshes")
     os.makedirs(out, exist_ok=True)
     grids = []
@@ -213,7 +223,7 @@ def fe_grids(root, degree_option, explicit):
                             os.path.join(root, "oxpetsc-dm/meshes", geo), "-clscale", scale,
                             "-format", "msh41", "-bin", "-o", path],
                            check=True, capture_output=True)
-        for k in [1] if explicit else [1, 2]:
+        for k in [1] if "-explicit" in opts else [2] if "-pc_type mg" in opts else [1, 2]:
             grids.append((f"{name} P{k}", f"-dm_plex_filename {path} -{degree_option} {k}",
                           dim[1:]))
     return grids
@@ -326,7 +336,7 @@ def main():
           "  ".join(f"{c:>17}" for c in cols))
     print(f"{'':>30}" + "  ".join(f"{'C / ox / ox:C':>17}" for _ in cols))
     cases = [(g, c) for g in grids for c in configs] if isinstance(grids, list) else [
-        (g, c) for c in configs for g in fe_grids(root, grids, "-explicit" in c[1])]
+        (g, c) for c in configs for g in fe_grids(root, grids, c[1])]
     for np in PROCS:
         for (grid, grid_opts, *dim), (config, opts, *c_only) in cases:
                 opts = opts.replace("{dim}", dim[0] if dim else "")

@@ -66,4 +66,5 @@ Multigrid (MG):
 | `-mg_chebyshev_min` | `real` | `0.1` | lower end of the Chebyshev interval, relative to the largest eigenvalue |
 | `-mg_chebyshev_max` | `real` | `1.1` | upper end of the Chebyshev interval, relative to the largest eigenvalue |
 | `-mg_estimate_steps` | `int` | `10` | GMRES iterations that estimate the largest eigenvalue |
+| `-mg_aggregate_coarse` | `bool` | `true` | continue below the coarsest level by smoothed aggregation |
 | `-mg_view` | `bool` | `false` | print the levels and the operator complexity after setup |

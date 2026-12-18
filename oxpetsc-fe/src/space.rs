@@ -724,6 +724,11 @@ impl<'m> Space<'m> {
         self.sf.bcast(u, &mut local[n..])
     }
 
+    /// The star forest from owned free values to the ghost free values.
+    pub(crate) fn sf(&self) -> &Arc<Sf> {
+        &self.sf
+    }
+
     /// The global numbers of the ghost free values, in slot order.
     pub(crate) fn ghosts(&self) -> &[GlobalIndex] {
         &self.ghosts

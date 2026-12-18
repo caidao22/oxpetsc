@@ -11,6 +11,7 @@
 
 mod cell;
 mod element;
+mod levels;
 mod model;
 mod ode;
 mod quadrature;

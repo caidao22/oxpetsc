@@ -1,7 +1,7 @@
 //! Checks finite elements on a distributed mesh: AD Jacobians against AD products and colored
 //! finite differences, and a solve, with constraints on the whole boundary or on some components
-//! and boundary terms; and time steps with their gradients, Hessian products, and tangents,
-//! with the gradients against central differences. Prints norms that must not depend on the
+//! and boundary terms; p-multigrid on P2; and time steps with their gradients, Hessian products,
+//! and tangents, with the gradients against central differences. Prints norms that must not depend on the
 //! number of processes. Run it with any number of processes.
 
 use oxpetsc::{
@@ -97,6 +97,40 @@ fn check<const C: usize, const D: usize>(
         ja.norm(NormType::Two)?,
         u.norm(NormType::Two)?,
     ])
+}
+
+/// p-multigrid on P2 with three components: P1 below, then smoothed aggregation once P1 has
+/// more than 1000 rows. Returns the solution's norm, after checking it against the default solver's
+/// and the levels and iterations. The coarsest level's LU needs faer.
+#[cfg(feature = "faer")]
+fn mg_check(mesh: &Mesh, reference: &[f64; 3]) -> Result<f64> {
+    let space = SpaceBuilder::new(mesh)
+        .degree(2)
+        .components(3)
+        .dirichlet_boundary()
+        .build()?;
+    let mut p: FeResidual<f64, _, 3, 2> = FeResidual::new(&space, &Nonlinear)?;
+    let mut u = space.global_vector();
+    space.interpolate(|x| vec![0.5 + 0.3 * x[0]; 3], &mut u)?;
+    let options = Options::new();
+    options.parse_str("-ksp_type gmres -ksp_rtol 1e-10 -pc_type mg");
+    let mut snes = Snes::new(mesh.comm());
+    snes.set_from_options(&options)?;
+    snes.set_tolerances(1e-12, 1e-10, 1e-12)?;
+    let info = snes.solve(&mut p, &mut u)?;
+    assert!(info.reason.converged(), "{info:?}");
+    let rows = snes.ksp().mg().expect("multigrid").level_rows();
+    assert!(rows.len() >= 3 && rows[1] > 1000, "levels {rows:?}");
+    assert!(
+        info.linear_iterations <= 12 * info.iterations,
+        "{info:?} on levels {rows:?}"
+    );
+    let norm = u.norm(NormType::Two)?;
+    assert!(
+        (norm - reference[2]).abs() <= 1e-9 * norm,
+        "{norm} against {reference:?}"
+    );
+    Ok(norm)
 }
 
 /// A Brusselator with diffusion, `p = [a, b]`: nonlinear mass, diffusion, reaction, boundary
@@ -265,6 +299,11 @@ fn main() -> Result<()> {
         norms.extend(check::<3, 3>(&cube, degree, false)?);
         norms.extend(check::<2, 2>(&sides, degree, true)?);
     }
+    let fine = Mesh::read_gmsh(world, format!("{dir}/square-fine.msh"))?.distribute()?;
+    let reference = check::<3, 2>(&fine, 2, false)?;
+    norms.extend(reference);
+    #[cfg(feature = "faer")]
+    norms.push(mg_check(&fine, &reference)?);
     norms.extend(ts_check(&sides)?);
     if world.rank() == 0 {
         let norms: Vec<String> = norms.iter().map(|n| format!("{n:.15e}")).collect();

@@ -166,3 +166,9 @@ selects the launcher.
   0.27 to 0.82, solves 0.37 to 1.93 (BoomerAMG takes fewer iterations on Poisson). Our
   BoomerAMG takes 0.96 to 1.12 of PCHYPRE's time on ex12 and ex17. Galerkin products are kept
   across setups (`Product`): later setups recompute values only.
+- p-multigrid is done (decision 21): with `-pc_type mg`, P2 problems (SNES and FE stage solves
+  in TS) coarsen to P1 (`DegreeLevels` in oxpetsc-fe), then smoothed aggregation continues
+  below any hierarchy whose coarsest level has more than 1000 rows, unless `-mg_levels` is set
+  (`-mg_aggregate_coarse`). On ex12 and ex17 P2: 12 to 14 iterations against GAMG's 20 to 24;
+  setup 0.07 to 0.44 of GAMG's time, solves 0.30 to 0.67, totals 0.15 to 0.46; against
+  PCHYPRE, setup 0.10 to 0.33, solves 0.42 to 1.45 (1.05 to 1.45 on ex12's square only).

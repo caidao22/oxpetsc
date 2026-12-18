@@ -20,7 +20,7 @@ configuration.
 > [!NOTE]
 > oxpetsc is young research software. It covers linear and nonlinear solvers and time
 > integrators with discrete adjoints on structured grids and on unstructured meshes with finite
-> elements, with geometric multigrid and smoothed aggregation; the API will change.
+> elements, with geometric multigrid, p-multigrid, and smoothed aggregation; the API will change.
 
 ## What you get over C PETSc
 
@@ -123,6 +123,10 @@ this figure from its logs.
   ex12 and ex17 (1, 2, and 4 processes), it sets up in 0.25 to 0.94 of GAMG's time and solves
   in 0.44 to 1.19. Against hypre's BoomerAMG it sets up in 0.27 to 0.82 and solves in 0.37
   to 1.93 (BoomerAMG takes fewer iterations on Poisson problems).
+- p-multigrid (`-pc_type mg` on P2 elements: P1 below, then smoothed aggregation) takes 12 to 14
+  iterations against GAMG's 20 to 24 on ex12 and ex17. It sets up in 0.07 to 0.44 of GAMG's
+  time and solves in 0.30 to 0.67; against hypre's BoomerAMG it sets up in 0.10 to 0.33 and
+  solves in 0.42 to 1.45. Whole runs take 0.15 to 0.46 of C's time.
 - Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. Matrix products have no
   inodes, so elasticity solves take up to 1.12 times C's time. On the CPU, VecNorm and
   VecMDot are up to 1.3 times slower than OpenBLAS.
@@ -288,7 +292,7 @@ shift with unrelated code changes. A program that uses oxpetsc can set the same 
 | `oxpetsc-build` | compiles pointwise functions for GPUs from a build script |
 | `oxpetsc-vec` | layouts, distributed vectors, star forests, CUDA vectors |
 | `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
-| `oxpetsc-ksp` | Krylov solvers, preconditioners, sparse direct solvers through faer, geometric multigrid, smoothed aggregation, hypre's BoomerAMG |
+| `oxpetsc-ksp` | Krylov solvers, preconditioners, sparse direct solvers through faer, geometric multigrid, p-multigrid, smoothed aggregation, hypre's BoomerAMG |
 | `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation, unstructured meshes from Gmsh and their distribution |
 | `oxpetsc-snes` | Newton's method and line searches, the `NonlinearProblem` trait |
 | `oxpetsc-ts` | time integrators, models, discrete adjoints, checkpoints |

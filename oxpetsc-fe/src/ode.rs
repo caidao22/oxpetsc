@@ -1685,6 +1685,11 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> Nonlin
         self.ode.space.near_null_space().ok()
     }
 
+    fn hierarchy(&self) -> Option<Arc<dyn oxpetsc_ksp::mg::Hierarchy<T>>> {
+        crate::levels::DegreeLevels::<T>::new(self.ode.space)
+            .map(|h| Arc::new(h) as Arc<dyn oxpetsc_ksp::mg::Hierarchy<T>>)
+    }
+
     fn residual(&self, x: &Vector<T>, f: &mut Vector<T>) -> Result<()> {
         let xl = self.ode.ghost(x)?;
         let v = stage_rate(self.shift, &xl, &self.z);

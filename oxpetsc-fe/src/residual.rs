@@ -409,6 +409,12 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
         self.space.near_null_space().ok()
     }
 
+    /// For P2, the P1 space below it (p-multigrid); smoothed aggregation continues below P1.
+    fn hierarchy(&self) -> Option<Arc<dyn oxpetsc_ksp::mg::Hierarchy<T>>> {
+        crate::levels::DegreeLevels::<T>::new(self.space)
+            .map(|h| Arc::new(h) as Arc<dyn oxpetsc_ksp::mg::Hierarchy<T>>)
+    }
+
     fn product(&self, u: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         let _e = log_event!("MatMultAD");
         let mut local = self.local.borrow_mut();

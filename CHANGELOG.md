@@ -64,6 +64,11 @@ Changes that users see. oxpetsc has not had a release yet.
   `Pc::set_near_null_space`), with no settings to tune. `GridResidual` gives the constants of
   each component and FE problems the rigid-body modes (`Space::near_null_space`). Coarse levels
   move to fewer processes when small. `-mg_view` prints the levels and operator complexity.
+- p-multigrid: with `-pc_type mg`, P2 finite element problems (SNES and TS stage solves)
+  coarsen to P1 on the same mesh, then by smoothed aggregation. Aggregation continues below
+  any hierarchy whose coarsest level has more than 1000 rows (`-mg_aggregate_coarse`, on by
+  default) unless `-mg_levels` is set, so P1 problems get it too. `Mg::level_rows` gives
+  the sizes of the levels built.
 - `Sf::bcast_blocks` and `Sf::reduce_blocks` move several values per root and combine leaves
   into roots.
 - Point-block smoothing by default (`-mg_point_blocks`): multigrid's Jacobi and Gauss-Seidel

@@ -193,7 +193,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
 | M3 | time integrators with discrete adjoints (decision 10); models for SNES and TS (decision 11) | `ex20adj`, then `ex5adj`, match C PETSc's gradients |
 | M4 | sparse direct solvers through faer (done); unstructured simplicial meshes from Gmsh, P1 and P2 Lagrange, models at quadrature points (decision 12) | `-pc_type lu` and `cholesky` match C PETSc; SNES ex12, ex17, and TS ex45 match C PETSc on DMPlex |
-| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid, null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); the rest to be planned |
+| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid (done, decision 21), null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
 | G3 | step 3 of section 15: multigrid in CUDA memory (decision 19), GPU-aware MPI, residuals, AD Jacobians and products on the device (decision 20; done); assembly on the device (done); fused smoother steps (done; CUDA Graphs not done) | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device (done) |
@@ -621,6 +621,17 @@ G1 and G2 come before M3.
   is the same to the bit. Multigrid keeps its Galerkin products across setups, as PETSc's
   `MAT_REUSE_MATRIX` does: the values-only product takes 0.33 to 0.53 of the time of a full
   one (ex19, ex17), and SA's second setup on ex17's P2 cube 8.6 seconds instead of 17.6.
+- p-multigrid (decision 21, `-pc_type mg` on P2): P2, then P1, then smoothed aggregation from
+  the Galerkin P1 operator, 4 to 5 levels with operator complexity 1.06 to 1.21. On ex12 and
+  ex17 P2 (`scripts/bench.py ex12|ex17`, `CONFIGS=cg+pmg|elas+pmg`, `arch-leapfrog-cuda-opt`,
+  CG to 1e-8, 1, 2, and 4 processes) it takes 12 to 14 iterations against GAMG's 20 to 24;
+  setup takes 0.07 to 0.44 of GAMG's time, solves 0.30 to 0.67, and whole runs 0.15 to 0.46.
+  Against our SA on the same problems, setup takes 0.22 to 0.53 and solves 0.37 to 0.77.
+  Against PCHYPRE (`HYPRE=1`, `pmg/amg`), BoomerAMG takes 8 to 14 iterations against 12 to 14;
+  setup takes 0.10 to 0.33 of C's time; solves 0.42 to 0.80, except ex12's square, where
+  BoomerAMG's 8 iterations make p-multigrid 1.05 to 1.45; whole runs 0.16 to 0.36. The solution
+  matches the default solver's on 1 to 4 processes (fe-check). In TS stage solves, ex45's P2
+  heat equation takes 10 CG iterations per step instead of 1205 with Jacobi.
 
 ## 14. Decisions
 
@@ -747,8 +758,8 @@ G1 and G2 come before M3.
     named for the function they give, `GridResidual` and `FeResidual`, not as kinds of problem.
 14. **Decided: native multigrid, with hypre's BoomerAMG beside it** (2026-12-13). The scalable
     preconditioner has four parts: a native multigrid framework (levels, smoothers, coarse
-    solves, and cycles, as PCMG); native geometric multigrid on `Da` and matrix-free
-    p-multigrid on finite element spaces; a native smoothed-aggregation AMG for vector problems
+    solves, and cycles, as PCMG); native geometric multigrid on `Da` and
+    p-multigrid on finite element spaces (decision 21); a native smoothed-aggregation AMG for vector problems
     such as elasticity, with near-null spaces taken from the space (GAMG's role, designed for
     oxpetsc rather than ported); and hypre's BoomerAMG (feature `hypre`), the scalar AMG and a
     coarse solver for the others. BoomerAMG came first. It links the user's hypre from
@@ -860,6 +871,20 @@ G1 and G2 come before M3.
     keeps each thread's stencil box in local memory for boxes of widths 1 and 2, in scratch
     memory otherwise: with 20 lanes as on the host and the boxes in scratch memory, the
     Jacobian took 1.8 to 2.1 times as long on ex19.
+21. **Decided: p-multigrid by degree, smoothed aggregation below** (2026-12-17). A P2 space
+    gives multigrid a two-level `Hierarchy`, P1 on the same mesh below it
+    (`FeResidual::hierarchy`, and FE stage solves in TS): P1 interpolates onto P2 exactly,
+    edge midpoints taking the mean of their ends, and injection takes the vertex values. When
+    the coarsest Galerkin operator of any hierarchy still has more than 1000 rows, smoothed
+    aggregation (decision 17) continues below it from that operator, with the near-null space
+    moved down by injection (`-mg_aggregate_coarse`, on by default), unless the number of
+    levels is set (`-mg_levels`), which then means exactly that many, as in PCMG. One preconditioner, `-pc_type mg`, covers P1 (aggregation
+    only) and P2 (degree, then aggregation). Matrices are assembled, not matrix-free as
+    decision 14 planned: the AD Jacobian assembles P2 anyway, and Galerkin P1 needs no
+    rediscretization; matrix-free smoothing waits for higher degrees. C PETSc has no
+    comparable option path, so GAMG and PCHYPRE on the same P2 problems are the references.
+    The alternatives were a degree hierarchy ending in LU on P1 (too large on fine meshes),
+    BoomerAMG below P1 (needs the `hypre` feature), and a separate `-pc_type pmg`.
 
 ## 15. GPUs
 
