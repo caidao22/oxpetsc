@@ -251,7 +251,7 @@ flowchart LR
   G2 --> M3["M3 · time integrators<br/>with discrete adjoints"]
   G2 --> G3["G3 · GPU multigrid, residuals,<br/>AD, assembly"]
   M3 --> M4["M4 · direct solvers,<br/>unstructured meshes"]
-  M4 --> M5["M5 · multigrid, hypre,<br/>TAO"]
+  M4 --> M5["M5 · multigrid, hypre,<br/>more cells, finite volumes"]
   classDef done fill:#2dd4bf,stroke:#0f766e,color:#0b1020
   classDef next fill:#fbbf24,stroke:#b45309,color:#0b1020
   class M0,M1,M2,G1,G2,G3,M3,M4 done

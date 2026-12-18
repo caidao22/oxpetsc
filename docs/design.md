@@ -20,6 +20,8 @@ Non-goals:
 - Compatibility with the C API, the C ABI, or the private headers.
 - Bit-for-bit agreement with C PETSc. Results agree within tolerances.
 - Fortran support. A C or Python layer can be added later on top of the Rust API.
+- Optimization solvers (PETSc's TAO), left out on 2026-12-17. Adjoints and Hessian products
+  (M3) give what an outside optimizer needs.
 
 ## 2. Principles
 
@@ -46,7 +48,6 @@ The crates follow PETSc's package layers. A crate depends only on the crates bel
 | `oxpetsc-dm` | `dm` | structured grids and unstructured meshes |
 | `oxpetsc-ts` | `ts` | time integrators and adjoints |
 | `oxpetsc-fe` | `dt`, `PetscFE` | finite element spaces, quadrature, and the cell loop |
-| `oxpetsc-tao` | `tao` | optimization |
 | `oxpetsc` | | re-exports all of the above |
 
 ## 4. Numeric types
@@ -192,7 +193,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
 | M3 | time integrators with discrete adjoints (decision 10); models for SNES and TS (decision 11) | `ex20adj`, then `ex5adj`, match C PETSc's gradients |
 | M4 | sparse direct solvers through faer (done); unstructured simplicial meshes from Gmsh, P1 and P2 Lagrange, models at quadrature points (decision 12) | `-pc_type lu` and `cholesky` match C PETSc; SNES ex12, ex17, and TS ex45 match C PETSc on DMPlex |
-| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid, null spaces (done), smoothed aggregation (done; decisions 14 and 17); TAO; quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); the rest to be planned |
+| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid, null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
 | G3 | step 3 of section 15: multigrid in CUDA memory (decision 19), GPU-aware MPI, residuals, AD Jacobians and products on the device (decision 20; done); assembly on the device (done); fused smoother steps (done; CUDA Graphs not done) | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device (done) |
@@ -1269,8 +1270,8 @@ differences, as the Hessian products are.
 
 **Choices.** Each was decided from the alternatives listed.
 
-1. *Roadmap.* Unstructured meshes are M4, with faer; TAO moves to M5. The alternative kept M4
-   for solvers (ASM, geometric multigrid on `Da`).
+1. *Roadmap.* Unstructured meshes are M4, with faer; TAO moves to M5 (and was left out on
+   2026-12-17). The alternative kept M4 for solvers (ASM, geometric multigrid on `Da`).
 2. *Cell types.* Triangles and tetrahedra first: the least code, Gmsh's default, and SNES ex12's
    mesh. Cell loops are written per cell type, so quadrilaterals, hexahedra (ex56), and mixed
    meshes batched by type can follow without redesign.
