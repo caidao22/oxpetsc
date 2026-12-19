@@ -1,10 +1,61 @@
 //! Checks reading Gmsh meshes of triangles, tetrahedra, quadrilaterals, and hexahedra on several
 //! processes: process 0 holds the mesh, and every process
 //! gets the dimension and the groups. Then checks distribution: each cell and vertex has one
-//! owner, ghost cells touch owned vertices, and ghost vertices match their owners'. Run it with
-//! any number of processes.
+//! owner, ghost cells touch owned vertices, and ghost vertices match their owners'. With face
+//! rings, ghost cells have their owners' numbers and no process cut is within two faces of an
+//! owned cell. Run it with any number of processes.
 
 use oxpetsc::{CellType, Env, ErrorKind, Layout, Mesh, ReduceOp, Result, Sf};
+
+/// Checks the copy of `whole` distributed with two face rings of ghost cells.
+fn check_face_rings(whole: Mesh) -> Result<()> {
+    let world = whole.comm().clone();
+    let ncells = world.all_reduce(whole.num_cells() as u64, ReduceOp::Sum)?;
+    let mesh = whole.distribute_faces(2)?;
+    let owned = mesh.num_owned_cells();
+    assert_eq!(world.all_reduce(owned as u64, ReduceOp::Sum)?, ncells);
+    assert_eq!(mesh.cell_layout().global_size() as u64, ncells);
+    // Ghost cells' first vertex coordinates come from their owners.
+    let d = mesh.dim();
+    let first = |c: usize| mesh.vertex(mesh.cell(c)[0] as usize).to_vec();
+    let mine: Vec<f64> = (0..owned).flat_map(first).collect();
+    let roots = Layout::from_local(&world, owned * d)?;
+    let ghosts: Vec<i64> = mesh
+        .ghost_cells()
+        .iter()
+        .flat_map(|&g| (0..d as i64).map(move |k| g * d as i64 + k))
+        .collect();
+    let mut got = vec![0.0; ghosts.len()];
+    Sf::from_global_indices(&roots, &ghosts)?.bcast(&mine, &mut got)?;
+    let want: Vec<f64> = (owned..mesh.num_cells()).flat_map(first).collect();
+    assert_eq!(got, want);
+    // The faces of owned cells and their neighbors with one cell lie on the unit box's sides.
+    let faces = mesh.faces();
+    let on_side = |f: usize| {
+        (0..d).any(|k| {
+            [0.0, 1.0].iter().any(|&s| {
+                faces
+                    .vertices(f)
+                    .iter()
+                    .all(|&v| (mesh.vertex(v as usize)[k] - s).abs() < 1e-12)
+            })
+        })
+    };
+    for c in 0..owned {
+        for &f in faces.of_cell(c) {
+            match faces.cells(f) {
+                (_, None) => assert!(on_side(f)),
+                (a, Some(b)) => {
+                    let n = if a == c { b } else { a };
+                    for &g in faces.of_cell(n) {
+                        assert!(faces.cells(g).1.is_some() || on_side(g));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Checks the distributed copy of `whole`.
 fn check_distribution(whole: Mesh, facets: &str) -> Result<()> {
@@ -95,6 +146,7 @@ fn main() -> Result<()> {
             .map(|g| g.tag() as i64 * (g.dim() as i64 + 1))
             .sum();
         assert_eq!(world.all_reduce(tags, ReduceOp::Max)?, tags);
+        check_face_rings(mesh.clone())?;
         check_distribution(mesh, "bottom")?;
     }
     // A missing file fails on every process.

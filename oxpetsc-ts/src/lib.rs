@@ -40,7 +40,7 @@ pub use tableau::{
 #[cfg(feature = "unstable-method")]
 pub use tape::{Method, Slot, Step, StepContext};
 pub use ts::{
-    AdaptType, AdjointInfo, CheckpointSchedule, ExactFinalTime, HessianProduct, Recording,
+    AdaptType, AdjointInfo, CheckpointSchedule, ExactFinalTime, HessianProduct, Recording, SspType,
     TrajectoryType, Ts, TsConvergedReason, TsInfo, TsType,
 };
 

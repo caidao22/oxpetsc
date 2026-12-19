@@ -5,6 +5,7 @@
 pub use oxpetsc_core::*;
 pub use oxpetsc_dm::*;
 pub use oxpetsc_fe::*;
+pub use oxpetsc_fv::*;
 pub use oxpetsc_ksp::*;
 pub use oxpetsc_mat::*;
 pub use oxpetsc_snes::*;

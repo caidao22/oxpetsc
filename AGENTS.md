@@ -45,11 +45,11 @@ published.
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (261), ex14 (90), ex78 (30), ex12 (312), ex17 (240), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex29 (252)
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (261), ex14 (90), ex78 (30), ex12 (312), ex17 (240), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (108), ex29 (207), and ex19 (126) on the GPU against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
-PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19|ex5adj|ex12|ex17|ex45|ex29; GMSH names gmsh); C_OPTS adds options to the C runs only; CONFIGS and PROCS select runs
+PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19|ex5adj|ex12|ex17|ex45|ex29|ex11; GMSH names gmsh); C_OPTS adds options to the C runs only; CONFIGS and PROCS select runs
 GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing (ex2|ex19|ex29); GPU_TIME=1 adds -log_view_gpu_time
 HYPRE=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # BoomerAMG timing
 python3 scripts/readme_figures.py                              # README figures from the bench logs
@@ -181,3 +181,10 @@ selects the launcher.
   between process counts there). On them, residuals take 0.08 to 0.30 of C's time, AD
   Jacobians 0.19 to 0.69, Jacobi solves 0.71 to 1.14; p-multigrid totals 0.12 to 0.46 of
   GAMG's. `-mg_levels` caps the levels, aggregation's included (`Hierarchy::max_levels`).
+- Finite volumes are done (decision 22; section 16, choices 19 and 20): `oxpetsc-fv` with
+  `FvModel` (fluxes and boundary states over the scalar, `rusanov`, `hll`), `FvOde` for TS
+  (upwind or least squares with PETSc's limiters, AD Jacobians and adjoints), faces and two
+  face rings of ghosts in oxpetsc-dm, and `-ts_type ssp`. ex11 (advection, shallow water)
+  matches C PETSc in 192 configurations on 1, 2, and 4 processes. Limited runs match for 5
+  steps: limiters amplify the last-place differences of C's least-squares weights. Whole runs
+  take 0.13 to 0.28 of C's time, residuals 0.06 to 0.26 (shallow water, 1, 2, and 4 processes).

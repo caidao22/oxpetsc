@@ -94,7 +94,7 @@ fn final_value(opts: &str, u0: &Vector<f64>, params: &[f64]) -> f64 {
     u.as_slice()[0]
 }
 
-const METHODS: [&str; 15] = [
+const METHODS: [&str; 18] = [
     "-ts_type cn",
     "-ts_type beuler",
     "-ts_type dirk -ts_adapt_type none",
@@ -110,6 +110,9 @@ const METHODS: [&str; 15] = [
     "-ts_type bdf -ts_bdf_order 4 -ts_adapt_type none +mass",
     "-ts_type bdf -ts_bdf_order 3 -ts_bdf_start dirk -ts_adapt_type none",
     "-ts_type bdf -ts_bdf_order 6 -ts_bdf_initial_guess_extrapolate 0 -ts_adapt_type none",
+    "-ts_type ssp",
+    "-ts_type ssp -ts_ssp_type rks3 -ts_ssp_num_stages 4",
+    "-ts_type ssp -ts_ssp_type rk104",
 ];
 
 /// The adjoint of every method matches central differences of the forward run.
@@ -295,6 +298,7 @@ fn integral_costs_match_finite_differences() {
         "-ts_type dirk -ts_dirk_type es324sal -ts_adapt_type none +mass",
         "-ts_type arkimex -ts_adapt_type none",
         "-ts_type bdf -ts_bdf_order 3 -ts_adapt_type none",
+        "-ts_type ssp -ts_ssp_type rks3",
     ] {
         let base = initial(&da);
         let g = integral_gradient(opts, &base, &PARAMS);
@@ -690,5 +694,54 @@ fn bdf_has_its_order() {
             rate > min,
             "bdf {k} {start}: errors {e1:e} {e2:e}, rate {rate}"
         );
+    }
+}
+
+/// The SSP methods have their orders, and their quadratures of integral costs too.
+#[test]
+fn ssp_has_its_order() {
+    let da = grid();
+    let model = Brusselator { mass: false };
+    let run = |opts: &str| {
+        let mut u = initial(&da);
+        let options = Options::new();
+        options.parse_str(&format!("-ts_max_time 0.4 {opts}"));
+        let mut ts = Ts::new(&Comm::serial());
+        ts.set_from_options(&options).unwrap();
+        ts.solve(&mut GridOde::new(&da, &model, &PARAMS).unwrap(), &mut u)
+            .unwrap();
+        u
+    };
+    let exact = run("-ts_type rk -ts_rk_type 4 -ts_adapt_type none -ts_time_step 1e-4");
+    let reference = integral_gradient(
+        "-ts_type rk -ts_rk_type 4 -ts_time_step 1e-4",
+        &initial(&da),
+        &PARAMS,
+    );
+    for (opts, min) in [
+        ("-ts_ssp_type rks2", 1.9),
+        ("-ts_ssp_type rks2 -ts_ssp_num_stages 2", 1.9),
+        ("-ts_ssp_type rks3", 2.9),
+        ("-ts_ssp_type rks3 -ts_ssp_num_stages 16", 2.9),
+        ("-ts_ssp_type rk104", 3.8),
+    ] {
+        let opts = format!("-ts_type ssp {opts}");
+        let error = |dt: f64| {
+            let mut u = run(&format!("{opts} -ts_time_step {dt}"));
+            u.axpy(-1.0, &exact).unwrap();
+            u.norm(oxpetsc_vec::NormType::Infinity).unwrap()
+        };
+        let rate = (error(0.04) / error(0.02)).log2();
+        assert!(rate > min, "{opts}: rate {rate}");
+        let quad = |dt: f64| {
+            let g = integral_gradient(
+                &format!("{opts} -ts_time_step {dt}"),
+                &initial(&da),
+                &PARAMS,
+            );
+            (g[1].0 - reference[1].0).abs()
+        };
+        let rate = (quad(0.04) / quad(0.02)).log2();
+        assert!(rate > min, "{opts}: quadrature rate {rate}");
     }
 }

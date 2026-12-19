@@ -48,6 +48,7 @@ The crates follow PETSc's package layers. A crate depends only on the crates bel
 | `oxpetsc-dm` | `dm` | structured grids and unstructured meshes |
 | `oxpetsc-ts` | `ts` | time integrators and adjoints |
 | `oxpetsc-fe` | `dt`, `PetscFE` | finite element spaces, quadrature, and the cell loop |
+| `oxpetsc-fv` | `PetscFV`, `PetscLimiter` | finite volume models, reconstruction, and the face loop |
 | `oxpetsc` | | re-exports all of the above |
 
 ## 4. Numeric types
@@ -193,7 +194,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
 | M3 | time integrators with discrete adjoints (decision 10); models for SNES and TS (decision 11) | `ex20adj`, then `ex5adj`, match C PETSc's gradients |
 | M4 | sparse direct solvers through faer (done); unstructured simplicial meshes from Gmsh, P1 and P2 Lagrange, models at quadrature points (decision 12) | `-pc_type lu` and `cholesky` match C PETSc; SNES ex12, ex17, and TS ex45 match C PETSc on DMPlex |
-| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid (done, decision 21), null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals and hexahedra (done, section 16, choices 16 to 18), and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); ex12, ex17, and ex45 match on quadrilaterals and hexahedra (done); the rest to be planned |
+| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid (done, decision 21), null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals and hexahedra (done, section 16, choices 16 to 18), and finite volumes (done, decision 22) | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); ex12, ex17, and ex45 match on quadrilaterals and hexahedra (done); TS ex11 matches on Gmsh meshes (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
 | G3 | step 3 of section 15: multigrid in CUDA memory (decision 19), GPU-aware MPI, residuals, AD Jacobians and products on the device (decision 20; done); assembly on the device (done); fused smoother steps (done; CUDA Graphs not done) | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device (done) |
@@ -309,6 +310,10 @@ G1 and G2 come before M3.
   θ-method; DIRK takes models with any diagonal mass, and an explicit first stage uses the
   slope `f/m`, zero where `m = 0`. Users add tableaux with `register_rk`, `register_dirk`, and
   `register_arkimex`.
+- SSP methods (`-ts_type ssp`) as PETSc's `TSSSP` in its low-storage forms: `rks2` (order 2,
+  any number of stages), `rks3` (order 3, a square number), and `rk104` (order 4, ten stages).
+  Their vector operations go on the step tape (decision 10), so they have adjoints; C's TSSSP
+  has none.
 - BDF of order 1 to 6 (`-ts_type bdf -ts_bdf_order k`), variable step as PETSc's `TSBDF`: the
   coefficients come from the Lagrange polynomial through the actual times, the initial guess
   extrapolates the past states, and the error estimate is PETSc's. It takes any diagonal mass,
@@ -662,6 +667,25 @@ G1 and G2 come before M3.
   function norm at the default `-snes_rtol 1e-8`; the finite element benchmarks now pass
   `-snes_rtol 1e-6`, sum the iterations over the solves, stop Jacobi solves at 300 iterations
   as ex2's large grid does (ex12 and ex17), and run rows over 30 seconds once.
+- Finite volumes (decision 22; section 16, choices 19 and 20): `ex11.rs` ports TS ex11's
+  advection and shallow water (Rusanov and HLL fluxes) with `-ts_type ssp` (PETSc's `rks2`,
+  `rks3`, and `rk104`, with adjoints, which C's TSSSP lacks). It matches C on the triangle
+  and quadrilateral Gmsh squares, an annulus of triangles (`annulus.msh`), and C's own box, in
+  192 configurations on 1, 2, and 4 processes: upwind, unlimited least squares, and all seven
+  limiters, with the minimum, maximum, and integral of each functional at every step.
+  Limited runs match for 5 steps only. C's least-squares weights come from a LAPACK
+  pseudo-inverse and its geometry from other formulas, so unlimited states differ from ours
+  by about one unit in the last place; a limiter's choice between slopes amplifies that by
+  about 20 a step, and the printed digits part after 6 to 10 steps. C's debug and optimized
+  builds agree exactly, so the cause is the order of operations. On a symmetric bump
+  (C's `sw_hll` test), C's momentum on the axis is 1e-17 where ours is 0, and the limiter
+  sees a ratio of roundoff. The compared meshes have no cells on an axis of the hump at
+  (1.5, 1).
+- Timing against `arch-leapfrog-cuda-opt` (`MESHES="square quad" scripts/bench.py ex11`, 20
+  SSP steps of shallow water at CFL 3.6, 190,000 triangles and 183,000 quadrilaterals, walls
+  on all sides; upwind, minmod least squares with Rusanov and with HLL): whole runs take 0.13
+  to 0.28 of C's time on 1, 2, and 4 processes, steps 0.07 to 0.26, and residuals (C's
+  `TSFunctionEval`, our `FVResidual`) 0.06 to 0.26.
 
 ## 14. Decisions
 
@@ -918,6 +942,19 @@ G1 and G2 come before M3.
     comparable option path, so GAMG and PCHYPRE on the same P2 problems are the references.
     The alternatives were a degree hierarchy ending in LU on P1 (too large on fine meshes),
     BoomerAMG below P1 (needs the `hypre` feature), and a separate `-pc_type pmg`.
+22. **Decided: finite volumes as a model of fluxes, bound for TS** (2026-12-18). A crate
+    `oxpetsc-fv` has `FvModel<C, D>`: a numerical flux through a face and a state outside each
+    boundary face (PETSc's `PetscRiemannFunc` and `DM_BC_NATURAL_RIEMANN`), written once over
+    the scalar, with `rusanov` and `hll` built from a physical flux and wave speeds. `FvOde`
+    binds a model to a mesh of cell averages as a `TimeProblem` (decision 13), so explicit
+    methods, implicit ones through the AD Jacobian, tangents, and adjoints all come from
+    one model. Reconstruction is PetscFV's: upwind, or least-squares gradients from the
+    face neighbors, limited per cell by PETSc's limiters, with boundary neighbors at
+    the reflected centroid. As in C, boundary ghosts enter the limiter with zero values. C's
+    `PetscFV` and its `DMTS` local callbacks were the reference; a cell-loop residual, as in
+    oxpetsc-fe, was the alternative, but a face loop computes each flux once. ex11's Euler
+    equations (gas dynamics), ROSW, and C's time 0 for the ghosts it builds from the limited
+    states are left out.
 
 ## 15. GPUs
 
@@ -1396,3 +1433,11 @@ differences, as the Hessian products are.
     subdivided, so cells are not parallelograms), which oxpetsc and C both read, so both run on
     the same mesh. A built-in box generator was the alternative; tests build distorted boxes
     from arrays where they need one.
+19. *Faces.* `Mesh::faces` numbers the facets of the local cells, each with one or two cells,
+    keyed by sorted vertex lists. Finite volumes read cell and face geometry from it
+    (`Geometry`, as `DMPlexComputeGeometryFVM`): centroids, volumes, area-scaled normals.
+20. *Finite volume ghosts.* `Mesh::distribute_faces(2)` gives each process as ghosts the
+    cells within two face rings of its own, so one exchange of cell values per residual lets
+    it reconstruct gradients on both sides of its cells' faces. Both owners of a face between
+    processes compute its flux, each for its own cell. Sending fluxes to one owner was the
+    alternative: half the flux work on those faces, for a second exchange.

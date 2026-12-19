@@ -219,10 +219,11 @@ impl Group {
 /// determinant, at every corner for quadrilaterals and hexahedra, which need not be
 /// parallelograms. Faces and edges are derived when needed, not stored.
 ///
-/// A mesh read from a file is on process 0 until [`Mesh::distribute`] partitions it. A
-/// distributed process holds its own cells, then ghost cells: the other cells that touch a vertex
-/// it owns. Each vertex has one owner; owned vertices come first, and the owners' vertices are
-/// numbered contiguously in [`Mesh::vertex_layout`].
+/// A mesh read from a file is on process 0 until [`Mesh::distribute`] or
+/// [`Mesh::distribute_faces`] partitions it. A distributed process holds its own cells, then
+/// ghost cells, numbered contiguously by owner in [`Mesh::cell_layout`]. Each vertex has one
+/// owner; owned vertices come first, and the owners' vertices are numbered contiguously in
+/// [`Mesh::vertex_layout`].
 #[derive(Clone, Debug)]
 pub struct Mesh {
     pub(crate) comm: Comm,
@@ -230,7 +231,9 @@ pub struct Mesh {
     pub(crate) cells: Vec<LocalIndex>,
     pub(crate) coords: Vec<f64>,
     pub(crate) groups: Vec<Group>,
-    pub(crate) owned_cells: usize,
+    // Owned cells are numbered cells.start() + c; ghost cells have these numbers.
+    pub(crate) cell_numbers: Arc<Layout>,
+    pub(crate) ghost_cells: Vec<GlobalIndex>,
     // Owned vertices are numbered vertices.start() + v; ghost vertices have these numbers.
     pub(crate) vertices: Arc<Layout>,
     pub(crate) ghost_vertices: Vec<GlobalIndex>,
@@ -413,7 +416,8 @@ impl Mesh {
         Ok(Mesh {
             comm: comm.clone(),
             cell_type,
-            owned_cells: cells.len() / nv,
+            cell_numbers: Layout::from_local(comm, cells.len() / nv)?,
+            ghost_cells: Vec::new(),
             cells,
             coords,
             groups,
@@ -513,7 +517,27 @@ impl Mesh {
 
     /// The number of cells this process owns: cells `0..num_owned_cells()`.
     pub fn num_owned_cells(&self) -> usize {
-        self.owned_cells
+        self.cell_numbers.local_size()
+    }
+
+    /// The numbering of the cells by owner.
+    pub fn cell_layout(&self) -> &Arc<Layout> {
+        &self.cell_numbers
+    }
+
+    /// The global number of cell `c` in [`Mesh::cell_layout`].
+    pub fn global_cell(&self, c: usize) -> GlobalIndex {
+        let owned = self.cell_numbers.local_size();
+        if c < owned {
+            self.cell_numbers.start() + c as GlobalIndex
+        } else {
+            self.ghost_cells[c - owned]
+        }
+    }
+
+    /// The global numbers of the ghost cells, cells `num_owned_cells()..num_cells()`.
+    pub fn ghost_cells(&self) -> &[GlobalIndex] {
+        &self.ghost_cells
     }
 
     /// The number of vertices on this process, ghost vertices included.

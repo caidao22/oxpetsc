@@ -120,6 +120,8 @@ this figure from its logs.
   Jacobi solves 0.84 to 1.20. On quadrilaterals and
   hexahedra (Q1 and Q2), residuals take 0.08 to 0.30 of C's time, AD Jacobians 0.19 to 0.69,
   and Jacobi solves 0.71 to 1.14.
+- With finite volumes (ex11, shallow water), whole runs take 0.13 to 0.28 of C's time and
+  residuals 0.06 to 0.26.
 - With hypre's BoomerAMG, preconditioner setup takes 0.84 to 0.96 of C's time on ex2 (0.97 to
   1.12 on ex12 and ex17) and applications 0.98 to 1.03; whole ex2 runs take 0.65 to 0.95.
 - With geometric multigrid (ex29), whole runs take 0.67 to 0.91 of C's time, preconditioner
@@ -154,6 +156,7 @@ and requires the same iteration counts and matching error or function norms.
 | [`ex12`](oxpetsc/examples/ex12.rs) | Poisson on unstructured meshes, P1, P2, Q1, and Q2 | 312 | Newton and linear steps; error and residual at the exact solution |
 | [`ex17`](oxpetsc/examples/ex17.rs) | linear elasticity on unstructured meshes | 240 | linear steps; error, residual, and Taylor test at the exact solution |
 | [`ex45`](oxpetsc/examples/ex45.rs) | heat equation on unstructured meshes | 344 | time steps with implicit and explicit methods, lumped and consistent mass; errors at each step |
+| [`ex11`](oxpetsc/examples/ex11.rs) | finite volumes: advection and shallow water | 192 | SSP time steps with upwind and limited least-squares reconstruction; the range and integral of each functional at every step |
 | [`ex29`](oxpetsc/examples/ex29.rs) | variable-coefficient Poisson, geometric multigrid | 252 | iterations; residual histories to 12 digits, V- and W-cycles, Chebyshev and Gauss-Seidel, Galerkin and rediscretized coarse operators, Neumann conditions with a null space |
 
 ## Quick start
@@ -278,10 +281,10 @@ User-visible changes are in [`CHANGELOG.md`](CHANGELOG.md).
 ```sh
 make check                                      # formatting, lints, docs, and tests, with and without MPI
 make check-cuda                                 # tests that need a CUDA GPU
-make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, ex45, ex29, and the TS adjoint examples against C PETSc
+make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, ex45, ex11, ex29, and the TS adjoint examples against C PETSc
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2, ex29, and ex19 on the GPU against C PETSc's CUDA build
 make compare-hypre PETSC_DIR=... PETSC_ARCH=... # ex2 with BoomerAMG against C PETSc's PCHYPRE
-python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj, ex29; GPU=1, HYPRE=1)
+python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj, ex29, ex11; GPU=1, HYPRE=1)
 python3 scripts/readme_figures.py               # the figures in this README, from the bench logs
 ```
 
@@ -303,6 +306,7 @@ shift with unrelated code changes. A program that uses oxpetsc can set the same 
 | `oxpetsc-snes` | Newton's method and line searches, the `NonlinearProblem` trait |
 | `oxpetsc-ts` | time integrators, models, discrete adjoints, checkpoints |
 | `oxpetsc-fe` | quadrature, P1, P2, Q1, and Q2 Lagrange spaces, finite element models with AD Jacobians, time-dependent models with adjoints |
+| `oxpetsc-fv` | finite volume models (fluxes and boundary states), least-squares reconstruction with limiters, AD Jacobians and adjoints |
 | `oxpetsc-mpitest` | programs that check oxpetsc under `mpiexec`, and the tests that run them |
 
 ## History

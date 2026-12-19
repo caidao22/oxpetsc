@@ -21,6 +21,7 @@ mpi = [
     "oxpetsc-snes/mpi",
     "oxpetsc-ts/mpi",
     "oxpetsc-fe/mpi",
+    "oxpetsc-fv/mpi",
 ]
 cuda = [
     "oxpetsc-core/cuda",
@@ -39,6 +40,7 @@ oxpetsc-dm.workspace = true
 oxpetsc-snes.workspace = true
 oxpetsc-ts.workspace = true
 oxpetsc-fe.workspace = true
+oxpetsc-fv.workspace = true
 
 [build-dependencies]
 oxpetsc-build.workspace = true

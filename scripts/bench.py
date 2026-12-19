@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Times an oxpetsc example (release build) against its PETSc tutorial with -log_view.
 
-Usage: bench.py (ex2|ex19|ex5adj|ex12|ex17|ex45|ex29)
+Usage: bench.py (ex2|ex19|ex5adj|ex12|ex17|ex45|ex11|ex29)
 
 Needs PETSC_DIR and PETSC_ARCH (an optimized PETSc build). Builds the C tutorial in
 target/petsc-bench. Reports the best of REPEAT runs of each configuration, or one run when it
@@ -213,6 +213,27 @@ EXAMPLES = {
         "grids": "temp_petscspace_degree",
         "iterations": r"iterations (\d+)",
     },
+    # Finite volumes: shallow water with walls, 20 SSP steps (rks2, 5 stages) at cfl 3.6. The
+    # residual is C's TSFunctionEval and oxpetsc's FVResidual.
+    "ex11": {
+        "source": "src/ts/tutorials/ex11.c",
+        "c_opts": "-dm_plex_separate_marker -dm_plex_adj_cone -dm_plex_adj_closure 0 "
+                  "-dm_distribute_overlap 1",
+        "events": ["TSStep", "TSFunctionEval"],
+        "ox_events": {"FVResidual": "TSFunctionEval"},
+        "configs": [
+            ("upwind", "-physics sw -ts_max_steps 20 -ufv_vtk_interval 0 "
+             "-petscfv_type upwind | -fv_type upwind"),
+            ("minmod", "-physics sw -ts_max_steps 20 -ufv_vtk_interval 0 "
+             "-petscfv_type leastsquares -petsclimiter_type minmod | -fv_type leastsquares "
+             "-fv_limiter minmod"),
+            ("hll+mm", "-physics sw -sw_riemann hll -ts_max_steps 20 -ufv_vtk_interval 0 "
+             "-petscfv_type leastsquares -petsclimiter_type minmod | -fv_type leastsquares "
+             "-fv_limiter minmod"),
+        ],
+        "grids": None,
+        "iterations": None,
+    },
 }
 # Meshes for the finite element examples: a name, the .geo file, and Gmsh's size factor. The
 # square has about 190,000 triangles and the cube about 330,000 tetrahedra; the quadrilateral and
@@ -226,7 +247,7 @@ MESHES = [m for m in ALL_MESHES
 
 def fe_grids(root, degree_option, opts):
     """The meshes as grids, generated on first use; P2 has no lumped mass, and p-multigrid
-    needs P2."""
+    needs P2. Without a degree option (finite volumes), the 2-D meshes with walls."""
     out = os.path.join(root, "target/petsc-bench/meshes")
     os.makedirs(out, exist_ok=True)
     grids = []
@@ -238,6 +259,11 @@ def fe_grids(root, degree_option, opts):
                             "-format", "msh41", "-bin", "-o", path],
                            check=True, capture_output=True)
         letter = "P" if name in ("square", "cube") else "Q"
+        if degree_option is None:
+            if dim == "-2":
+                walls = "11,12" if name == "square" else "1,2,3,4"
+                grids.append((name, f"-dm_plex_filename {path} -bc_wall {walls}"))
+            continue
         for k in [1] if "-explicit" in opts else [2] if "-pc_type mg" in opts else [1, 2]:
             grids.append((f"{name} {letter}{k}", f"-dm_plex_filename {path} -{degree_option} {k}",
                           dim[1:]))
@@ -245,6 +271,7 @@ def fe_grids(root, degree_option, opts):
 
 
 ENV = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
+ALIASES = {}  # oxpetsc's event names for C's
 
 
 def run(cmd):
@@ -273,8 +300,8 @@ def parse_ox(out, events):
     times = {}
     for line in out.splitlines():
         f = line.split()
-        if len(f) in (6, 12) and f[0] in events:
-            times[f[0]] = float(f[2])
+        if len(f) in (6, 12) and ALIASES.get(f[0], f[0]) in events:
+            times[ALIASES.get(f[0], f[0])] = float(f[2])
         m = re.match(r"oxpetsc performance summary: \d+ processes, (\S+) s", line)
         if m:
             times["total"] = float(m.group(1))
@@ -303,6 +330,7 @@ def main():
         sys.exit(f"usage: {sys.argv[0]} ({'|'.join(EXAMPLES)})")
     name = sys.argv[1]
     ex = EXAMPLES[name]
+    ALIASES.update(ex.get("ox_events", {}))
     if HYPRE and "hypre_configs" not in ex:
         sys.exit(f"{name} has no hypre configurations")
     events = ex["hypre_events"] if HYPRE else ex.get("gpu_events", ex["events"]) if GPU else \
@@ -341,7 +369,8 @@ def main():
     c_opts = ex.get("c_opts", "").split()
     # One linear solve to -ksp_rtol 1e-8 leaves the function norm near 1e-8 of the first, so
     # with the default -snes_rtol 1e-8 roundoff decided whether Newton took a second step.
-    fe_opts = [] if isinstance(grids, list) else ["-ksp_converged_reason", "-snes_rtol", "1e-6"]
+    fe_opts = [] if isinstance(grids, list) or grids is None else \
+        ["-ksp_converged_reason", "-snes_rtol", "1e-6"]
     c_gpu = [*ex.get("c_gpu", "-vec_type cuda -mat_type aijcusparse").split(),
              *GPU_TIME] if GPU else []
     ox_gpu = ["-device", "cuda", *GPU_TIME] if GPU else []

@@ -1,5 +1,6 @@
 //! Distribution of a mesh over processes: a Hilbert curve partition with ghost cells.
 
+use crate::faces::Faces;
 use crate::mesh::{Group, Mesh};
 use oxpetsc_core::{GlobalIndex, LocalIndex, ReduceOp, Result, ensure, log_event};
 use oxpetsc_vec::Layout;
@@ -98,32 +99,71 @@ fn hilbert_parts(mesh: &Mesh, parts: usize) -> Vec<u32> {
     part
 }
 
+/// Which cells a process gets besides its own.
+#[derive(Clone, Copy)]
+enum Ghosts<'f> {
+    /// The cells that touch a vertex it owns.
+    Vertices,
+    /// The cells within this many face rings of its cells.
+    Faces(&'f Faces, usize),
+}
+
 /// What process 0 sends to one process: integers and coordinates.
+#[allow(clippy::too_many_arguments)]
 fn payload(
     mesh: &Mesh,
     r: u32,
     part: &[u32],
     adjacency: (&[usize], &[usize]),
     owner: &[u32],
-    number: &[GlobalIndex],
+    number: (&[GlobalIndex], &[GlobalIndex]),
+    ghosts: Ghosts<'_>,
     marks: &mut Marks,
 ) -> (Vec<i64>, Vec<f64>) {
     let (dim, nv) = (mesh.dim(), mesh.cell_type().vertices());
     let (vptr, vcells) = adjacency;
-    // Owned cells in mesh order, then ghost cells: other cells with a vertex this process owns.
+    let (number, cell_number) = number;
+    // Owned cells in mesh order, then ghost cells.
     let mut cells: Vec<usize> = (0..mesh.num_cells()).filter(|&c| part[c] == r).collect();
     let owned_cells = cells.len();
-    let mut ghosts = Vec::new();
-    for v in (0..mesh.num_vertices()).filter(|&v| owner[v] == r) {
-        for &c in &vcells[vptr[v]..vptr[v + 1]] {
-            if part[c] != r && marks.cell[c] != r {
+    match ghosts {
+        Ghosts::Vertices => {
+            let mut ghosts = Vec::new();
+            for v in (0..mesh.num_vertices()).filter(|&v| owner[v] == r) {
+                for &c in &vcells[vptr[v]..vptr[v + 1]] {
+                    if part[c] != r && marks.cell[c] != r {
+                        marks.cell[c] = r;
+                        ghosts.push(c);
+                    }
+                }
+            }
+            ghosts.sort_unstable();
+            cells.extend(ghosts);
+        }
+        Ghosts::Faces(faces, rings) => {
+            // Ring by ring, each in mesh order.
+            for &c in &cells {
                 marks.cell[c] = r;
-                ghosts.push(c);
+            }
+            let mut ring = cells.clone();
+            for _ in 0..rings {
+                let mut next = Vec::new();
+                for &c in &ring {
+                    for &f in faces.of_cell(c) {
+                        let (a, b) = faces.cells(f);
+                        let n = if a == c { b } else { Some(a) };
+                        if let Some(n) = n.filter(|&n| marks.cell[n] != r) {
+                            marks.cell[n] = r;
+                            next.push(n);
+                        }
+                    }
+                }
+                next.sort_unstable();
+                cells.extend_from_slice(&next);
+                ring = next;
             }
         }
     }
-    ghosts.sort_unstable();
-    cells.extend(ghosts);
     // Owned vertices, then ghost vertices, each in global order.
     let mut verts = Vec::new();
     for &c in &cells {
@@ -157,6 +197,7 @@ fn payload(
         );
     }
     ints.extend(verts.iter().map(|&v| number[v]));
+    ints.extend(cells[owned_cells..].iter().map(|&c| cell_number[c]));
     // Group members on this process: its cells, and entities whose vertices it all has.
     for g in mesh.groups() {
         let start = ints.len();
@@ -206,12 +247,34 @@ impl Mesh {
     /// - `Unsupported` if a process other than 0 has cells, or the mesh is already distributed.
     /// - `Comm` if the communication library fails.
     #[track_caller]
-    pub fn distribute(mut self) -> Result<Mesh> {
+    pub fn distribute(self) -> Result<Mesh> {
+        self.spread(None)
+    }
+
+    /// Partitions a mesh held by process 0 as [`Mesh::distribute`] does, but each process
+    /// gets as ghost cells the cells within `rings` face rings of its own: the neighbors across
+    /// faces of its cells, their neighbors, and so on. Finite volumes take 2 rings, so that each
+    /// process can reconstruct gradients on both sides of its cells' faces. Collective.
+    ///
+    /// Vertices belong to the lowest process among their cells as in [`Mesh::distribute`], but
+    /// a process need not have all the cells of the vertices it owns.
+    ///
+    /// # Errors
+    ///
+    /// - `Unsupported` if a process other than 0 has cells, or the mesh is already distributed.
+    /// - `Comm` if the communication library fails.
+    #[track_caller]
+    pub fn distribute_faces(self, rings: usize) -> Result<Mesh> {
+        self.spread(Some(rings))
+    }
+
+    #[track_caller]
+    fn spread(mut self, rings: Option<usize>) -> Result<Mesh> {
         let _e = log_event!("MeshDistribute");
         let comm = self.comm.clone();
         let (rank, size) = (comm.rank(), comm.size());
         let elsewhere = (rank != 0 && self.num_cells() > 0)
-            || self.owned_cells != self.num_cells()
+            || self.num_owned_cells() != self.num_cells()
             || !self.ghost_vertices.is_empty();
         ensure!(
             !comm.all_reduce(elsewhere, ReduceOp::Or)?,
@@ -272,6 +335,26 @@ impl Mesh {
                     }
                 })
                 .collect();
+            // Cells by owner in mesh order.
+            let mut cstart = vec![0 as GlobalIndex; size + 1];
+            for &p in &part {
+                cstart[p as usize + 1] += 1;
+            }
+            for r in 0..size {
+                cstart[r + 1] += cstart[r];
+            }
+            let cell_number: Vec<GlobalIndex> = part
+                .iter()
+                .map(|&p| {
+                    cstart[p as usize] += 1;
+                    cstart[p as usize] - 1
+                })
+                .collect();
+            let faces = rings.map(|_| self.faces());
+            let ghosts = match (&faces, rings) {
+                (Some(f), Some(n)) => Ghosts::Faces(f, n),
+                _ => Ghosts::Vertices,
+            };
             let mut marks = Marks {
                 cell: vec![u32::MAX; ncells],
                 vertex: vec![u32::MAX; nvert],
@@ -285,7 +368,8 @@ impl Mesh {
                     &part,
                     (&vptr, &vcells),
                     &owner,
-                    &number,
+                    (&number, &cell_number),
+                    ghosts,
                     &mut marks,
                 );
                 lens[2 * r] = ints.len() as u64;
@@ -309,6 +393,7 @@ impl Mesh {
         };
         let cells: Vec<LocalIndex> = take(ncells * nv).iter().map(|&v| v as LocalIndex).collect();
         let numbers = take(nvert).to_vec();
+        let ghost_cells = take(ncells - owned_cells).to_vec();
         let groups = self
             .groups
             .iter()
@@ -321,6 +406,7 @@ impl Mesh {
             })
             .collect();
         let vertices = Layout::from_local(&comm, owned_verts)?;
+        let cell_numbers = Layout::from_local(&comm, owned_cells)?;
         debug_assert!(
             numbers[..owned_verts]
                 .iter()
@@ -334,7 +420,8 @@ impl Mesh {
             cells,
             coords,
             groups,
-            owned_cells,
+            cell_numbers,
+            ghost_cells,
             vertices,
             ghost_vertices: numbers[owned_verts..].to_vec(),
         })

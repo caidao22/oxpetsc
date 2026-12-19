@@ -108,6 +108,12 @@ Changes that users see. oxpetsc has not had a release yet.
   space for `Ts`, with the consistent mass (its own solver, prefix `mass_`) or the lumped mass
   (`lump_mass`). Adjoints, tangents, and Hessian products work as on grids, with integral
   costs from `FeCost`. `examples/ex45.rs` ports TS ex45 (heat equation).
+- Finite volumes (`oxpetsc-fv`): `FvModel` gives a conservation law's numerical flux and
+  boundary states over `Scalar`, with `rusanov` and `hll`; `FvOde` binds it to a mesh for `Ts`
+  with upwind or least-squares reconstruction (`-fv_type`) and PETSc's limiters
+  (`-fv_limiter`), with Jacobians and adjoints by AD. `Mesh::faces` and
+  `Mesh::distribute_faces` give the faces and two rings of ghost cells. `examples/ex11.rs`
+  ports TS ex11 (advection and shallow water); an annulus mesh is in `oxpetsc-dm/meshes`.
 
 ### Nonlinear solvers (M2)
 
@@ -200,6 +206,8 @@ Changes that users see. oxpetsc has not had a release yet.
   `es325sal`), and ARKIMEX (`1bee` to `3`) from tableaux that users can add (`register_rk`,
   `register_dirk`, `register_arkimex`), with PETSc's `basic` step controller, and
   variable-step BDF of order 1 to 6 (`-ts_type bdf`) with PETSc's start or a DIRK start.
+- Strong stability preserving methods (`-ts_type ssp`): PETSc's `rks2`, `rks3`, and `rk104`
+  (`-ts_ssp_type`, `-ts_ssp_num_stages`), with adjoints.
 - Discrete adjoints of every integrator from a record of each step: `ts.solve_recorded(...)`
   then `rec.adjoint(&mut lambda, &mut mu)`, with gradients for the initial state and the
   parameters. Checkpoints store every step, or follow revolve or cams under a memory limit.
@@ -229,9 +237,9 @@ Changes that users see. oxpetsc has not had a release yet.
 ### Testing against PETSc
 
 - `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex12, ex17, ex20adj, ex5adj, ex9adj,
-  ex45, and ex29 beside their ports in 1797 configurations on 1, 2, and 4 processes; `make compare-cuda`
+  ex45, ex11, and ex29 beside their ports in 1989 configurations on 1, 2, and 4 processes; `make compare-cuda`
   runs ex2 on the GPU beside PETSc's CUDA build in 108, and `make compare-hypre` runs ex2 with
   BoomerAMG beside PCHYPRE in 126.
 - `scripts/bench.py` times the ports against an optimized PETSc, on the CPU, with `GPU=1`, or with
   hypre (`HYPRE=1`);
-  ex12, ex17, and ex45 run on meshes it generates with Gmsh.
+  ex12, ex17, ex45, and ex11 run on meshes it generates with Gmsh.

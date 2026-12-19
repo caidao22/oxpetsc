@@ -1,7 +1,7 @@
 //! The time stepper: forward runs, recorded runs, and their discrete adjoints.
 
 use crate::checkpoint::{Cams, Kind as CpKind, Revolve, Schedule, StoreAll};
-use crate::methods::{Arkimex, Bdf, BdfStart, Dirk, Rk};
+use crate::methods::{Arkimex, Bdf, BdfStart, Dirk, Rk, Ssp};
 use crate::model::Part;
 use crate::problem::{Fun, Stage, Tangent, TimeCost, TimeProblem};
 use crate::tableau;
@@ -28,6 +28,8 @@ pub enum TsType {
     Arkimex,
     /// Variable-step BDF, with `-ts_bdf_order`.
     Bdf,
+    /// Strong stability preserving Runge-Kutta, with `-ts_ssp_type`.
+    Ssp,
 }
 
 oxpetsc_core::option_choices!(TsType {
@@ -38,6 +40,24 @@ oxpetsc_core::option_choices!(TsType {
     "rk" => TsType::Rk,
     "arkimex" => TsType::Arkimex,
     "bdf" => TsType::Bdf,
+    "ssp" => TsType::Ssp,
+});
+
+/// The strong stability preserving methods (`-ts_ssp_type`), as PETSc's `TSSSP`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SspType {
+    /// Order 2 with any number of stages, 2 or more (5 by default).
+    Rks2,
+    /// Order 3 with a square number of stages, 4 or more (9 by default).
+    Rks3,
+    /// Order 4 with ten stages.
+    Rk104,
+}
+
+oxpetsc_core::option_choices!(SspType {
+    "rks2" => SspType::Rks2,
+    "rks3" => SspType::Rks3,
+    "rk104" => SspType::Rk104,
 });
 
 oxpetsc_core::option_choices!(BdfStart {
@@ -303,6 +323,7 @@ pub struct Ts<T: RealScalar> {
     dirk_type: String,
     arkimex_type: String,
     bdf: (usize, BdfStart, bool),
+    ssp: (SspType, Option<usize>),
     snes: Snes<T>,
     method: Option<Box<dyn Method<T>>>,
     custom: bool,
@@ -346,6 +367,7 @@ impl<T: RealScalar> Ts<T> {
             dirk_type: "es213sal".to_owned(),
             arkimex_type: "3".to_owned(),
             bdf: (2, BdfStart::Half, true),
+            ssp: (SspType::Rks2, None),
             snes: Snes::new(comm),
             method: None,
             custom: false,
@@ -405,6 +427,12 @@ impl<T: RealScalar> Ts<T> {
     pub fn set_bdf_order(&mut self, order: usize, start: BdfStart) -> &mut Self {
         self.bdf.0 = order;
         self.bdf.1 = start;
+        self
+    }
+
+    /// Sets the SSP method and its number of stages; `None` takes the method's default.
+    pub fn set_ssp_type(&mut self, kind: SspType, stages: Option<usize>) -> &mut Self {
+        self.ssp = (kind, stages);
         self
     }
 
@@ -495,6 +523,12 @@ impl<T: RealScalar> Ts<T> {
         self.bdf.1 = o.read("ts_bdf_start", self.bdf.1, start)?;
         let ex = "BDF guesses each step by extrapolating the past states";
         self.bdf.2 = o.read("ts_bdf_initial_guess_extrapolate", self.bdf.2, ex)?;
+        self.ssp.0 = o.read("ts_ssp_type", self.ssp.0, "SSP method")?;
+        let stages = "stages of the SSP method";
+        let default = "5 for rks2, 9 for rks3";
+        self.ssp.1 = o
+            .read_optional("ts_ssp_num_stages", default, stages)?
+            .or(self.ssp.1);
         c.t0 = o.read("ts_init_time", c.t0, "initial time")?;
         c.dt = o.read("ts_time_step", c.dt, "initial step size")?;
         c.max_time = o.read("ts_max_time", c.max_time, "final time")?;
@@ -568,6 +602,14 @@ impl<T: RealScalar> Ts<T> {
             TsType::Arkimex => Box::new(Arkimex {
                 tab: tableau::arkimex(&self.arkimex_type)?,
             }),
+            TsType::Ssp => {
+                let (kind, stages) = self.ssp;
+                let default = if kind == SspType::Rks3 { 9 } else { 5 };
+                Box::new(Ssp {
+                    kind,
+                    stages: stages.unwrap_or(default),
+                })
+            }
             TsType::Bdf => {
                 let (order, start, extrapolate) = self.bdf;
                 ensure!(

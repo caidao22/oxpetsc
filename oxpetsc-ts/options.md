@@ -4,13 +4,15 @@ Time stepper (TS):
 
 | Option | Values | Default | Description |
 | --- | --- | --- | --- |
-| `-ts_type` | `(euler\|beuler\|cn\|dirk\|rk\|arkimex\|bdf)` | `rk` | integrator family |
+| `-ts_type` | `(euler\|beuler\|cn\|dirk\|rk\|arkimex\|bdf\|ssp)` | `rk` | integrator family |
 | `-ts_rk_type` | `string` | `3bs` | RK method |
 | `-ts_dirk_type` | `string` | `es213sal` | DIRK method |
 | `-ts_arkimex_type` | `string` | `3` | ARKIMEX method |
 | `-ts_bdf_order` | `int` | `2` | order of BDF, 1 to 6 |
 | `-ts_bdf_start` | `(half\|dirk)` | `half` | start of BDF: half (PETSc's half step) or dirk |
 | `-ts_bdf_initial_guess_extrapolate` | `bool` | `true` | BDF guesses each step by extrapolating the past states |
+| `-ts_ssp_type` | `(rks2\|rks3\|rk104)` | `rks2` | SSP method |
+| `-ts_ssp_num_stages` | `int` | `5 for rks2, 9 for rks3` | stages of the SSP method |
 | `-ts_init_time` | `real` | `0` | initial time |
 | `-ts_time_step` | `real` | `0.1` | initial step size |
 | `-ts_max_time` | `real` | `5` | final time |

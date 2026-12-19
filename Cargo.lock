@@ -600,6 +600,7 @@ dependencies = [
  "oxpetsc-core",
  "oxpetsc-dm",
  "oxpetsc-fe",
+ "oxpetsc-fv",
  "oxpetsc-ksp",
  "oxpetsc-mat",
  "oxpetsc-snes",
@@ -639,6 +640,18 @@ dependencies = [
  "oxpetsc-core",
  "oxpetsc-dm",
  "oxpetsc-ksp",
+ "oxpetsc-mat",
+ "oxpetsc-snes",
+ "oxpetsc-ts",
+ "oxpetsc-vec",
+]
+
+[[package]]
+name = "oxpetsc-fv"
+version = "0.1.0"
+dependencies = [
+ "oxpetsc-core",
+ "oxpetsc-dm",
  "oxpetsc-mat",
  "oxpetsc-snes",
  "oxpetsc-ts",

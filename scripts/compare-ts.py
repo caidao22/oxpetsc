@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares oxpetsc's time integration examples and their adjoints with PETSc's src/ts/tutorials.
 
-Usage: compare-ts.py (ex20adj|ex5adj|ex9adj|ex45)
+Usage: compare-ts.py (ex20adj|ex5adj|ex9adj|ex45|ex11)
 
 Needs PETSC_DIR and PETSC_ARCH. Builds the C example in target/petsc-ref, outside PETSC_DIR.
 Both runs print the forward steps (-ts_monitor) and the gradients. A configuration passes when
@@ -140,17 +140,62 @@ EX45 = [
     (ex45_meshes(COARSE, [1]), EX45_EXP, [1, 2, 4]),
     (ex45_meshes(COARSE, [1, 2]), EX45_MASS, [1, 2, 4]),
 ]
+# Finite volumes (src/ts/tutorials/ex11.c): advection and shallow water on the Gmsh meshes and a
+# box. Limiters amplify roundoff about twentyfold a step, since C's least-squares weights and
+# geometry round differently, so limited runs take 5 steps. The box has more than one cell per
+# process: C distributes before it refines.
+FV = {"upwind": "| -fv_type upwind | -petscfv_type upwind",
+      "none": "| -fv_type leastsquares -fv_limiter none | "
+              "-petscfv_type leastsquares -petsclimiter_type none"}
+LIMITERS = ["zero", "minmod", "sin", "superbee", "mc", "vanleer", "vanalbada"]
+for lim in LIMITERS:
+    FV[lim] = (f"| -fv_type leastsquares -fv_limiter {lim} | "
+               f"-petscfv_type leastsquares -petsclimiter_type {lim}")
+EX11_MESHES = [
+    # (mesh, advection boundaries, walls, bump)
+    (f"-dm_plex_filename {MESHES}/square-fine.msh", "-bc_inflow 11 -bc_outflow 12",
+     "-bc_wall 11,12", "0.5,0.5"),
+    (f"-dm_plex_filename {MESHES}/square-quad-fine.msh", "-bc_inflow 1,2,4 -bc_outflow 3",
+     "-bc_wall 1,2,3,4", "0.5,0.5"),
+    (f"-dm_plex_filename {MESHES}/annulus.msh", "-bc_inflow 100 -bc_outflow 101",
+     "-bc_wall 100,101", "2,0"),
+    ("-dm_plex_simplex 0 -dm_plex_box_faces 16,16", "-bc_inflow 1,2,4 -bc_outflow 3",
+     "-bc_wall 1,2,3,4", "0.5,0.5"),
+]
+
+
+def ex11_configs(advect, wall, bump):
+    adv = f"{advect} -monitor solution,error -ts_max_steps 10"
+    bmp = (f"{advect} -advect_sol_type bump -advect_bump_center {bump} "
+           "-advect_bump_radius 0.2 -monitor solution -ts_max_steps 5")
+    sw = f"-physics sw {wall} -monitor height,speed,energy"
+    hll = f"{sw} -sw_riemann hll"
+    return [
+        f"{adv} {FV['upwind']}", f"{adv} {FV['none']}", f"{bmp} {FV['sin']}",
+        f"{bmp} {FV['minmod']}", f"{sw} -ts_max_steps 10 {FV['upwind']}",
+        f"{hll} -ts_max_steps 10 {FV['upwind']}",
+        f"{sw} -ts_max_steps 10 -ufv_cfl 1 {FV['none']}",
+        f"{sw} -ts_max_steps 10 -ts_ssp_type rks3 -ts_ssp_num_stages 4 -ufv_cfl 2 {FV['upwind']}",
+        f"{sw} -ts_max_steps 10 -ts_ssp_type rk104 {FV['upwind']}",
+    ] + [f"{hll} -ts_max_steps 5 {FV[lim]}" for lim in LIMITERS]
+
+
+EX11 = [([""], [f"{m} {c}" for m, a, w, b in EX11_MESHES for c in ex11_configs(a, w, b)],
+         [1, 2, 4])]
 EXAMPLES = {
     # Uniprocessor; C's default trajectory type writes files.
     "ex20adj": (EX20ADJ, [1], "-ts_trajectory_type memory"),
     "ex5adj": (EX5ADJ, [1, 2, 4], "-ts_trajectory_type memory -ts_adjoint_view_solution"),
     "ex9adj": (EX9ADJ, [1], "-ts_trajectory_type memory"),
     "ex45": (EX45, None, "-snes_monitor -ksp_converged_reason"),
+    "ex11": (EX11, None, "-ufv_vtk_interval 0"),
 }
 # Options for C only.
-C_DEFAULTS = {"ex45": "-dm_plex_boundary_label marker"}
+C_DEFAULTS = {"ex45": "-dm_plex_boundary_label marker",
+              "ex11": "-dm_plex_separate_marker -dm_plex_adj_cone -dm_plex_adj_closure 0 "
+                      "-dm_distribute_overlap 1"}
 
-UNUSED = re.compile(r"WARNING! |There (is|are) \d+ unused|Option left: ")
+UNUSED = re.compile(r"WARNING! |There (is|are) (\d+|one) unused|Option left: ")
 NUMBER = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?")
 
 
@@ -170,7 +215,7 @@ def parse(out):
             # CG and GMRES report CONVERGED_ATOL when a breakdown makes the residual estimate
             # exactly zero, which depends on roundoff when one step solves the system.
             line = line.replace("CONVERGED_ATOL", "CONVERGED_RTOL")
-            lines.append(NUMBER.sub("#", line))
+            lines.append(" ".join(NUMBER.sub("#", line).split()))
             numbers.append([float(m.group(0)) for m in NUMBER.finditer(line)])
     return steps, lines, numbers
 
@@ -194,8 +239,9 @@ def main():
     cc = re.search(r"^CC = (.*)$", variables, re.M).group(1)
     mpiexec = os.environ.get("MPIEXEC") or re.search(r"^MPIEXEC = (.*)$", variables, re.M).group(1)
     source = next(Path(petsc_dir, "src/ts/tutorials").rglob(f"{example}.c"))
-    extra = [str(source.parent / "reaction_diffusion.c"), f"-I{source.parent}"] \
-        if example == "ex5adj" else []
+    extra = [f"-I{source.parent}"]
+    if example == "ex5adj":
+        extra.append(str(source.parent / "reaction_diffusion.c"))
     subprocess.run(
         [cc, "-O1", f"-I{petsc_dir}/include", f"-I{prefix}/include", str(source), *extra,
          "-o", str(out / example), f"-L{prefix}/lib", f"-Wl,-rpath,{prefix}/lib", "-lpetsc",
@@ -234,6 +280,8 @@ def main():
                         ok = ok and d <= RTOL * abs(a) + ATOL * scale
             failures += not ok
             label = re.sub(r"-dm_plex_filename \S*/|-4\.1-ascii|\.msh", "", " ".join(cfg.split()))
+            label = re.sub(r"-petscfv_type \S+|-petsclimiter_type \S+|\|", "", label)
+            label = " ".join(label.split())
             label = re.sub(r"-temp_petscspace_degree ", "P", label)
             print(f"{np:<3} {label:<100} {len(c_steps) - 1:>5} {worst:>12.2e} "
                   f"{'ok' if ok else 'MISMATCH'}")

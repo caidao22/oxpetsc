@@ -3,7 +3,8 @@
 use crate::model::Part;
 use crate::tableau::{ArkTableau, DirkTableau, RkTableau};
 use crate::tape::{Method, Slot, Step, StepContext};
-use oxpetsc_core::{RealScalar, Result, bail};
+use crate::ts::SspType;
+use oxpetsc_core::{RealScalar, Result, bail, ensure};
 use std::sync::Arc;
 
 /// A diagonally implicit Runge-Kutta method from a tableau (PETSc's `TSDIRK`), for models
@@ -200,6 +201,119 @@ impl<T: RealScalar> Method<T> for Arkimex {
             order: tab.order,
             keep: Vec::new(),
             quadrature,
+        }))
+    }
+}
+
+/// The strong stability preserving Runge-Kutta methods of PETSc's `TSSSP`, in its low-storage
+/// forms: `rks2` (order 2, any number of stages), `rks3` (order 3, a square number of stages),
+/// and `rk104` (order 4, ten stages).
+#[derive(Clone, Debug)]
+pub(crate) struct Ssp {
+    pub(crate) kind: SspType,
+    pub(crate) stages: usize,
+}
+
+impl<T: RealScalar> Method<T> for Ssp {
+    fn name(&self) -> String {
+        format!("ssp {:?} with {} stages", self.kind, self.stages)
+    }
+
+    fn has_error_estimate(&self) -> bool {
+        false
+    }
+
+    fn step(&mut self, cx: &mut StepContext<'_, T>, t: f64, h: f64) -> Result<Option<Step>> {
+        let u = cx.input();
+        // Each stage's slope input, time, and weight in the step's sum of slopes.
+        let mut nodes = Vec::new();
+        let mut stage = |cx: &mut StepContext<'_, T>, c: f64, w: Slot, b: f64| {
+            nodes.push((h * b, t + c * h, w));
+            cx.slope(t + c * h, w, Part::Full)
+        };
+        let (output, order) = match self.kind {
+            SspType::Rks2 => {
+                let s = self.stages;
+                ensure!(s >= 2, ArgWrong, "rks2 needs at least 2 stages, not {s}");
+                let r = s as f64 - 1.0;
+                let mut w = u;
+                for i in 0..s - 1 {
+                    let f = stage(cx, i as f64 / r, w, 1.0 / s as f64)?;
+                    w = cx.lin(&[(1.0, w), (h / r, f)])?;
+                }
+                let f = stage(cx, 1.0, w, 1.0 / s as f64)?;
+                let s = s as f64;
+                (cx.lin(&[((s - 1.0) / s, w), (h / s, f), (1.0 / s, u)])?, 2)
+            }
+            SspType::Rks3 => {
+                let s = self.stages;
+                let n = ((s as f64).sqrt() + 0.001) as usize;
+                ensure!(
+                    n * n == s && n >= 2,
+                    ArgWrong,
+                    "rks3 needs a square number of stages, at least 4, not {s}"
+                );
+                let (r, nf) = ((s - n) as f64, n as f64);
+                let c = |i: usize| {
+                    if i < n * (n + 1) / 2 {
+                        i as f64 / r
+                    } else {
+                        (i - n) as f64 / r
+                    }
+                };
+                // Weights: the stages folded into the special stage count (n-1)/(2n-1).
+                let (first, special) = ((n - 1) * (n - 2) / 2, n * (n + 1) / 2 - 1);
+                let fold = (nf - 1.0) / (2.0 * nf - 1.0);
+                let b = |i: usize| {
+                    if (first..=special).contains(&i) {
+                        fold / r
+                    } else {
+                        1.0 / r
+                    }
+                };
+                let mut w = u;
+                let mut w1 = u;
+                for i in 0..s {
+                    if i == first {
+                        w1 = w;
+                    }
+                    let f = stage(cx, c(i), w, b(i))?;
+                    w = if i == special {
+                        let a = nf / (2.0 * nf - 1.0);
+                        cx.lin(&[
+                            (a, w1),
+                            ((nf - 1.0) * h / (r * (2.0 * nf - 1.0)), f),
+                            (fold, w),
+                        ])?
+                    } else {
+                        cx.lin(&[(1.0, w), (h / r, f)])?
+                    };
+                }
+                (w, 3)
+            }
+            SspType::Rk104 => {
+                let c = [0.0, 1.0, 2.0, 3.0, 4.0, 2.0, 3.0, 4.0, 5.0].map(|x| x / 6.0);
+                let mut w = u;
+                for &ci in &c[..5] {
+                    let f = stage(cx, ci, w, 0.1)?;
+                    w = cx.lin(&[(1.0, w), (h / 6.0, f)])?;
+                }
+                let w1 = cx.lin(&[(1.0 / 25.0, u), (9.0 / 25.0, w)])?;
+                w = cx.lin(&[(15.0, w1), (-5.0, w)])?;
+                for &ci in &c[5..] {
+                    let f = stage(cx, ci, w, 0.1)?;
+                    w = cx.lin(&[(1.0, w), (h / 6.0, f)])?;
+                }
+                let f = stage(cx, 1.0, w, 0.1)?;
+                (cx.lin(&[(3.0 / 5.0, w), (h / 10.0, f), (1.0, w1)])?, 4)
+            }
+        };
+        Ok(Some(Step {
+            output,
+            error: None,
+            order,
+            keep: Vec::new(),
+            quadrature: nodes,
         }))
     }
 }

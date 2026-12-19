@@ -43,6 +43,7 @@ compare:
 	scripts/compare-ts.py ex5adj
 	scripts/compare-ts.py ex9adj
 	scripts/compare-ts.py ex45
+	scripts/compare-ts.py ex11
 	scripts/compare-ksp.py ex29
 
 compare-cuda:
