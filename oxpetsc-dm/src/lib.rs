@@ -28,7 +28,7 @@ mod vtu;
 pub use ad::{AdJacobian, AdProduct};
 pub use da::{Boundary, Da, DaBuilder, GhostedView, GridPoint, OwnedViewMut, Region, Stencil};
 pub use device::{DeviceKernels, load_device_kernels};
-pub use mesh::{CellType, Group, Mesh};
+pub use mesh::{CellType, Group, Mesh, TENSOR_CORNERS};
 pub use point::{Patch, PointFunction};
 pub use residual::GridResidual;
 pub use vtu::{Location, VtuField};

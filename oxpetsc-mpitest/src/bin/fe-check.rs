@@ -1,13 +1,14 @@
-//! Checks finite elements on a distributed mesh: AD Jacobians against AD products and colored
-//! finite differences, and a solve, with constraints on the whole boundary or on some components
-//! and boundary terms; p-multigrid on P2; and time steps with their gradients, Hessian products,
-//! and tangents, with the gradients against central differences. Prints norms that must not depend on the
-//! number of processes. Run it with any number of processes.
+//! Checks finite elements on distributed meshes of simplices, quadrilaterals, and hexahedra: AD
+//! Jacobians against AD products and colored finite differences, and a solve, with constraints on
+//! the whole boundary or on some components and boundary terms; p-multigrid on degree 2; and time
+//! steps with their gradients, Hessian products, and tangents, with the gradients against central
+//! differences. Prints norms that must not depend on the number of processes. Run it with any
+//! number of processes.
 
 use oxpetsc::{
-    Env, FacetPoint, FdColoring, FeCost, FeModel, FeOde, FeResidual, FeTerms, FeTimeModel,
-    HessianProduct, Integrands, Mesh, NonlinearProblem, NormType, Options, Params, QuadPoint,
-    Result, Scalar, Snes, Space, SpaceBuilder, Ts, Vector,
+    CellType, Env, FacetPoint, FdColoring, FeCost, FeModel, FeOde, FeResidual, FeTerms,
+    FeTimeModel, HessianProduct, Integrands, Mesh, NonlinearProblem, NormType, Options, Params,
+    QuadPoint, Result, Scalar, Snes, Space, SpaceBuilder, Ts, Vector,
 };
 
 /// `C` coupled components: f0 = u_c^3 + u_0 u_c + sin(x . 1), f1 = (1 + u_c^2) grad u_c +
@@ -99,37 +100,52 @@ fn check<const C: usize, const D: usize>(
     ])
 }
 
-/// p-multigrid on P2 with three components: P1 below, then smoothed aggregation once P1 has
-/// more than 1000 rows. Returns the solution's norm, after checking it against the default solver's
-/// and the levels and iterations. The coarsest level's LU needs faer.
+/// p-multigrid on degree 2 with `C` components: degree 1 below, then smoothed aggregation
+/// once degree 1 has more than 1000 rows. Returns the solution's norm, after checking it against
+/// the default solver's, and the levels and iterations. The coarsest level's LU needs faer.
 #[cfg(feature = "faer")]
-fn mg_check(mesh: &Mesh, reference: &[f64; 3]) -> Result<f64> {
+fn mg_check<const C: usize>(mesh: &Mesh) -> Result<f64> {
     let space = SpaceBuilder::new(mesh)
         .degree(2)
-        .components(3)
+        .components(C)
         .dirichlet_boundary()
         .build()?;
-    let mut p: FeResidual<f64, _, 3, 2> = FeResidual::new(&space, &Nonlinear)?;
-    let mut u = space.global_vector();
-    space.interpolate(|x| vec![0.5 + 0.3 * x[0]; 3], &mut u)?;
-    let options = Options::new();
-    options.parse_str("-ksp_type gmres -ksp_rtol 1e-10 -pc_type mg");
-    let mut snes = Snes::new(mesh.comm());
-    snes.set_from_options(&options)?;
-    snes.set_tolerances(1e-12, 1e-10, 1e-12)?;
-    let info = snes.solve(&mut p, &mut u)?;
-    assert!(info.reason.converged(), "{info:?}");
+    let mut p: FeResidual<f64, _, C, 2> = FeResidual::new(&space, &Nonlinear)?;
+    let solve = |p: &mut FeResidual<f64, _, C, 2>, opts: &str| -> Result<_> {
+        let mut u = space.global_vector();
+        space.interpolate(|x| vec![0.5 + 0.3 * x[0]; C], &mut u)?;
+        let options = Options::new();
+        options.parse_str(opts);
+        let mut snes = Snes::new(mesh.comm());
+        snes.set_from_options(&options)?;
+        snes.set_tolerances(1e-12, 1e-10, 1e-12)?;
+        let info = snes.solve(p, &mut u)?;
+        assert!(info.reason.converged(), "{opts}: {info:?}");
+        Ok((u.norm(NormType::Two)?, info, snes))
+    };
+    let (reference, _, _) = solve(&mut p, "-ksp_rtol 1e-10")?;
+    let (norm, info, snes) = solve(&mut p, "-ksp_type gmres -ksp_rtol 1e-10 -pc_type mg")?;
     let rows = snes.ksp().mg().expect("multigrid").level_rows();
     assert!(rows.len() >= 3 && rows[1] > 1000, "levels {rows:?}");
     assert!(
         info.linear_iterations <= 12 * info.iterations,
         "{info:?} on levels {rows:?}"
     );
-    let norm = u.norm(NormType::Two)?;
     assert!(
-        (norm - reference[2]).abs() <= 1e-9 * norm,
-        "{norm} against {reference:?}"
+        (norm - reference).abs() <= 1e-9 * norm,
+        "{norm} against {reference}"
     );
+    // -mg_levels caps the levels, aggregation's included.
+    for levels in [2, 3] {
+        let opts = format!("-ksp_type gmres -ksp_rtol 1e-10 -pc_type mg -mg_levels {levels}");
+        let (capped, _, snes) = solve(&mut p, &opts)?;
+        let rows = snes.ksp().mg().expect("multigrid").level_rows();
+        assert_eq!(rows.len(), levels, "{opts}: levels {rows:?}");
+        assert!(
+            (capped - reference).abs() <= 1e-9 * capped,
+            "{opts}: {capped} against {reference}"
+        );
+    }
     Ok(norm)
 }
 
@@ -284,6 +300,39 @@ fn ts_check(mesh: &Mesh) -> Result<Vec<f64>> {
     Ok(out)
 }
 
+/// The unit cube of `n^3` hexahedra, distorted inside so they are not parallelepipeds, on
+/// process 0. Collective.
+fn hex_box(world: &oxpetsc::Comm, n: usize) -> Result<Mesh> {
+    let (mut coords, mut cells) = (Vec::new(), Vec::new());
+    if world.rank() == 0 {
+        let m = n + 1;
+        for k in 0..m {
+            for j in 0..m {
+                for i in 0..m {
+                    let x = [i, j, k].map(|a| a as f64 / n as f64);
+                    let bump: f64 = x
+                        .iter()
+                        .map(|&t| (std::f64::consts::PI * t).sin())
+                        .product();
+                    coords.extend([x[0] + 0.08 * bump, x[1] - 0.04 * bump, x[2] + 0.06 * bump]);
+                }
+            }
+        }
+        let id = |i: usize, j: usize, k: usize| (i + m * (j + m * k)) as i32;
+        for k in 0..n {
+            for j in 0..n {
+                for i in 0..n {
+                    for z in [k, k + 1] {
+                        cells.extend([id(i, j, z), id(i + 1, j, z), id(i + 1, j + 1, z)]);
+                        cells.push(id(i, j + 1, z));
+                    }
+                }
+            }
+        }
+    }
+    Mesh::from_arrays(world, CellType::Hexahedron, cells, coords, Vec::new())
+}
+
 fn main() -> Result<()> {
     let env = Env::init()?;
     let world = env.world();
@@ -291,6 +340,8 @@ fn main() -> Result<()> {
     let square = Mesh::read_gmsh(world, format!("{dir}/square-4.1-bin.msh"))?.distribute()?;
     let cube = Mesh::read_gmsh(world, format!("{dir}/cube-2.2-ascii.msh"))?.distribute()?;
     let sides = Mesh::read_gmsh(world, format!("{dir}/box.msh"))?.distribute()?;
+    let quads = Mesh::read_gmsh(world, format!("{dir}/square-quad.msh"))?.distribute()?;
+    let hexes = hex_box(world, 4)?.distribute()?;
     let mut norms = Vec::new();
     for degree in [1, 2] {
         norms.extend(check::<1, 2>(&square, degree, false)?);
@@ -298,12 +349,23 @@ fn main() -> Result<()> {
         norms.extend(check::<1, 3>(&cube, degree, false)?);
         norms.extend(check::<3, 3>(&cube, degree, false)?);
         norms.extend(check::<2, 2>(&sides, degree, true)?);
+        norms.extend(check::<2, 2>(&quads, degree, false)?);
+        norms.extend(check::<2, 2>(&quads, degree, true)?);
+        // One component on Q2 hexahedra, whose AD Jacobians and colorings are long for three.
+        if degree == 1 {
+            norms.extend(check::<3, 3>(&hexes, degree, false)?);
+        } else {
+            norms.extend(check::<1, 3>(&hexes, degree, false)?);
+        }
     }
-    let fine = Mesh::read_gmsh(world, format!("{dir}/square-fine.msh"))?.distribute()?;
-    let reference = check::<3, 2>(&fine, 2, false)?;
-    norms.extend(reference);
     #[cfg(feature = "faer")]
-    norms.push(mg_check(&fine, &reference)?);
+    for (file, components) in [("square-fine", 3), ("square-quad-fine", 2)] {
+        let fine = Mesh::read_gmsh(world, format!("{dir}/{file}.msh"))?.distribute()?;
+        norms.push(match components {
+            3 => mg_check::<3>(&fine)?,
+            _ => mg_check::<2>(&fine)?,
+        });
+    }
     norms.extend(ts_check(&sides)?);
     if world.rank() == 0 {
         let norms: Vec<String> = norms.iter().map(|n| format!("{n:.15e}")).collect();

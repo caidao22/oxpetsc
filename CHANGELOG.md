@@ -67,7 +67,9 @@ Changes that users see. oxpetsc has not had a release yet.
 - p-multigrid: with `-pc_type mg`, P2 finite element problems (SNES and TS stage solves)
   coarsen to P1 on the same mesh, then by smoothed aggregation. Aggregation continues below
   any hierarchy whose coarsest level has more than 1000 rows (`-mg_aggregate_coarse`, on by
-  default) unless `-mg_levels` is set, so P1 problems get it too. `Mg::level_rows` gives
+  default), so P1 problems get it too. `-mg_levels` caps the levels in all, aggregation's
+  included; a hierarchy that has fewer (`Hierarchy::max_levels`) leaves the rest to
+  aggregation. `Mg::level_rows` gives
   the sizes of the levels built.
 - `Sf::bcast_blocks` and `Sf::reduce_blocks` move several values per root and combine leaves
   into roots.
@@ -97,6 +99,10 @@ Changes that users see. oxpetsc has not had a release yet.
 - Dirichlet conditions on some components (`SpaceBuilder::dirichlet_components`) and natural
   boundary terms on mesh groups (`SpaceBuilder::natural`, `FeModel::boundary` with
   `FacetPoint`). `examples/ex17.rs` ports SNES ex17 (linear elasticity).
+- Quadrilaterals and hexahedra (`CellType::Quadrilateral`, `CellType::Hexahedron`) from Gmsh
+  files or arrays, with Q1 and Q2 Lagrange spaces and Gauss tensor quadrature. Spaces, models,
+  p-multigrid, and VTU output take them as they take simplices; a mesh holds one cell type.
+  Test meshes `square-quad` and `cube-hex` (with `-fine` variants) are in `oxpetsc-dm/meshes`.
 - Time-dependent finite elements: `FeTimeModel` gives stiff and nonstiff integrands and a mass
   per component at `(t, p)`, and Dirichlet values as functions of time; `FeOde` binds it to a
   space for `Ts`, with the consistent mass (its own solver, prefix `mass_`) or the lumped mass
@@ -222,8 +228,8 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ### Testing against PETSc
 
-- `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex12, ex17, ex20adj, ex5adj, ex9adj, and
-  ex45 beside their ports in 1016 configurations on 1, 2, and 4 processes; `make compare-cuda`
+- `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex12, ex17, ex20adj, ex5adj, ex9adj,
+  ex45, and ex29 beside their ports in 1797 configurations on 1, 2, and 4 processes; `make compare-cuda`
   runs ex2 on the GPU beside PETSc's CUDA build in 108, and `make compare-hypre` runs ex2 with
   BoomerAMG beside PCHYPRE in 126.
 - `scripts/bench.py` times the ports against an optimized PETSc, on the CPU, with `GPU=1`, or with

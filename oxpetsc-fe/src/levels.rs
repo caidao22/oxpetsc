@@ -1,27 +1,30 @@
-//! The degree levels of a P2 space for multigrid (p-multigrid): P1 on the same mesh below it.
+//! The degree levels of a degree-2 space for multigrid (p-multigrid): degree 1 on the same mesh
+//! below it.
 
 use crate::Space;
-use crate::element::local_edges;
 use oxpetsc_core::{GlobalIndex, Result, Scalar, bail};
 use oxpetsc_ksp::mg::Hierarchy;
 use oxpetsc_mat::{CsrMat, MatBuilder};
 use oxpetsc_vec::{Layout, Sf};
 use std::sync::{Arc, OnceLock};
 
-/// P2 over P1 on one mesh, as a [`Hierarchy`] of two levels. The P1 values are the P2 values at
-/// the vertices, with the same constraints; P1 interpolates onto P2 exactly, edge midpoints
-/// taking the mean of their ends. The matrices are built at first use.
+/// Degree 2 over degree 1 on one mesh (P2 over P1, Q2 over Q1), as a [`Hierarchy`] of two
+/// levels. The degree-1 values are the degree-2 values at the vertices, with the same
+/// constraints; degree 1 interpolates onto degree 2 exactly, each other node taking the mean of
+/// its entity's vertices (an edge's ends, a face's or cell's corners). The matrices are built at
+/// first use.
 pub(crate) struct DegreeLevels<T: Scalar> {
-    // Per node and component of the P2 space: the free slot, or negative if constrained.
+    // Per node and component of the degree-2 space: the free slot, or negative if constrained.
     slots: Vec<i64>,
     components: usize,
-    // Nodes below this are vertices; edge node n has the ends edges[n - vertices].
+    // Nodes below this are vertices; node n has the vertices parents[ptr[n - vertices]..].
     vertices: usize,
-    edges: Vec<[u32; 2]>,
+    ptr: Vec<usize>,
+    parents: Vec<u32>,
     owned: usize,
     layout: Arc<Layout>,
     sf: Arc<Sf>,
-    // The interpolation P1 -> P2 and the injection P2 -> P1.
+    // The interpolation from degree 1 to 2 and the injection back.
     matrices: OnceLock<(CsrMat<T>, CsrMat<T>)>,
 }
 
@@ -31,20 +34,18 @@ impl<T: Scalar> DegreeLevels<T> {
         if space.degree() != 2 {
             return None;
         }
-        let nv = space.dim() + 1;
         let vertices = space.mesh().num_vertices();
-        let mut edges = vec![[0, 0]; space.num_nodes() - vertices];
-        let per = space.nodes_per_cell();
-        for cell in space.cell_nodes.chunks_exact(per) {
-            for (e, &(i, j)) in local_edges(nv).iter().enumerate() {
-                edges[cell[nv + e] as usize - vertices] = [cell[i], cell[j]];
-            }
+        let (mut ptr, mut parents) = (vec![0], Vec::new());
+        for n in vertices..space.num_nodes() {
+            parents.extend_from_slice(space.node_vertices(n));
+            ptr.push(parents.len());
         }
         Some(DegreeLevels {
             slots: space.slots.clone(),
             components: space.components(),
             vertices,
-            edges,
+            ptr,
+            parents,
             owned: space.owned_free,
             layout: space.layout().clone(),
             sf: space.sf().clone(),
@@ -86,7 +87,7 @@ impl<T: Scalar> DegreeLevels<T> {
         let fine_start = self.layout.start();
         let mut interp = MatBuilder::new(&self.layout, &coarse)?;
         let mut inject = MatBuilder::new(&coarse, &self.layout)?;
-        let half = T::from_f64(0.5);
+
         for (i, &s) in self.slots.iter().enumerate() {
             if !owned.contains(&s) {
                 continue;
@@ -98,10 +99,13 @@ impl<T: Scalar> DegreeLevels<T> {
                 interp.add(row, col, T::one())?;
                 inject.add(col, row, T::one())?;
             } else {
-                // Constrained ends give nothing: corrections vanish there.
-                for end in self.edges[node - self.vertices] {
+                // Constrained vertices give nothing: corrections vanish there.
+                let h = node - self.vertices;
+                let ends = &self.parents[self.ptr[h]..self.ptr[h + 1]];
+                let weight = T::from_f64(1.0 / ends.len() as f64);
+                for &end in ends {
                     if let Some(col) = p1_of(self.slots[end as usize * nc + k]) {
-                        interp.add(row, col, half)?;
+                        interp.add(row, col, weight)?;
                     }
                 }
             }
@@ -116,13 +120,17 @@ impl<T: Scalar> Hierarchy<T> for DegreeLevels<T> {
         2
     }
 
+    fn max_levels(&self) -> Option<usize> {
+        Some(2)
+    }
+
     fn interpolations(&self, levels: usize) -> Result<Vec<CsrMat<T>>> {
         match levels {
             1 => Ok(Vec::new()),
             2 => Ok(vec![self.matrices()?.0.clone()]),
             _ => bail!(
                 OutOfRange,
-                "a P2 space has 2 degree levels, not {levels}; smoothed aggregation continues below"
+                "a degree-2 space has 2 degree levels, not {levels}"
             ),
         }
     }
@@ -139,15 +147,19 @@ impl<T: Scalar> Hierarchy<T> for DegreeLevels<T> {
 mod tests {
     use super::*;
     use crate::SpaceBuilder;
-    use crate::testmesh::cube;
+    use crate::testmesh::{cube, tensor_cube};
     use oxpetsc_vec::Vector;
 
-    /// Linear functions that vanish where constrained are reproduced on P2, and injection undoes
-    /// interpolation.
+    /// Linear functions that vanish where constrained are reproduced on degree 2, and injection
+    /// undoes interpolation, on simplices and on distorted quadrilaterals and hexahedra.
     #[test]
-    fn interpolation_is_exact_on_p1() {
-        for dim in [2, 3] {
-            let mesh = cube(dim, 3);
+    fn interpolation_is_exact_on_degree_1() {
+        for (dim, tensor) in [(2, false), (3, false), (2, true), (3, true)] {
+            let mesh = if tensor {
+                tensor_cube(dim, 3)
+            } else {
+                cube(dim, 3)
+            };
             let space = SpaceBuilder::new(&mesh)
                 .degree(2)
                 .components(2)
@@ -171,7 +183,7 @@ mod tests {
             p.mult(&coarse, &mut back).unwrap();
             let pairs = back.as_slice().iter().zip(fine.as_slice());
             let err = pairs.fold(0.0, |e: f64, (a, b)| e.max((a - b).abs()));
-            assert!(err < 1e-14, "dim {dim}: error {err}");
+            assert!(err < 1e-14, "dim {dim} {tensor}: error {err}");
         }
     }
 }

@@ -4,14 +4,18 @@
 Usage: bench.py (ex2|ex19|ex5adj|ex12|ex17|ex45|ex29)
 
 Needs PETSC_DIR and PETSC_ARCH (an optimized PETSc build). Builds the C tutorial in
-target/petsc-bench. Reports the best of REPEAT runs of each configuration. Times are the maximum
-over processes. C_OPTS adds options to the C runs only, for example "-vec_mdot_use_gemv 0".
+target/petsc-bench. Reports the best of REPEAT runs of each configuration, or one run when it
+takes more than 30 seconds. Times are the maximum over processes, and iteration counts the sum
+over the run's solves. C_OPTS adds options to the C runs only, for example
+"-vec_mdot_use_gemv 0".
 Options after "|" in a configuration go to oxpetsc only, for example ex19's AD Jacobian; a third
 entry gives C's options when they differ, as for BoomerAMG.
 BLAS runs single-threaded, so it does not oversubscribe the MPI processes.
 
 The finite element examples run on meshes that Gmsh (GMSH, default gmsh) generates from
-oxpetsc-dm/meshes/*.geo into target/petsc-bench/meshes on first use.
+oxpetsc-dm/meshes/*.geo into target/petsc-bench/meshes on first use: triangles and tetrahedra
+(square, cube) and quadrilaterals and hexahedra (quad, hex); MESHES selects some, for example
+MESHES="quad hex".
 
 With GPU=1, both run on the GPU: C with -vec_type cuda -mat_type aijcusparse (or the example's
 c_gpu options), oxpetsc with -device cuda, on PROCS processes (default 1). GPU kernels run
@@ -26,8 +30,10 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 REPEAT = int(os.environ.get("REPEAT", "3"))
+SLOW = 30.0  # seconds; a run this long is not repeated
 C_OPTS = os.environ.get("C_OPTS", "").split()
 GPU = os.environ.get("GPU") == "1"
 HYPRE = os.environ.get("HYPRE") == "1"
@@ -146,7 +152,9 @@ EXAMPLES = {
         "source": "src/snes/tutorials/ex12.c",
         "c_opts": "-dm_plex_boundary_label marker -quiet",
         "events": ["SNESSolve", "SNESFunctionEval", "SNESJacobianEval", "KSPSolve", "PCSetUp"],
-        "configs": [("cg+jacobi", "-ksp_type cg -pc_type jacobi -ksp_rtol 1e-8"),
+        # Jacobi solves stop at 300 iterations, as on ex2's large grid, so they compare the time
+        # per iteration.
+        "configs": [("cg+jacobi", "-ksp_type cg -pc_type jacobi -ksp_rtol 1e-8 -ksp_max_it 300"),
                     ("cg+sa", "-ksp_type cg -pc_type sa -ksp_rtol 1e-8",
                      "-ksp_type cg -pc_type gamg -ksp_rtol 1e-8"),
                     # p-multigrid (P2 only): P1, then smoothed aggregation.
@@ -170,7 +178,8 @@ EXAMPLES = {
         "source": "src/snes/tutorials/ex17.c",
         "c_opts": "-dm_plex_boundary_label marker",
         "events": ["SNESSolve", "SNESFunctionEval", "SNESJacobianEval", "KSPSolve", "PCSetUp"],
-        "configs": [("elas+cg", "-sol_type elas_quad -ksp_type cg -pc_type jacobi -ksp_rtol 1e-8"),
+        "configs": [("elas+cg", "-sol_type elas_quad -ksp_type cg -pc_type jacobi -ksp_rtol 1e-8 "
+                     "-ksp_max_it 300"),
                     ("elas+sa", "-sol_type elas_quad -ksp_type cg -pc_type sa -ksp_rtol 1e-8",
                      "-sol_type elas_quad -ksp_type cg -pc_type gamg -ksp_rtol 1e-8"),
                     ("elas+pmg", "-sol_type elas_quad -ksp_type cg -pc_type mg -ksp_rtol 1e-8",
@@ -206,8 +215,13 @@ EXAMPLES = {
     },
 }
 # Meshes for the finite element examples: a name, the .geo file, and Gmsh's size factor. The
-# square has about 190,000 triangles and the cube about 330,000 tetrahedra.
-MESHES = [("square", "square.geo", "-2", "0.01"), ("cube", "cube.geo", "-3", "0.06")]
+# square has about 190,000 triangles and the cube about 330,000 tetrahedra; the quadrilateral and
+# hexahedral meshes have about as many degree-1 unknowns (183,000 and 32,000). MESHES selects
+# some by name.
+ALL_MESHES = [("square", "square.geo", "-2", "0.01"), ("cube", "cube.geo", "-3", "0.06"),
+              ("quad", "square-quad.geo", "-2", "0.01"), ("hex", "cube-hex.geo", "-3", "0.09")]
+MESHES = [m for m in ALL_MESHES
+          if m[0] in os.environ.get("MESHES", "square cube quad hex").split()]
 
 
 def fe_grids(root, degree_option, opts):
@@ -223,8 +237,9 @@ def fe_grids(root, degree_option, opts):
                             os.path.join(root, "oxpetsc-dm/meshes", geo), "-clscale", scale,
                             "-format", "msh41", "-bin", "-o", path],
                            check=True, capture_output=True)
+        letter = "P" if name in ("square", "cube") else "Q"
         for k in [1] if "-explicit" in opts else [2] if "-pc_type mg" in opts else [1, 2]:
-            grids.append((f"{name} P{k}", f"-dm_plex_filename {path} -{degree_option} {k}",
+            grids.append((f"{name} {letter}{k}", f"-dm_plex_filename {path} -{degree_option} {k}",
                           dim[1:]))
     return grids
 
@@ -269,9 +284,14 @@ def parse_ox(out, events):
 def best(cmd, parse, pattern):
     runs = []
     for _ in range(REPEAT):
+        start = time.monotonic()
         out = run(cmd)
-        m = re.search(pattern, out) if pattern else None
-        runs.append((int(m.group(1)) if m else 0, parse(out)))
+        slow = time.monotonic() - start > SLOW
+        # The sum over the solves, so an extra Newton step shows.
+        its = sum(int(i) for i in re.findall(pattern, out)) if pattern else 0
+        runs.append((its, parse(out)))
+        if slow:
+            break
     its = {r[0] for r in runs}
     assert len(its) == 1, f"iterations vary: {its}"
     keys = runs[0][1].keys()
@@ -319,7 +339,9 @@ def main():
     if CONFIGS:
         configs = [c for c in configs if c[0] in CONFIGS]
     c_opts = ex.get("c_opts", "").split()
-    fe_opts = [] if isinstance(grids, list) else ["-ksp_converged_reason"]
+    # One linear solve to -ksp_rtol 1e-8 leaves the function norm near 1e-8 of the first, so
+    # with the default -snes_rtol 1e-8 roundoff decided whether Newton took a second step.
+    fe_opts = [] if isinstance(grids, list) else ["-ksp_converged_reason", "-snes_rtol", "1e-6"]
     c_gpu = [*ex.get("c_gpu", "-vec_type cuda -mat_type aijcusparse").split(),
              *GPU_TIME] if GPU else []
     ox_gpu = ["-device", "cuda", *GPU_TIME] if GPU else []

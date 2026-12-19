@@ -148,9 +148,12 @@ def ex12_meshes(names, prefix=""):
 
 
 # The fine meshes come from the .geo files: gmsh -2 square.geo -clscale 0.2 -format msh41 -bin -o
-# square-fine.msh, and gmsh -3 cube.geo -clscale 0.4 ... -o cube-fine.msh.
-COARSE = ex12_meshes(["square-4.1-ascii", "cube-4.1-ascii"])
-ALL = COARSE + ex12_meshes(["square-fine", "cube-fine"])
+# square-fine.msh, and gmsh -3 cube.geo -clscale 0.4 ... -o cube-fine.msh; for quadrilaterals and
+# hexahedra square-quad.geo with -clscale 0.175 and cube-hex.geo with -clscale 0.35.
+COARSE_MESHES = ["square-4.1-ascii", "cube-4.1-ascii", "square-quad", "cube-hex"]
+FINE_MESHES = ["square-fine", "cube-fine", "square-quad-fine", "cube-hex-fine"]
+COARSE = ex12_meshes(COARSE_MESHES)
+ALL = COARSE + ex12_meshes(FINE_MESHES)
 EX12 = [(ALL, EX12_LU, [1]), (ALL, EX12_TEST, [1, 2, 4]), (COARSE, EX12_COARSE, [1, 2, 4])]
 # ex17 (elasticity) with the exact solution on the whole boundary; -dmsnes_check prints the
 # discretization error, the residual, and the Taylor test at the exact solution before the solve.
@@ -158,9 +161,12 @@ EX17_SOLS = ["vlap_quad", "elas_quad", "vlap_trig", "elas_trig", "elas_uniform_s
 EX17_LU = [f"-sol_type {s} -dmsnes_check -pc_type lu" for s in EX17_SOLS]
 EX17_CG = [f"-sol_type {s} -dmsnes_check -ksp_type cg -pc_type jacobi" for s in EX17_SOLS + [
     "elas_quad -mu 0.5 -lambda 10", "elas_trig -mu 2 -lambda 0.1"]]
-EX17_COARSE = ex12_meshes(["square-4.1-ascii", "cube-4.1-ascii"], "displacement_")
-EX17_ALL = EX17_COARSE + ex12_meshes(["square-fine", "cube-fine"], "displacement_")
-EX17 = [(EX17_ALL, EX17_LU, [1]), (EX17_COARSE, EX17_CG, [1, 2, 4])]
+EX17_COARSE = ex12_meshes(COARSE_MESHES, "displacement_")
+EX17_ALL = EX17_COARSE + ex12_meshes(FINE_MESHES, "displacement_")
+# On quadrilaterals CG nearly exhausts the space, and C's own norms differ between 1, 2, and 4
+# processes in 5 of these 16 configurations, so they run on the other coarse meshes.
+EX17_CG_MESHES = ex12_meshes([m for m in COARSE_MESHES if m != "square-quad"], "displacement_")
+EX17 = [(EX17_ALL, EX17_LU, [1]), (EX17_CG_MESHES, EX17_CG, [1, 2, 4])]
 # C's ex19 uses finite differences with coloring, and ex14, ex78, and ex12 an exact Jacobian like
 # AD. Each example: configurations, grids, oxpetsc's default options, C's options, processes.
 EXAMPLES = {

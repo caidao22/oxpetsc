@@ -166,8 +166,8 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
 
     /// Adds the integrands `eval` gives at `p` against the test functions to `re`.
     #[inline(always)]
-    fn residual_at<S: Scalar>(
-        p: &Point<'_, D>,
+    fn residual_at<S: Scalar, const N: usize>(
+        p: &Point<'_, D, N>,
         ue: &[S],
         re: &mut [S],
         eval: impl FnOnce(&QuadPoint<S, C, D>, &mut Integrands<S, C, D>),
@@ -181,18 +181,18 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
     /// Adds the residual of cell `c` and its natural facets with values `ue` (node by node) to
     /// `re`.
     #[inline(always)]
-    fn cell_residual<S: Scalar>(&self, c: usize, ue: &[S], re: &mut [S]) {
+    fn cell_residual<S: Scalar, const N: usize>(&self, c: usize, ue: &[S], re: &mut [S]) {
         let s = self.space;
         for q in 0..s.quadrature().len() {
-            let p = cell::cell_point(s, c, q);
+            let p = cell::cell_point::<D, N>(s, c, q);
             Self::residual_at(&p, ue, re, |qp, r| self.model.eval(qp, r));
         }
         for f in cell::facets(s, c) {
-            let (group, n) = (&s.natural_names()[f.group], f.normal);
+            let group = &s.natural_names()[f.group];
             for q in 0..s.facet_quad.len() {
-                let p = cell::facet_point(s, c, f, q);
+                let p = cell::facet_point::<D, N>(s, c, f, q);
                 Self::residual_at(&p, ue, re, |qp, r| {
-                    let fp = cell::facet_point_of(qp, &n);
+                    let fp = cell::facet_point_of(qp, &p.n);
                     self.model.boundary(group, &fp, r)
                 });
             }
@@ -211,41 +211,43 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
         let nn = s.tab.nodes;
         let owned = 0..s.owned_free as i64;
         let (mut ue, mut re) = (vec![S::zero(); nn * C], vec![S::zero(); nn * C]);
-        for c in 0..s.mesh().num_cells() {
-            let nodes = s.cell_nodes(c);
-            for (i, &n) in nodes.iter().enumerate() {
-                for k in 0..C {
-                    let slot = s.slots[n as usize * C + k];
-                    ue[i * C + k] = if slot >= 0 {
-                        value(slot as usize)
-                    } else {
-                        bc(self.bc[(-1 - slot) as usize])
-                    };
+        cell::with_nodes!(s, N => {
+            for c in 0..s.mesh().num_cells() {
+                let nodes = s.cell_nodes(c);
+                for (i, &n) in nodes.iter().enumerate() {
+                    for k in 0..C {
+                        let slot = s.slots[n as usize * C + k];
+                        ue[i * C + k] = if slot >= 0 {
+                            value(slot as usize)
+                        } else {
+                            bc(self.bc[(-1 - slot) as usize])
+                        };
+                    }
                 }
-            }
-            re.fill(S::zero());
-            self.cell_residual(c, &ue, &mut re);
-            for (i, &n) in nodes.iter().enumerate() {
-                for k in 0..C {
-                    let slot = s.slots[n as usize * C + k];
-                    if owned.contains(&slot) {
-                        out(slot as usize, re[i * C + k]);
+                re.fill(S::zero());
+                self.cell_residual::<S, N>(c, &ue, &mut re);
+                for (i, &n) in nodes.iter().enumerate() {
+                    for k in 0..C {
+                        let slot = s.slots[n as usize * C + k];
+                        if owned.contains(&slot) {
+                            out(slot as usize, re[i * C + k]);
+                        }
                     }
                 }
             }
-        }
+        });
     }
 
     /// Adds the cell matrix of the integrands `eval` gives at `p`, at values `ue`, to `ke`, with
     /// derivatives in `L` dual lanes.
     #[inline(always)]
-    fn jacobian_at<const L: usize>(
-        p: &Point<'_, D>,
+    fn jacobian_at<const L: usize, const N: usize>(
+        p: &Point<'_, D, N>,
         ue: &[T],
         ke: &mut [T],
         eval: impl FnOnce(&QuadPoint<Dual<T, L>, C, D>, &mut Integrands<Dual<T, L>, C, D>),
     ) {
-        let (u, grad) = cell::interpolate::<T, C, D>(p, ue);
+        let (u, grad) = cell::interpolate::<T, C, D, N>(p, ue);
         // Inputs: u[k] in lane k, grad[k][d] in lane C + k D + d.
         let qp = QuadPoint {
             u: std::array::from_fn(|k| Dual::<T, L>::variable(u[k], k)),
@@ -287,18 +289,18 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
 
     /// Adds the matrix of cell `c` and its natural facets at values `ue` to `ke`.
     #[inline(always)]
-    fn cell_jacobian<const L: usize>(&self, c: usize, ue: &[T], ke: &mut [T]) {
+    fn cell_jacobian<const L: usize, const N: usize>(&self, c: usize, ue: &[T], ke: &mut [T]) {
         let s = self.space;
         for q in 0..s.quadrature().len() {
-            let p = cell::cell_point(s, c, q);
-            Self::jacobian_at::<L>(&p, ue, ke, |qp, r| self.model.eval(qp, r));
+            let p = cell::cell_point::<D, N>(s, c, q);
+            Self::jacobian_at::<L, N>(&p, ue, ke, |qp, r| self.model.eval(qp, r));
         }
         for f in cell::facets(s, c) {
-            let (group, n) = (&s.natural_names()[f.group], f.normal);
+            let group = &s.natural_names()[f.group];
             for q in 0..s.facet_quad.len() {
-                let p = cell::facet_point(s, c, f, q);
-                Self::jacobian_at::<L>(&p, ue, ke, |qp, r| {
-                    let fp = cell::facet_point_of(qp, &n);
+                let p = cell::facet_point::<D, N>(s, c, f, q);
+                Self::jacobian_at::<L, N>(&p, ue, ke, |qp, r| {
+                    let fp = cell::facet_point_of(qp, &p.n);
                     self.model.boundary(group, &fp, r)
                 });
             }
@@ -334,29 +336,31 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
         let mut ue = vec![T::zero(); n];
         let mut ke = vec![T::zero(); n * n];
         let (mut rows, mut cols) = (vec![-1_i64; n], vec![-1_i64; n]);
-        for c in 0..s.mesh().num_cells() {
-            cell::rows_cols(s, &self.ghost_cols, c, &mut rows, &mut cols);
-            if rows.iter().all(|&r| r < 0) {
-                continue;
-            }
-            for (i, &node) in s.cell_nodes(c).iter().enumerate() {
-                for k in 0..C {
-                    ue[i * C + k] = self.value(u, s.slots[node as usize * C + k]);
+        cell::with_nodes!(s, N => {
+            for c in 0..s.mesh().num_cells() {
+                cell::rows_cols(s, &self.ghost_cols, c, &mut rows, &mut cols);
+                if rows.iter().all(|&r| r < 0) {
+                    continue;
                 }
+                for (i, &node) in s.cell_nodes(c).iter().enumerate() {
+                    for k in 0..C {
+                        ue[i * C + k] = self.value(u, s.slots[node as usize * C + k]);
+                    }
+                }
+                ke.fill(T::zero());
+                self.cell_jacobian::<L, N>(c, &ue, &mut ke);
+                cell::scatter(
+                    (drowptr, dcols),
+                    (orowptr, ocols),
+                    &rows,
+                    &cols,
+                    |off, k, e| match off {
+                        false => dvalues[k] += ke[e],
+                        true => ovalues[k] += ke[e],
+                    },
+                )?;
             }
-            ke.fill(T::zero());
-            self.cell_jacobian::<L>(c, &ue, &mut ke);
-            cell::scatter(
-                (drowptr, dcols),
-                (orowptr, ocols),
-                &rows,
-                &cols,
-                |off, k, e| match off {
-                    false => dvalues[k] += ke[e],
-                    true => ovalues[k] += ke[e],
-                },
-            )?;
-        }
+        });
         Ok(())
     }
 }
@@ -409,7 +413,7 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
         self.space.near_null_space().ok()
     }
 
-    /// For P2, the P1 space below it (p-multigrid); smoothed aggregation continues below P1.
+    /// For degree 2, degree 1 below it (p-multigrid); smoothed aggregation continues below.
     fn hierarchy(&self) -> Option<Arc<dyn oxpetsc_ksp::mg::Hierarchy<T>>> {
         crate::levels::DegreeLevels::<T>::new(self.space)
             .map(|h| Arc::new(h) as Arc<dyn oxpetsc_ksp::mg::Hierarchy<T>>)
@@ -447,7 +451,7 @@ impl<T: RealScalar, M, const C: usize, const D: usize> std::fmt::Debug
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testmesh::cube;
+    use crate::testmesh::{cube, tensor_cube};
     use crate::{FacetPoint, SpaceBuilder};
     use oxpetsc_core::{Comm, ErrorKind};
     use oxpetsc_dm::Mesh;
@@ -485,8 +489,12 @@ mod tests {
         }
     }
 
-    fn check_derivatives<const C: usize, const D: usize>(degree: usize) {
-        let mesh = cube(D, 3);
+    fn check_derivatives<const C: usize, const D: usize>(degree: usize, tensor: bool) {
+        let mesh = if tensor {
+            tensor_cube(D, 3)
+        } else {
+            cube(D, 3)
+        };
         // The last component fixed on the left, and boundary terms on both sides.
         let space = SpaceBuilder::new(&mesh)
             .degree(degree)
@@ -543,10 +551,12 @@ mod tests {
     #[test]
     fn ad_derivatives_match_finite_differences() {
         for degree in [1, 2] {
-            check_derivatives::<1, 2>(degree);
-            check_derivatives::<2, 2>(degree);
-            check_derivatives::<1, 3>(degree);
-            check_derivatives::<3, 3>(degree);
+            for tensor in [false, true] {
+                check_derivatives::<1, 2>(degree, tensor);
+                check_derivatives::<2, 2>(degree, tensor);
+                check_derivatives::<1, 3>(degree, tensor);
+                check_derivatives::<3, 3>(degree, tensor);
+            }
         }
     }
 
@@ -577,8 +587,9 @@ mod tests {
 
     #[test]
     fn tractions_and_component_constraints_give_the_uniaxial_state() {
-        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../oxpetsc-dm/meshes/box.msh");
-        let mesh = Mesh::read_gmsh(&Comm::serial(), file).unwrap();
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../oxpetsc-dm/meshes");
+        let mesh = Mesh::read_gmsh(&Comm::serial(), format!("{dir}/box.msh")).unwrap();
+        let quads = Mesh::read_gmsh(&Comm::serial(), format!("{dir}/square-quad.msh")).unwrap();
         let model = Axial {
             mu: 0.7,
             lambda: 1.9,
@@ -589,8 +600,8 @@ mod tests {
             let ex = model.t * (model.lambda + 2.0 * model.mu) / s;
             vec![ex * x[0], -model.t * model.lambda / s * x[1]]
         };
-        for degree in [1, 2] {
-            let space = SpaceBuilder::new(&mesh)
+        for (degree, mesh) in [(1, &mesh), (2, &mesh), (1, &quads), (2, &quads)] {
+            let space = SpaceBuilder::new(mesh)
                 .degree(degree)
                 .components(2)
                 .dirichlet_components("left", &[0])
@@ -603,7 +614,8 @@ mod tests {
             let mut snes = oxpetsc_snes::Snes::new(&Comm::serial());
             snes.set_tolerances(1e-14, 1e-12, 1e-14).unwrap();
             assert!(snes.solve(&mut p, &mut u).unwrap().reason.converged());
-            assert!(p.l2_error(&u, exact).unwrap() < 1e-11, "P{degree}");
+            let kind = mesh.cell_type();
+            assert!(p.l2_error(&u, exact).unwrap() < 1e-11, "{kind:?} {degree}");
         }
         let bad = |b: SpaceBuilder<'_>| b.build().unwrap_err().kind();
         let b = || SpaceBuilder::new(&mesh).components(2);
@@ -626,8 +638,12 @@ mod tests {
         }
     }
 
-    fn sines_error<const D: usize>(degree: usize, n: usize) -> f64 {
-        let mesh = cube(D, n);
+    fn sines_error<const D: usize>(degree: usize, n: usize, tensor: bool) -> f64 {
+        let mesh = if tensor {
+            tensor_cube(D, n)
+        } else {
+            cube(D, n)
+        };
         let space = SpaceBuilder::new(&mesh)
             .degree(degree)
             .dirichlet_boundary()
@@ -646,13 +662,21 @@ mod tests {
 
     #[test]
     fn errors_converge_at_the_expected_rates() {
-        for (degree, rate) in [(1, 2.0), (2, 3.0)] {
-            let (e1, e2) = (sines_error::<2>(degree, 8), sines_error::<2>(degree, 16));
-            let r = (e1 / e2).log2();
-            assert!((r - rate).abs() < 0.15, "2-D P{degree}: rate {r}");
-            let (e1, e2) = (sines_error::<3>(degree, 4), sines_error::<3>(degree, 8));
-            let r = (e1 / e2).log2();
-            assert!((r - rate).abs() < 0.35, "3-D P{degree}: rate {r}");
+        for tensor in [false, true] {
+            for (degree, rate) in [(1, 2.0), (2, 3.0)] {
+                let e = |n| sines_error::<2>(degree, n, tensor);
+                let r = (e(8) / e(16)).log2();
+                assert!(
+                    (r - rate).abs() < 0.15,
+                    "2-D degree {degree} {tensor}: rate {r}"
+                );
+                let e = |n| sines_error::<3>(degree, n, tensor);
+                let r = (e(4) / e(8)).log2();
+                assert!(
+                    (r - rate).abs() < 0.35,
+                    "3-D degree {degree} {tensor}: rate {r}"
+                );
+            }
         }
     }
 }

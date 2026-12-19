@@ -125,7 +125,8 @@ def ex45_meshes(names, degrees):
             for m in names for k in degrees]
 
 
-COARSE = ["square-4.1-ascii", "cube-4.1-ascii"]
+COARSE = ["square-4.1-ascii", "cube-4.1-ascii", "square-quad", "cube-hex"]
+FINE = ["square-fine", "cube-fine", "square-quad-fine", "cube-hex-fine"]
 EX45_LU = [f"-sol_type {s} {IMPLICIT} -ts_type {t} -pc_type lu" for s in SOLS
            for t in ["beuler", "cn"]]
 EX45_CG = [f"-sol_type {s} {IMPLICIT} -ts_type beuler {CG}" for s in SOLS] + [
@@ -134,7 +135,7 @@ EX45_EXP = [f"-sol_type {s} {EXPLICIT} -ts_type {t}" for s in
             ["quadratic_linear", "quadratic_trig", "trig_trig"] for t in ["euler", "rk -ts_rk_type 4"]]
 EX45_MASS = [f"-sol_type trig_trig {EXPLICIT} -ts_type euler {MASS_CG}"]
 EX45 = [
-    (ex45_meshes(COARSE + ["square-fine", "cube-fine"], [1, 2]), EX45_LU, [1]),
+    (ex45_meshes(COARSE + FINE, [1, 2]), EX45_LU, [1]),
     (ex45_meshes(COARSE, [1, 2]), EX45_CG, [1, 2, 4]),
     (ex45_meshes(COARSE, [1]), EX45_EXP, [1, 2, 4]),
     (ex45_meshes(COARSE, [1, 2]), EX45_MASS, [1, 2, 4]),

@@ -33,6 +33,8 @@ fn vtk_type(cell_type: CellType) -> u8 {
         CellType::Segment => 3,
         CellType::Triangle => 5,
         CellType::Tetrahedron => 10,
+        CellType::Quadrilateral => 9,
+        CellType::Hexahedron => 12,
     }
 }
 

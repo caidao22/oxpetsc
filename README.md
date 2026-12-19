@@ -19,8 +19,9 @@ configuration.
 
 > [!NOTE]
 > oxpetsc is young research software. It covers linear and nonlinear solvers and time
-> integrators with discrete adjoints on structured grids and on unstructured meshes with finite
-> elements, with geometric multigrid, p-multigrid, and smoothed aggregation; the API will change.
+> integrators with discrete adjoints on structured grids and on unstructured meshes
+> (simplices, quadrilaterals, hexahedra) with finite elements, with geometric multigrid,
+> p-multigrid, and smoothed aggregation; the API will change.
 
 ## What you get over C PETSc
 
@@ -114,19 +115,24 @@ this figure from its logs.
   Newton solves 0.27 to 0.43, Jacobians 0.02 to 0.07 of C's finite-difference ones.
 - On unstructured meshes (ex12, ex17, ex45), finite element residuals take 0.04 to 0.20 of C's
   time and AD Jacobians 0.08 to 0.54 of C's hand-written ones; explicit steps of the heat
-  equation take 0.13 to 0.29. Solves on one process take 0.86 to 1.14.
+  equation take 0.13 to 0.29. Solves on one process take 0.86 to 1.14. Rerun on the ParMETIS
+  build with the current benchmark settings: residuals 0.07 to 0.22, AD Jacobians 0.15 to 0.59,
+  Jacobi solves 0.84 to 1.20. On quadrilaterals and
+  hexahedra (Q1 and Q2), residuals take 0.08 to 0.30 of C's time, AD Jacobians 0.19 to 0.69,
+  and Jacobi solves 0.71 to 1.14.
 - With hypre's BoomerAMG, preconditioner setup takes 0.84 to 0.96 of C's time on ex2 (0.97 to
   1.12 on ex12 and ex17) and applications 0.98 to 1.03; whole ex2 runs take 0.65 to 0.95.
 - With geometric multigrid (ex29), whole runs take 0.67 to 0.91 of C's time, preconditioner
   setup 0.57 to 1.16, and applications 0.82 to 1.17.
 - Smoothed aggregation (`-pc_type sa`) has no settings to tune. Against GAMG's defaults on
-  ex12 and ex17 (1, 2, and 4 processes), it sets up in 0.25 to 0.94 of GAMG's time and solves
-  in 0.44 to 1.19. Against hypre's BoomerAMG it sets up in 0.27 to 0.82 and solves in 0.37
+  ex12 and ex17 (1, 2, and 4 processes), it sets up in 0.21 to 0.94 of GAMG's time and solves
+  in 0.71 to 1.43 (above 1.15 only on 3-D P1 Poisson solves of 11 to 24 milliseconds). Against hypre's BoomerAMG it sets up in 0.27 to 0.82 and solves in 0.37
   to 1.93 (BoomerAMG takes fewer iterations on Poisson problems).
 - p-multigrid (`-pc_type mg` on P2 elements: P1 below, then smoothed aggregation) takes 12 to 14
   iterations against GAMG's 20 to 24 on ex12 and ex17. It sets up in 0.07 to 0.44 of GAMG's
-  time and solves in 0.30 to 0.67; against hypre's BoomerAMG it sets up in 0.10 to 0.33 and
-  solves in 0.42 to 1.45. Whole runs take 0.15 to 0.46 of C's time.
+  time and solves in 0.52 to 0.74; against hypre's BoomerAMG it sets up in 0.10 to 0.33 and
+  solves in 0.42 to 1.45. Whole runs take 0.19 to 0.46 of C's time, and 0.12 to 0.46 of
+  GAMG's on Q2 quadrilaterals and hexahedra.
 - Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. Matrix products have no
   inodes, so elasticity solves take up to 1.12 times C's time. On the CPU, VecNorm and
   VecMDot are up to 1.3 times slower than OpenBLAS.
@@ -145,9 +151,9 @@ and requires the same iteration counts and matching error or function norms.
 | [`ex20adj`](oxpetsc/examples/ex20adj.rs) | van der Pol, sensitivities | 29 | time steps, including adaptive RK and ARKIMEX; gradients for the initial state and `mu`, with every checkpoint schedule |
 | [`ex5adj`](oxpetsc/examples/ex5adj.rs) | Gray-Scott on a periodic 2-D grid | 63 | time steps, including adaptive DIRK and BDF and multigrid stage solves; the gradient for the initial state at every grid point |
 | [`ex9adj`](oxpetsc/examples/ex9adj.rs) | generator swing equation with a fault | 14 | an integral cost and its gradients for the initial state and a parameter |
-| [`ex12`](oxpetsc/examples/ex12.rs) | Poisson on unstructured meshes, P1 and P2 | 156 | Newton and linear steps; error and residual at the exact solution |
-| [`ex17`](oxpetsc/examples/ex17.rs) | linear elasticity on unstructured meshes | 144 | linear steps; error, residual, and Taylor test at the exact solution |
-| [`ex45`](oxpetsc/examples/ex45.rs) | heat equation on unstructured meshes | 172 | time steps with implicit and explicit methods, lumped and consistent mass; errors at each step |
+| [`ex12`](oxpetsc/examples/ex12.rs) | Poisson on unstructured meshes, P1, P2, Q1, and Q2 | 312 | Newton and linear steps; error and residual at the exact solution |
+| [`ex17`](oxpetsc/examples/ex17.rs) | linear elasticity on unstructured meshes | 240 | linear steps; error, residual, and Taylor test at the exact solution |
+| [`ex45`](oxpetsc/examples/ex45.rs) | heat equation on unstructured meshes | 344 | time steps with implicit and explicit methods, lumped and consistent mass; errors at each step |
 | [`ex29`](oxpetsc/examples/ex29.rs) | variable-coefficient Poisson, geometric multigrid | 252 | iterations; residual histories to 12 digits, V- and W-cycles, Chebyshev and Gauss-Seidel, Galerkin and rediscretized coarse operators, Neumann conditions with a null space |
 
 ## Quick start
@@ -293,10 +299,10 @@ shift with unrelated code changes. A program that uses oxpetsc can set the same 
 | `oxpetsc-vec` | layouts, distributed vectors, star forests, CUDA vectors |
 | `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
 | `oxpetsc-ksp` | Krylov solvers, preconditioners, sparse direct solvers through faer, geometric multigrid, p-multigrid, smoothed aggregation, hypre's BoomerAMG |
-| `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation, unstructured meshes from Gmsh and their distribution |
+| `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation, unstructured meshes (simplices, quadrilaterals, hexahedra) from Gmsh and their distribution |
 | `oxpetsc-snes` | Newton's method and line searches, the `NonlinearProblem` trait |
 | `oxpetsc-ts` | time integrators, models, discrete adjoints, checkpoints |
-| `oxpetsc-fe` | quadrature, P1 and P2 Lagrange spaces, finite element models with AD Jacobians, time-dependent models with adjoints |
+| `oxpetsc-fe` | quadrature, P1, P2, Q1, and Q2 Lagrange spaces, finite element models with AD Jacobians, time-dependent models with adjoints |
 | `oxpetsc-mpitest` | programs that check oxpetsc under `mpiexec`, and the tests that run them |
 
 ## History

@@ -168,7 +168,7 @@ fn payload(
                 }
             }
         } else {
-            for s in g.simplices() {
+            for s in g.entities() {
                 if s.iter().all(|&v| marks.vertex[v as usize] == r) {
                     ints.extend(s.iter().map(|&v| marks.local_vertex[v as usize] as i64));
                 }
@@ -315,7 +315,9 @@ impl Mesh {
             .map(|g| {
                 let n = take(1)[0] as usize;
                 let members = take(n).iter().map(|&m| m as LocalIndex).collect();
-                Group::new(g.name().map(str::to_owned), g.tag(), g.dim(), members)
+                let mut group = Group::new(g.name().map(str::to_owned), g.tag(), g.dim(), members);
+                group.per = g.per;
+                group
             })
             .collect();
         let vertices = Layout::from_local(&comm, owned_verts)?;

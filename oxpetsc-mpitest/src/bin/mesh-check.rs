@@ -1,4 +1,5 @@
-//! Checks reading Gmsh meshes on several processes: process 0 holds the mesh, and every process
+//! Checks reading Gmsh meshes of triangles, tetrahedra, quadrilaterals, and hexahedra on several
+//! processes: process 0 holds the mesh, and every process
 //! gets the dimension and the groups. Then checks distribution: each cell and vertex has one
 //! owner, ghost cells touch owned vertices, and ghost vertices match their owners'. Run it with
 //! any number of processes.
@@ -36,12 +37,12 @@ fn check_distribution(whole: Mesh, facets: &str) -> Result<()> {
     // A facet is counted by the owner of its vertex with the lowest global number.
     let group = mesh.group(facets).expect("the group exists");
     let length: f64 = group
-        .simplices()
+        .entities()
         .filter(|s| {
             let low = s.iter().min_by_key(|&&v| mesh.global_vertex(v as usize));
             (*low.unwrap() as usize) < owned_v
         })
-        .map(|s| mesh.simplex_measure(s))
+        .map(|s| mesh.entity_measure(s))
         .sum();
     assert!((world.all_reduce(length, ReduceOp::Sum)? - 1.0).abs() < 1e-13);
     if world.size() > 1 {
@@ -65,6 +66,16 @@ fn main() -> Result<()> {
         (
             "cube-2.2-ascii.msh",
             CellType::Tetrahedron,
+            ["bottom", "sides", "solid"],
+        ),
+        (
+            "square-quad.msh",
+            CellType::Quadrilateral,
+            ["bottom", "left", "domain"],
+        ),
+        (
+            "cube-hex.msh",
+            CellType::Hexahedron,
             ["bottom", "sides", "solid"],
         ),
     ] {

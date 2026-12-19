@@ -193,7 +193,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
 | M3 | time integrators with discrete adjoints (decision 10); models for SNES and TS (decision 11) | `ex20adj`, then `ex5adj`, match C PETSc's gradients |
 | M4 | sparse direct solvers through faer (done); unstructured simplicial meshes from Gmsh, P1 and P2 Lagrange, models at quadrature points (decision 12) | `-pc_type lu` and `cholesky` match C PETSc; SNES ex12, ex17, and TS ex45 match C PETSc on DMPlex |
-| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid (done, decision 21), null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals, hexahedra, and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); the rest to be planned |
+| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid (done, decision 21), null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals and hexahedra (done, section 16, choices 16 to 18), and finite volumes | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); ex12, ex17, and ex45 match on quadrilaterals and hexahedra (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
 | G3 | step 3 of section 15: multigrid in CUDA memory (decision 19), GPU-aware MPI, residuals, AD Jacobians and products on the device (decision 20; done); assembly on the device (done); fused smoother steps (done; CUDA Graphs not done) | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device (done) |
@@ -511,7 +511,11 @@ G1 and G2 come before M3.
   solve takes 1.12. `arch-leapfrog-double-opt` has neither ParMETIS nor PT-Scotch, so DMPlex
   uses its `simple` partitioner on the file's cell order and C's solves do not scale there.
   Against `arch-leapfrog-cuda-opt` (ParMETIS, also `-O3` with the same BLAS), CG with Jacobi
-  on 2 and 4 processes takes 0.83 to 1.16 of C's time (ex12, ex17).
+  on 2 and 4 processes takes 0.83 to 1.16 of C's time (ex12, ex17). Rerun on
+  `arch-leapfrog-cuda-opt` after quadrilaterals and hexahedra, with the settings of the
+  timing bullet below: residuals 0.07 to 0.22, AD Jacobians 0.15 to 0.59, Jacobi solves 0.84 to
+  1.20 (above 1.12 only on the cube's P1 solves of 0.01 to 0.23 seconds), and lumped steps 0.24
+  to 0.31.
 
 ### M5 results
 
@@ -604,8 +608,9 @@ G1 and G2 come before M3.
   is the same on 1, 2, 3, and 4 processes (mg-check); `Da` and distributed meshes number their
   points by process, so there the iterations vary slightly with the process count.
 - Against GAMG's defaults (`scripts/bench.py ex12|ex17` with `arch-leapfrog-cuda-opt` for
-  ParMETIS, CG to 1e-8) on 1, 2, and 4 processes, SA's setup takes 0.25 to 0.94 of GAMG's time
-  and its solves 0.44 to 1.19. It takes 0.76 to 0.95 of GAMG's iterations on P2 and up to 4
+  ParMETIS, CG to 1e-8) on 1, 2, and 4 processes, SA's setup takes 0.21 to 0.94 of GAMG's time,
+  its solves 0.71 to 1.43 (above 1.15 only on ex12's cube P1 solves of 11 to 24 milliseconds),
+  and whole runs 0.10 to 0.63. It takes 0.80 to 0.95 of GAMG's iterations on P2 and up to 4
   more on 3-D P1 (15 against 11), where distance-4 aggregation trades iterations for setup.
   Before that aggregation, 3-D P2 elasticity's first coarse level had three times GAMG's rows
   and operator complexity 1.78, and its setup took 1.28 to 2.11 of GAMG's time; now 0.43 to
@@ -625,13 +630,38 @@ G1 and G2 come before M3.
   the Galerkin P1 operator, 4 to 5 levels with operator complexity 1.06 to 1.21. On ex12 and
   ex17 P2 (`scripts/bench.py ex12|ex17`, `CONFIGS=cg+pmg|elas+pmg`, `arch-leapfrog-cuda-opt`,
   CG to 1e-8, 1, 2, and 4 processes) it takes 12 to 14 iterations against GAMG's 20 to 24;
-  setup takes 0.07 to 0.44 of GAMG's time, solves 0.30 to 0.67, and whole runs 0.15 to 0.46.
-  Against our SA on the same problems, setup takes 0.22 to 0.53 and solves 0.37 to 0.77.
+  setup takes 0.07 to 0.43 of GAMG's time, solves 0.52 to 0.74, and whole runs 0.19 to 0.46.
+  Against our SA on the same problems, setup takes 0.27 to 0.54 and solves 0.66 to 0.81.
   Against PCHYPRE (`HYPRE=1`, `pmg/amg`), BoomerAMG takes 8 to 14 iterations against 12 to 14;
   setup takes 0.10 to 0.33 of C's time; solves 0.42 to 0.80, except ex12's square, where
   BoomerAMG's 8 iterations make p-multigrid 1.05 to 1.45; whole runs 0.16 to 0.36. The solution
   matches the default solver's on 1 to 4 processes (fe-check). In TS stage solves, ex45's P2
   heat equation takes 10 CG iterations per step instead of 1205 with Jacobi.
+- Quadrilaterals and hexahedra (section 16, choices 16 to 18): Gmsh's types 3 and 5, with
+  vertices in Gmsh's order; full tensor Q1 and Q2 spaces, Gauss rules of degree + 1 points per
+  direction, and the Jacobian, its inverse, and facet normals (Nanson's formula) recomputed at
+  each quadrature point from the vertices. Cells are mirrored if their corner Jacobians sum
+  negative, and rejected if any is not positive. Entity nodes are keyed by sorted vertex lists,
+  so edges, faces, and cell interiors share one numbering path with simplices, as does
+  p-multigrid (Q2 to Q1, each node the mean of its entity's vertices). ex12, ex17, and ex45
+  match C on `square-quad` and `cube-hex` (Gmsh's recombination and subdivision, so cells are
+  not parallelograms) and their fine versions: 156, 96, and 172 more configurations (312,
+  240, and 344). The coarse test meshes are about the size of the simplex ones: on a first quadrilateral
+  mesh with three times the rows, CG with Jacobi on elasticity nearly exhausted the space and
+  C's own norms differed between 1, 2, and 4 processes, so ex17's CG runs leave quadrilaterals
+  out (C differs from itself there in 5 of 16 configurations on every size tried).
+- Timing on quadrilaterals and hexahedra (`MESHES="quad hex" scripts/bench.py ex12|ex17|ex45`,
+  `arch-leapfrog-cuda-opt`, 183,000 Q1 rows on the square and 32,000 on the cube, 1, 2, and 4
+  processes). Residuals take 0.08 to 0.30 of C's time and AD Jacobians 0.19 to 0.69; CG with
+  Jacobi solves take 0.71 to 1.14, explicit heat steps 0.35 to 0.43. p-multigrid against GAMG
+  takes 12 to 18 iterations against 22 to 37; whole runs take 0.12 to 0.46 of C's time, setup
+  0.03 to 0.39 (GAMG sets up hexahedral Q2 in 6 to 22 seconds), and solves 0.39 to 0.62.
+  Smoothed aggregation against GAMG: whole runs 0.18 to 0.66, setup 0.08 to 1.21, solves 0.48
+  to 1.53 (1.24 and 1.53 only on hexahedral Q1 solves of 20 to 24 milliseconds). Newton took
+  a second step on either side by roundoff, since one solve to `-ksp_rtol 1e-8` leaves the
+  function norm at the default `-snes_rtol 1e-8`; the finite element benchmarks now pass
+  `-snes_rtol 1e-6`, sum the iterations over the solves, stop Jacobi solves at 300 iterations
+  as ex2's large grid does (ex12 and ex17), and run rows over 30 seconds once.
 
 ## 14. Decisions
 
@@ -877,8 +907,11 @@ G1 and G2 come before M3.
     edge midpoints taking the mean of their ends, and injection takes the vertex values. When
     the coarsest Galerkin operator of any hierarchy still has more than 1000 rows, smoothed
     aggregation (decision 17) continues below it from that operator, with the near-null space
-    moved down by injection (`-mg_aggregate_coarse`, on by default), unless the number of
-    levels is set (`-mg_levels`), which then means exactly that many, as in PCMG. One preconditioner, `-pc_type mg`, covers P1 (aggregation
+    moved down by injection (`-mg_aggregate_coarse`, on by default). The number of levels
+    (`-mg_levels`) caps the total, aggregation's included (decided 2026-12-18): a grid
+    hierarchy builds all of them, as PCMG does, and a degree hierarchy, which has two
+    (`Hierarchy::max_levels`), leaves the rest to aggregation. Turning aggregation off whenever
+    the number is set was the alternative. One preconditioner, `-pc_type mg`, covers P1 (aggregation
     only) and P2 (degree, then aggregation). Matrices are assembled, not matrix-free as
     decision 14 planned: the AD Jacobian assembles P2 anyway, and Galerkin P1 needs no
     rediscretization; matrix-free smoothing waits for higher degrees. C PETSc has no
@@ -1257,7 +1290,7 @@ kernels halved them on any number of processes (chosen 2026-12-17).
 ## 16. Unstructured meshes
 
 The direction was chosen on 2026-12-11 and the choices below on 2026-12-12, choices 14 and 15
-on 2026-12-13 (decision 12).
+on 2026-12-13, and 16 to 18 on 2026-12-18 (decision 12).
 
 **Direction.** Meshes come from outside: Gmsh files, or plain arrays of cell types,
 connectivity, coordinates, and boundary labels. oxpetsc owns everything after that:
@@ -1298,8 +1331,9 @@ differences, as the Hessian products are.
 1. *Roadmap.* Unstructured meshes are M4, with faer; TAO moves to M5 (and was left out on
    2026-12-17). The alternative kept M4 for solvers (ASM, geometric multigrid on `Da`).
 2. *Cell types.* Triangles and tetrahedra first: the least code, Gmsh's default, and SNES ex12's
-   mesh. Cell loops are written per cell type, so quadrilaterals, hexahedra (ex56), and mixed
-   meshes batched by type can follow without redesign.
+   mesh. Quadrilaterals and hexahedra followed in M5 (choices 16 to 18), with full tensor Q1 and
+   Q2 elements, Gauss tensor rules of degree + 1 points per direction, and Gmsh's (and VTK's)
+   vertex order, as in C.
 3. *Spaces.* P1 and P2 Lagrange first, compared with ex12, ex17, and ex45. Cell-centered finite
    volumes (ex11) follow.
 4. *Form of the model.* PETSc's form: the residual is the integral of `f0(u, ∇u, x) v +
@@ -1351,3 +1385,14 @@ differences, as the Hessian products are.
     number gives the values' time derivatives, which C asks for as a second function. Their
     coupling `M_fc g'` enters the consistent mass term with the stiff part, as in C's implicit
     form; the lumped mass is diagonal and leaves it out, as C does.
+16. *Tensor cell geometry.* Quadrilaterals and hexahedra compute the Jacobian at each quadrature
+    point from the cell's vertices; simplices keep their stored per-cell geometry, which is
+    constant on a cell. Storing per-point Jacobians was the alternative: 27 points times 13
+    numbers per hexahedron for Q2, read back on every residual, against a few dozen flops to
+    recompute them.
+17. *Mixed meshes.* One cell type per mesh; a file mixing types is an error. Batching cells by
+    type was the alternative; it can follow without changing the space or the model.
+18. *Test meshes.* Gmsh files from `.geo` scripts in `oxpetsc-dm/meshes` (recombined and
+    subdivided, so cells are not parallelograms), which oxpetsc and C both read, so both run on
+    the same mesh. A built-in box generator was the alternative; tests build distorted boxes
+    from arrays where they need one.

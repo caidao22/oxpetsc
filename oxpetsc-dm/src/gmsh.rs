@@ -21,13 +21,15 @@ struct Element {
     nodes: Vec<u64>,
 }
 
-/// The dimension and node count of a Gmsh element type, for linear simplices.
-fn simplex_type(ty: i32) -> Option<CellType> {
+/// The cell type of a linear Gmsh element type.
+fn linear_type(ty: i32) -> Option<CellType> {
     match ty {
         15 => Some(CellType::Point),
         1 => Some(CellType::Segment),
         2 => Some(CellType::Triangle),
+        3 => Some(CellType::Quadrilateral),
         4 => Some(CellType::Tetrahedron),
+        5 => Some(CellType::Hexahedron),
         _ => None,
     }
 }
@@ -36,8 +38,6 @@ fn simplex_type(ty: i32) -> Option<CellType> {
 /// lower-dimensional ones and name the unsupported ones.
 fn other_type(ty: i32) -> Option<(usize, usize, &'static str)> {
     Some(match ty {
-        3 => (2, 4, "quadrilateral"),
-        5 => (3, 8, "hexahedron"),
         6 => (3, 6, "prism"),
         7 => (3, 5, "pyramid"),
         8 => (1, 3, "second-order segment"),
@@ -50,7 +50,7 @@ fn other_type(ty: i32) -> Option<(usize, usize, &'static str)> {
 }
 
 fn nodes_of(ty: i32) -> Result<usize> {
-    match (simplex_type(ty), other_type(ty)) {
+    match (linear_type(ty), other_type(ty)) {
         (Some(c), _) => Ok(c.vertices()),
         (None, Some((_, n, _))) => Ok(n),
         _ => bail!(Unsupported, "Gmsh element type {ty} is not supported"),
@@ -58,7 +58,7 @@ fn nodes_of(ty: i32) -> Result<usize> {
 }
 
 fn dim_of(ty: i32) -> usize {
-    simplex_type(ty)
+    linear_type(ty)
         .map(CellType::dim)
         .or(other_type(ty).map(|t| t.0))
         .unwrap_or(0)
@@ -418,15 +418,27 @@ fn assemble(
     let Some(dim) = elements.iter().map(|e| e.dim).max().filter(|&d| d > 0) else {
         bail!(ArgWrong, "{} has no cells", path.display())
     };
-    let cell_type = CellType::simplex(dim)?;
+    let first = elements.iter().find(|e| e.dim == dim).map(|e| e.ty);
+    let Some(cell_type) = first.and_then(linear_type) else {
+        let what = first.and_then(other_type).map_or("unknown", |t| t.2);
+        bail!(
+            Unsupported,
+            "{} has {what} cells; oxpetsc reads linear triangles, quadrilaterals, tetrahedra, \
+             and hexahedra",
+            path.display()
+        )
+    };
     // Vertices are the nodes of cells, in increasing tag order.
     let mut used: BTreeMap<u64, LocalIndex> = BTreeMap::new();
     for e in elements.iter().filter(|e| e.dim == dim) {
-        if simplex_type(e.ty) != Some(cell_type) {
-            let what = other_type(e.ty).map_or("non-simplex", |t| t.2);
+        if linear_type(e.ty) != Some(cell_type) {
+            let what = linear_type(e.ty)
+                .map(|c| format!("{c:?}"))
+                .or(other_type(e.ty).map(|t| t.2.to_owned()))
+                .unwrap_or_default();
             bail!(
                 Unsupported,
-                "{} has {what} cells; oxpetsc reads linear triangles and tetrahedra",
+                "{} mixes {cell_type:?} cells with {what} cells; oxpetsc reads one cell type",
                 path.display()
             );
         }
@@ -475,7 +487,9 @@ fn assemble(
             for &p in &e.physical {
                 members.entry((dim, p)).or_default().push(c);
             }
-        } else if !e.physical.is_empty() && simplex_type(e.ty).is_some() {
+        } else if !e.physical.is_empty()
+            && linear_type(e.ty).is_some_and(|t| t.vertices() == cell_type.entity_vertices(e.dim))
+        {
             let vertices = e.nodes.iter().map(local).collect::<Result<Vec<_>>>()?;
             for &p in &e.physical {
                 members

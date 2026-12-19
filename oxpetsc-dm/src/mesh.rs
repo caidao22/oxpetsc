@@ -1,11 +1,15 @@
-//! Unstructured meshes of simplices.
+//! Unstructured meshes of simplices, quadrilaterals, or hexahedra.
 
 use oxpetsc_core::{Comm, GlobalIndex, LocalIndex, Result, bail, ensure};
 use oxpetsc_vec::Layout;
 use std::path::Path;
 use std::sync::Arc;
 
-/// The shape of a mesh entity. Only simplices for now (design decision 12).
+/// The shape of a mesh entity. A mesh has one cell type (design decision 12).
+///
+/// Quadrilaterals and hexahedra number their vertices as Gmsh and VTK do: a quadrilateral
+/// counterclockwise from the corner `(0, 0)` of the reference square `[0, 1]^2`, and a hexahedron
+/// its bottom face `z = 0` that way, then the top face `z = 1` above it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellType {
     /// A vertex.
@@ -16,7 +20,15 @@ pub enum CellType {
     Triangle,
     /// A tetrahedron, 4 vertices.
     Tetrahedron,
+    /// A quadrilateral, 4 vertices.
+    Quadrilateral,
+    /// A hexahedron, 8 vertices.
+    Hexahedron,
 }
+
+/// The local vertex of each corner of the reference square or cube, by the corner's bits
+/// `x + 2 y + 4 z`.
+pub const TENSOR_CORNERS: [usize; 8] = [0, 1, 3, 2, 4, 5, 7, 6];
 
 impl CellType {
     /// The simplex of dimension `dim`.
@@ -35,19 +47,114 @@ impl CellType {
         })
     }
 
+    /// The quadrilateral or hexahedron of dimension `dim`, 2 or 3.
+    ///
+    /// # Errors
+    ///
+    /// `OutOfRange` for other dimensions.
+    #[track_caller]
+    pub fn tensor(dim: usize) -> Result<CellType> {
+        Ok(match dim {
+            2 => CellType::Quadrilateral,
+            3 => CellType::Hexahedron,
+            _ => bail!(
+                OutOfRange,
+                "no quadrilateral or hexahedron of dimension {dim}"
+            ),
+        })
+    }
+
     /// The topological dimension.
     pub fn dim(self) -> usize {
         match self {
             CellType::Point => 0,
             CellType::Segment => 1,
-            CellType::Triangle => 2,
-            CellType::Tetrahedron => 3,
+            CellType::Triangle | CellType::Quadrilateral => 2,
+            CellType::Tetrahedron | CellType::Hexahedron => 3,
         }
     }
 
     /// The number of vertices.
     pub fn vertices(self) -> usize {
-        self.dim() + 1
+        match self {
+            CellType::Quadrilateral => 4,
+            CellType::Hexahedron => 8,
+            _ => self.dim() + 1,
+        }
+    }
+
+    /// Whether the cell is a simplex (a point, segment, triangle, or tetrahedron).
+    pub fn is_simplex(self) -> bool {
+        !matches!(self, CellType::Quadrilateral | CellType::Hexahedron)
+    }
+
+    /// The number of vertices of the entities of dimension `dim` in a mesh of these cells:
+    /// `dim + 1` for simplices, `2^dim` for quadrilaterals and hexahedra.
+    pub fn entity_vertices(self, dim: usize) -> usize {
+        if self.is_simplex() { dim + 1 } else { 1 << dim }
+    }
+
+    /// The facets of the cell, each as its local vertices: for a simplex, facet `i` is opposite
+    /// vertex `i`; for a quadrilateral or hexahedron, facet `2 a + s` is the side where reference
+    /// coordinate `a` equals `s`, its vertices in the order of [`TENSOR_CORNERS`].
+    pub fn facets(self) -> Vec<Vec<usize>> {
+        let (dim, nv) = (self.dim(), self.vertices());
+        if self.is_simplex() {
+            return (0..nv)
+                .map(|skip| (0..nv).filter(|&i| i != skip).collect())
+                .collect();
+        }
+        (0..2 * dim)
+            .map(|f| {
+                let (axis, side) = (f / 2, f % 2);
+                (0..1 << dim)
+                    .filter(|b| (b >> axis) & 1 == side)
+                    .map(|b| TENSOR_CORNERS[b])
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The edges of the cell as pairs of local vertices: for a simplex in lexicographic order,
+    /// for a quadrilateral or hexahedron along each reference axis in turn, by corner bits.
+    pub fn edges(self) -> Vec<(usize, usize)> {
+        let (dim, nv) = (self.dim(), self.vertices());
+        if self.is_simplex() {
+            return (0..nv)
+                .flat_map(|i| (i + 1..nv).map(move |j| (i, j)))
+                .collect();
+        }
+        let mut edges = Vec::new();
+        for axis in 0..dim {
+            for b in (0..1usize << dim).filter(|b| (b >> axis) & 1 == 0) {
+                edges.push((TENSOR_CORNERS[b], TENSOR_CORNERS[b | 1 << axis]));
+            }
+        }
+        edges
+    }
+
+    /// The code of the cell type in [`Mesh::share_header`].
+    fn code(self) -> i64 {
+        match self {
+            CellType::Point => 0,
+            CellType::Segment => 1,
+            CellType::Triangle => 2,
+            CellType::Tetrahedron => 3,
+            CellType::Quadrilateral => 4,
+            CellType::Hexahedron => 5,
+        }
+    }
+
+    fn from_code(code: i64) -> Result<CellType> {
+        Ok(match code {
+            0 => CellType::Point,
+            1 => CellType::Segment,
+            2 => CellType::Triangle,
+            3 => CellType::Tetrahedron,
+            4 => CellType::Quadrilateral,
+            5 => CellType::Hexahedron,
+            _ => bail!(ArgWrong, "no cell type with code {code}"),
+        })
     }
 }
 
@@ -58,18 +165,22 @@ pub struct Group {
     name: Option<String>,
     tag: i32,
     dim: usize,
+    // Vertices per entity, set by the mesh from its cell type.
+    pub(crate) per: usize,
     members: Vec<LocalIndex>,
 }
 
 impl Group {
     /// Creates a group of entities of dimension `dim`. For cells (`dim` equal to the mesh
-    /// dimension), `members` are cell indices. Otherwise they are the `dim + 1` vertices of
-    /// each entity.
+    /// dimension), `members` are cell indices. Otherwise they are the vertices of each entity:
+    /// `dim + 1` in a mesh of simplices, `2^dim` in a mesh of quadrilaterals or hexahedra, in
+    /// the cells' vertex order.
     pub fn new(name: Option<String>, tag: i32, dim: usize, members: Vec<LocalIndex>) -> Group {
         Group {
             name,
             tag,
             dim,
+            per: dim + 1,
             members,
         }
     }
@@ -95,17 +206,18 @@ impl Group {
     }
 
     /// The vertices of each entity, for a group of entities of lower dimension than the cells.
-    pub fn simplices(&self) -> std::slice::ChunksExact<'_, LocalIndex> {
-        self.members.chunks_exact(self.dim + 1)
+    pub fn entities(&self) -> std::slice::ChunksExact<'_, LocalIndex> {
+        self.members.chunks_exact(self.per)
     }
 }
 
-/// An unstructured mesh of simplices: triangles in 2-D, tetrahedra in 3-D (PETSc's `DMPlex`,
-/// restricted to what design decision 12 needs).
+/// An unstructured mesh of one cell type: triangles or quadrilaterals in 2-D, tetrahedra or
+/// hexahedra in 3-D (PETSc's `DMPlex`, restricted to what design decision 12 needs).
 ///
 /// A mesh holds each process's cells, the coordinates of their vertices, and groups of tagged
-/// entities. Cells are oriented so that the map from the reference simplex has a positive
-/// determinant. Faces and edges are derived when needed, not stored.
+/// entities. Cells are oriented so that the map from the reference cell has a positive
+/// determinant, at every corner for quadrilaterals and hexahedra, which need not be
+/// parallelograms. Faces and edges are derived when needed, not stored.
 ///
 /// A mesh read from a file is on process 0 until [`Mesh::distribute`] partitions it. A
 /// distributed process holds its own cells, then ghost cells: the other cells that touch a vertex
@@ -145,13 +257,67 @@ fn signed_measure(dim: usize, v: &[&[f64]]) -> f64 {
     }
 }
 
-/// Checks the arrays of a mesh and orients its cells.
+/// The determinants of the map from the reference square or cube at its corners, by corner
+/// bits: the edge vectors from each corner along the reference axes.
+fn corner_jacobians(dim: usize, v: &[&[f64]]) -> Vec<f64> {
+    let x = |b: usize| v[TENSOR_CORNERS[b]];
+    (0..1usize << dim)
+        .map(|b| {
+            // The edge along axis a points from the corner toward the other side.
+            let e: Vec<Vec<f64>> = (0..dim)
+                .map(|a| {
+                    let o = b ^ (1 << a);
+                    let sign = if (b >> a) & 1 == 0 { 1.0 } else { -1.0 };
+                    (0..dim).map(|d| sign * (x(o)[d] - x(b)[d])).collect()
+                })
+                .collect();
+            if dim == 2 {
+                e[0][0] * e[1][1] - e[0][1] * e[1][0]
+            } else {
+                e[0][0] * (e[1][1] * e[2][2] - e[1][2] * e[2][1])
+                    - e[0][1] * (e[1][0] * e[2][2] - e[1][2] * e[2][0])
+                    + e[0][2] * (e[1][0] * e[2][1] - e[1][1] * e[2][0])
+            }
+        })
+        .collect()
+}
+
+/// Orients a quadrilateral or hexahedron by mirroring it if its corners have negative
+/// determinants, and checks that every corner then has a positive one.
+#[track_caller]
+fn orient_tensor(dim: usize, c: usize, cell: &mut [LocalIndex], coords: &[f64]) -> Result<()> {
+    let x = |cell: &[LocalIndex]| -> Vec<Vec<f64>> {
+        cell.iter()
+            .map(|&v| coords[v as usize * dim..][..dim].to_vec())
+            .collect()
+    };
+    let corners = |cell: &[LocalIndex]| {
+        let x = x(cell);
+        let refs: Vec<&[f64]> = x.iter().map(Vec::as_slice).collect();
+        corner_jacobians(dim, &refs)
+    };
+    if corners(cell).iter().sum::<f64>() < 0.0 {
+        // Mirror across the reference diagonal x = y: swap vertices 1 and 3 (and 5 and 7).
+        cell.swap(1, 3);
+        if dim == 3 {
+            cell.swap(5, 7);
+        }
+    }
+    ensure!(
+        corners(cell).iter().all(|&j| j > 0.0),
+        ArgWrong,
+        "cell {c} is inverted, degenerate, or not convex"
+    );
+    Ok(())
+}
+
+/// Checks the arrays of a mesh and orients its cells; sets the groups' entity sizes.
 #[track_caller]
 fn check(
     cell_type: CellType,
     cells: &mut [LocalIndex],
     coords: &[f64],
-    groups: &[Group],
+    groups: &mut [Group],
 ) -> Result<()> {
     let dim = cell_type.dim();
     ensure!(
@@ -176,6 +342,10 @@ fn check(
             ArgWrong,
             "cell {c} has a vertex outside 0..{nvert}"
         );
+        if !cell_type.is_simplex() {
+            orient_tensor(dim, c, cell, coords)?;
+            continue;
+        }
         let x: Vec<&[f64]> = cell
             .iter()
             .map(|&v| &coords[v as usize * dim..][..dim])
@@ -188,12 +358,11 @@ fn check(
     }
     let ncells = cells.len() / nv;
     for g in groups {
+        g.per = cell_type.entity_vertices(g.dim);
         let ok = if g.dim == dim {
             g.members.iter().all(|&c| c >= 0 && (c as usize) < ncells)
         } else {
-            g.dim < dim
-                && g.members.len() % (g.dim + 1) == 0
-                && g.members.iter().all(|&v| in_range(v))
+            g.dim < dim && g.members.len() % g.per == 0 && g.members.iter().all(|&v| in_range(v))
         };
         ensure!(
             ok,
@@ -225,9 +394,9 @@ impl Mesh {
         cell_type: CellType,
         mut cells: Vec<LocalIndex>,
         coords: Vec<f64>,
-        groups: Vec<Group>,
+        mut groups: Vec<Group>,
     ) -> Result<Mesh> {
-        comm.all_ok(check(cell_type, &mut cells, &coords, &groups))?;
+        comm.all_ok(check(cell_type, &mut cells, &coords, &mut groups))?;
         Mesh::undistributed(comm, cell_type, cells, coords, groups)
     }
 
@@ -256,22 +425,23 @@ impl Mesh {
     /// Reads a Gmsh mesh file, MSH 2.2 or 4.1, ASCII or binary. Process 0 reads the file and
     /// holds the mesh until [`Mesh::distribute`]; the other processes get the dimension and the
     /// groups without entities.
-    /// The cells are the simplices of the highest dimension, and physical groups become
-    /// [`Group`]s. Collective.
+    /// The cells are the elements of the highest dimension: linear triangles, quadrilaterals,
+    /// tetrahedra, or hexahedra, one type per mesh. Physical groups become [`Group`]s.
+    /// Collective.
     ///
     /// # Errors
     ///
     /// - `Io` if the file cannot be read.
     /// - `ArgWrong` if the file is not a valid MSH 2.2 or 4.1 file.
-    /// - `Unsupported` for cells that are not linear simplices, such as quadrilaterals or
-    ///   high-order cells, and for 2-D meshes that do not lie in the plane `z = 0`.
+    /// - `Unsupported` for prisms, pyramids, high-order cells, meshes of more than one cell type,
+    ///   and 2-D meshes that do not lie in the plane `z = 0`.
     /// - `Remote` if reading fails on process 0, seen from the other processes.
     /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn read_gmsh(comm: &Comm, path: impl AsRef<Path>) -> Result<Mesh> {
         let read = if comm.rank() == 0 {
             crate::gmsh::read(path.as_ref()).and_then(|mut m| {
-                check(m.cell_type, &mut m.cells, &m.coords, &m.groups)?;
+                check(m.cell_type, &mut m.cells, &m.coords, &mut m.groups)?;
                 Ok((m.cell_type, m.cells, m.coords, m.groups))
             })
         } else {
@@ -289,7 +459,7 @@ impl Mesh {
         let comm = &self.comm;
         let mut header = Vec::new();
         if comm.rank() == 0 {
-            header.push(self.cell_type.dim() as i64);
+            header.push(self.cell_type.code());
             for g in &self.groups {
                 let name = g.name.as_deref().unwrap_or("");
                 header.extend([g.tag as i64, g.dim as i64, g.name.is_some() as i64]);
@@ -302,7 +472,7 @@ impl Mesh {
         header.resize(len[0] as usize, 0);
         comm.broadcast(&mut header, 0)?;
         if comm.rank() != 0 {
-            self.cell_type = CellType::simplex(header[0] as usize)?;
+            self.cell_type = CellType::from_code(header[0])?;
             self.groups.clear();
             let mut i = 1;
             while i < header.len() {
@@ -312,8 +482,9 @@ impl Mesh {
                     .map(|&b| b as u8)
                     .collect();
                 let name = (named != 0).then(|| String::from_utf8_lossy(&bytes).into_owned());
-                self.groups
-                    .push(Group::new(name, tag as i32, dim as usize, Vec::new()));
+                let mut g = Group::new(name, tag as i32, dim as usize, Vec::new());
+                g.per = self.cell_type.entity_vertices(g.dim);
+                self.groups.push(g);
                 i += 4 + n as usize;
             }
         }
@@ -421,6 +592,9 @@ impl Mesh {
     /// The measure (length, area, or volume) of cell `c`.
     pub fn cell_measure(&self, c: usize) -> f64 {
         let d = self.dim();
+        if !self.cell_type.is_simplex() {
+            return self.entity_measure(self.cell(c));
+        }
         let x: Vec<&[f64]> = self
             .cell(c)
             .iter()
@@ -428,6 +602,57 @@ impl Mesh {
             .collect();
         let factorial = [1.0, 1.0, 2.0, 6.0][d];
         signed_measure(d, &x) / factorial
+    }
+
+    /// The measure of an entity of the mesh given by its vertices: a simplex
+    /// ([`Mesh::simplex_measure`]), or in a mesh of quadrilaterals or hexahedra, a segment,
+    /// quadrilateral, or hexahedron, by the two-point Gauss rule on its multilinear map, which
+    /// is exact for a hexahedron's volume and for a planar quadrilateral's area.
+    pub fn entity_measure(&self, vertices: &[LocalIndex]) -> f64 {
+        let k = vertices.len().trailing_zeros() as usize;
+        if self.cell_type.is_simplex() || k <= 1 {
+            return self.simplex_measure(vertices);
+        }
+        let d = self.dim();
+        let x = |b: usize| self.vertex(vertices[TENSOR_CORNERS[b]] as usize);
+        let g = [0.5 - 0.5 / 3f64.sqrt(), 0.5 + 0.5 / 3f64.sqrt()];
+        let mut total = 0.0;
+        for p in 0..1usize << k {
+            let xi: Vec<f64> = (0..k).map(|a| g[(p >> a) & 1]).collect();
+            // Tangents: the derivatives of the multilinear map along each reference axis.
+            let t: Vec<Vec<f64>> = (0..k)
+                .map(|a| {
+                    let mut t = vec![0.0; d];
+                    for b in 0..1usize << k {
+                        let mut w = if (b >> a) & 1 == 1 { 1.0 } else { -1.0 };
+                        for e in (0..k).filter(|&e| e != a) {
+                            w *= if (b >> e) & 1 == 1 {
+                                xi[e]
+                            } else {
+                                1.0 - xi[e]
+                            };
+                        }
+                        for (td, xd) in t.iter_mut().zip(x(b)) {
+                            *td += w * xd;
+                        }
+                    }
+                    t
+                })
+                .collect();
+            let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(p, q)| p * q).sum::<f64>();
+            let gram = |i: usize, j: usize| dot(&t[i], &t[j]);
+            let det = if k == 2 {
+                gram(0, 0) * gram(1, 1) - gram(0, 1) * gram(1, 0)
+            } else {
+                let m: [[f64; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| t[i][j]));
+                let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                    - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                    + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+                det * det
+            };
+            total += det.max(0.0).sqrt() / (1 << k) as f64;
+        }
+        total
     }
 
     /// The measure of the simplex with vertices `vertices`, which may have lower dimension than
@@ -489,7 +714,7 @@ mod tests {
     /// The total measure of a group of facets.
     fn group_measure(mesh: &Mesh, name: &str) -> f64 {
         let g = mesh.group(name).expect("the group exists");
-        g.simplices().map(|s| mesh.simplex_measure(s)).sum()
+        g.entities().map(|s| mesh.entity_measure(s)).sum()
     }
 
     #[test]
@@ -547,6 +772,90 @@ mod tests {
     }
 
     #[test]
+    fn quadrilaterals_and_hexahedra_are_read() -> Result<()> {
+        let comm = Comm::serial();
+        for (file, ty, sides) in [
+            (
+                "square-quad.msh",
+                CellType::Quadrilateral,
+                ["left", "bottom"],
+            ),
+            (
+                "square-quad-fine.msh",
+                CellType::Quadrilateral,
+                ["left", "top"],
+            ),
+            ("cube-hex.msh", CellType::Hexahedron, ["left", "bottom"]),
+            (
+                "cube-hex-fine.msh",
+                CellType::Hexahedron,
+                ["right", "bottom"],
+            ),
+        ] {
+            let mesh = Mesh::read_gmsh(&comm, path(file))?;
+            assert_eq!(mesh.cell_type(), ty, "{file}");
+            let measure: f64 = (0..mesh.num_cells()).map(|c| mesh.cell_measure(c)).sum();
+            assert!((measure - 1.0).abs() < 1e-13, "{file}: {measure}");
+            for side in sides {
+                assert!(
+                    (group_measure(&mesh, side) - 1.0).abs() < 1e-13,
+                    "{file} {side}"
+                );
+            }
+            // Recombined and split cells are not parallelograms.
+            let skew = (0..mesh.num_cells()).any(|c| {
+                let x = |i: usize| mesh.vertex(mesh.cell(c)[i] as usize);
+                (0..mesh.dim()).any(|d| (x(0)[d] + x(2)[d] - x(1)[d] - x(3)[d]).abs() > 1e-8)
+            });
+            assert!(skew, "{file}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tensor_cells_are_oriented_and_checked() -> Result<()> {
+        let comm = Comm::serial();
+        // A unit square listed clockwise, then a cube with its bottom face clockwise.
+        let square = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+        let mesh = Mesh::from_arrays(
+            &comm,
+            CellType::Quadrilateral,
+            vec![0, 3, 2, 1],
+            square.clone(),
+            vec![Group::new(None, 1, 1, vec![0, 1])],
+        )?;
+        assert_eq!(mesh.cell(0), &[0, 1, 2, 3]);
+        assert!((mesh.cell_measure(0) - 1.0).abs() < 1e-15);
+        let mut cube = Vec::new();
+        for z in [0.0, 1.0] {
+            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                cube.extend([x, y, 2.0 * z]);
+            }
+        }
+        let face = Group::new(Some("bottom".into()), 1, 2, vec![0, 1, 2, 3]);
+        let mesh = Mesh::from_arrays(
+            &comm,
+            CellType::Hexahedron,
+            vec![0, 3, 2, 1, 4, 7, 6, 5],
+            cube,
+            vec![face],
+        )?;
+        assert!((mesh.cell_measure(0) - 2.0).abs() < 1e-14);
+        assert!((group_measure(&mesh, "bottom") - 1.0).abs() < 1e-14);
+        // A bow tie is not a valid quadrilateral in either orientation.
+        let err = Mesh::from_arrays(
+            &comm,
+            CellType::Quadrilateral,
+            vec![0, 1, 3, 2],
+            square,
+            vec![],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ArgWrong);
+        Ok(())
+    }
+
+    #[test]
     fn arrays_are_checked_and_cells_oriented() -> Result<()> {
         let comm = Comm::serial();
         let coords = vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
@@ -584,15 +893,16 @@ mod tests {
         let comm = Comm::serial();
         let dir = std::env::temp_dir().join(format!("oxpetsc-mesh-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let quads = dir.join("quad.msh");
+        // A triangle and a quadrilateral: one cell type per mesh.
+        let mixed = dir.join("mixed.msh");
         std::fs::write(
-            &quads,
-            "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n4\n1 0 0 0\n2 1 0 0\n3 1 1 0\n4 0 1 0\n\
-             $EndNodes\n$Elements\n1\n1 3 2 1 1 1 2 3 4\n$EndElements\n",
+            &mixed,
+            "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n5\n1 0 0 0\n2 1 0 0\n3 1 1 0\n4 0 1 0\n\
+             5 2 0 0\n$EndNodes\n$Elements\n2\n1 3 2 1 1 1 2 3 4\n2 2 2 1 1 2 5 3\n$EndElements\n",
         )
         .unwrap();
         assert_eq!(
-            Mesh::read_gmsh(&comm, &quads).unwrap_err().kind(),
+            Mesh::read_gmsh(&comm, &mixed).unwrap_err().kind(),
             ErrorKind::Unsupported
         );
         let old = dir.join("old.msh");

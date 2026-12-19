@@ -16,7 +16,9 @@
 //! that hold coarse levels are chosen as it goes. When the hierarchy chooses the number of
 //! levels and its coarsest Galerkin operator still has more than 1000 rows, smoothed
 //! aggregation continues below it (`-mg_aggregate_coarse`), so a P2 discretization coarsens to
-//! P1 by degree and then by aggregation; `-mg_levels` gives exactly that many levels. `-mg_view` prints the levels.
+//! P1 by degree and then by aggregation. `-mg_levels` caps the levels, aggregation's included:
+//! a grid hierarchy builds them all, a degree hierarchy its two and aggregation the rest.
+//! `-mg_view` prints the levels.
 
 mod aggregation;
 mod chebyshev;
@@ -103,7 +105,8 @@ pub struct Config {
     pub cycle: Cycle,
     /// Cycles in each application of the preconditioner.
     pub cycles: u32,
-    /// The number of levels, the finest included; `None` for the hierarchy's.
+    /// The most levels, the finest included, smoothed aggregation's below the hierarchy too;
+    /// `None` for the hierarchy's, and aggregation's below it.
     pub levels: Option<u32>,
     /// The coarse operators.
     pub coarse_operators: CoarseOperators,
@@ -123,8 +126,8 @@ pub struct Config {
     /// GMRES iterations that estimate the largest eigenvalue.
     pub estimate_steps: u32,
     /// Below the coarsest level of the hierarchy, while it has more than 1000 rows, build
-    /// more levels by smoothed aggregation, as on a mesh whose finest grid is the only one.
-    /// Needs Galerkin coarse operators, and applies only when `levels` is not set.
+    /// more levels by smoothed aggregation, as on a mesh whose finest grid is the only one,
+    /// up to `levels` in all. Needs Galerkin coarse operators.
     pub aggregate_coarse: bool,
     /// Print each level's rows and nonzeros and the operator complexity after setup.
     pub view: bool,
@@ -162,7 +165,7 @@ impl Config {
         self.cycle = o.read("cycle", self.cycle, "cycle")?;
         let cycles = "cycles in each application";
         self.cycles = o.read("cycles", self.cycles, cycles)?;
-        let levels = "number of levels, the finest included";
+        let levels = "most levels, the finest included, smoothed aggregation's too";
         if let Some(l) = o.read_optional("levels", "the grid hierarchy's", levels)? {
             self.levels = Some(l);
         }
@@ -219,6 +222,12 @@ impl Config {
 pub trait Hierarchy<T: Scalar>: Send + Sync {
     /// The number of levels when the settings give none, the finest included.
     fn default_levels(&self) -> usize;
+
+    /// The most levels it can build, the finest included, or `None` (the default) without a
+    /// known limit. Smoothed aggregation builds the rest of the levels the settings give.
+    fn max_levels(&self) -> Option<usize> {
+        None
+    }
 
     /// The interpolations for `levels` levels, coarsest first: the last one maps onto the
     /// finest grid, whose layout is the operator's. Collective.
@@ -417,12 +426,19 @@ impl<T: Scalar> Mg<T> {
         &self.config
     }
 
-    /// The number of levels, the finest included: from the settings, else the hierarchy's, else
-    /// one more than the interpolations.
+    /// The number of levels from the hierarchy or the interpolations, the finest included: the
+    /// settings' up to [`Hierarchy::max_levels`] or one more than the interpolations, else the
+    /// hierarchy's default or one more than the interpolations. Smoothed aggregation below them
+    /// is not counted.
     pub fn levels(&self) -> usize {
+        let max = match &self.source {
+            Source::Hierarchy(h) => h.max_levels().unwrap_or(usize::MAX),
+            Source::Matrices(m) => m.len() + 1,
+            _ => usize::MAX,
+        };
         match (&self.source, self.config.levels) {
             (Source::Aggregation(_), _) => self.transfers.as_ref().map_or(1, |t| t.0),
-            (_, Some(l)) => l as usize,
+            (_, Some(l)) => max.min(l as usize),
             (Source::Hierarchy(h), None) => h.default_levels(),
             (Source::Matrices(m), None) => m.len() + 1,
             (Source::None, None) => 1,
@@ -680,9 +696,12 @@ impl<T: Scalar> Pc<T> for Mg<T> {
             }
         }
         // Smoothed aggregation may continue below the hierarchy's coarsest level, fitting the
-        // near-null space moved there.
+        // near-null space moved there, up to the levels the settings give.
+        let room = config
+            .levels
+            .map_or(usize::MAX, |l| (l as usize).saturating_sub(self.levels()));
         let may_extend = config.aggregate_coarse
-            && config.levels.is_none()
+            && room > 0
             && config.coarse_operators == CoarseOperators::Galerkin
             && !matches!(self.source, Source::Aggregation(_));
         let mut near_moved: Vec<Vector<T>> = Vec::new();
@@ -818,7 +837,7 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                     &a,
                     null.as_deref(),
                     near.as_deref(),
-                    usize::MAX,
+                    room.saturating_add(1),
                     config.point_blocks,
                 )?;
                 let transfers = built

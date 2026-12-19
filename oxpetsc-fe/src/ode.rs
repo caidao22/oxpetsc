@@ -383,7 +383,7 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
 
     /// Adds the residual of cell `c` and its natural facets to `re`.
     #[allow(clippy::too_many_arguments)]
-    fn cell_residual<S: RealScalar>(
+    fn cell_residual<S: RealScalar, const N: usize>(
         &self,
         c: usize,
         t: f64,
@@ -394,13 +394,13 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
     ) {
         let s = self.space;
         for q in 0..s.quadrature().len() {
-            let pt = cell::cell_point::<D>(s, c, q);
+            let pt = cell::cell_point::<D, N>(s, c, q);
             let qp = cell::quad_point(&pt, cell::interpolate(&pt, ue));
             let mut eq = FeTerms::new();
             self.model.eval(t, &qp, p, &mut eq);
             let mut r = select(sel, &eq);
             if mode == Mode::Consistent {
-                let v = cell::values::<S, C, D>(&pt, ve);
+                let v = cell::values::<S, C, D, N>(&pt, ve);
                 for ((f, &m), &v) in r.f0.iter_mut().zip(&eq.mass).zip(&v) {
                     *f += m * v;
                 }
@@ -417,11 +417,11 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
             }
         }
         for f in cell::facets(s, c) {
-            let (group, n) = (&s.natural_names()[f.group], f.normal);
+            let group = &s.natural_names()[f.group];
             for q in 0..s.facet_quad.len() {
-                let pt = cell::facet_point::<D>(s, c, f, q);
+                let pt = cell::facet_point::<D, N>(s, c, f, q);
                 let qp = cell::quad_point(&pt, cell::interpolate(&pt, ue));
-                let fp = cell::facet_point_of(&qp, &n);
+                let fp = cell::facet_point_of(&qp, &pt.n);
                 let mut eq = FeTerms::new();
                 self.model.boundary(group, t, &fp, p, &mut eq);
                 cell::project(&pt, &select(sel, &eq), re);
@@ -454,21 +454,23 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
         let owned = 0..s.owned_free as i64;
         let (mut ue, mut ve, mut re) = (vec![S::zero(); n], vec![S::zero(); n], vec![S::zero(); n]);
         let mut out = vec![S::zero(); s.owned_free];
-        for c in 0..s.mesh().num_cells() {
-            if !self.gather(c, (x, v), (&bc, &bct), &mut ue, &mut ve) {
-                continue;
-            }
-            re.fill(S::zero());
-            self.cell_residual(c, t, (sel, mode), (&ue, &ve), p, &mut re);
-            for (i, &node) in s.cell_nodes(c).iter().enumerate() {
-                for k in 0..C {
-                    let slot = s.slots[node as usize * C + k];
-                    if owned.contains(&slot) {
-                        out[slot as usize] += re[i * C + k];
+        cell::with_nodes!(s, N => {
+            for c in 0..s.mesh().num_cells() {
+                if !self.gather(c, (x, v), (&bc, &bct), &mut ue, &mut ve) {
+                    continue;
+                }
+                re.fill(S::zero());
+                self.cell_residual::<S, N>(c, t, (sel, mode), (&ue, &ve), p, &mut re);
+                for (i, &node) in s.cell_nodes(c).iter().enumerate() {
+                    for k in 0..C {
+                        let slot = s.slots[node as usize * C + k];
+                        if owned.contains(&slot) {
+                            out[slot as usize] += re[i * C + k];
+                        }
                     }
                 }
             }
-        }
+        });
         out
     }
 
@@ -476,15 +478,15 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
     /// functions that move the solution with weight `au` and the rate with weight `at`.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn point_jacobian<B: RealScalar, const L: usize>(
-        pt: &Point<'_, D>,
+    fn point_jacobian<B: RealScalar, const L: usize, const N: usize>(
+        pt: &Point<'_, D, N>,
         (ue, ve): (&[B], &[B]),
         (sel, mode, facet): (Sel, Mode, bool),
         (au, at): (f64, f64),
         eval: impl FnOnce(&QuadPoint<Dual<B, L>, C, D>, &mut FeTerms<Dual<B, L>, C, D>),
         ke: &mut [B],
     ) {
-        let (u, grad) = cell::interpolate::<B, C, D>(pt, ue);
+        let (u, grad) = cell::interpolate::<B, C, D, N>(pt, ue);
         // Inputs: u[k] in lane k, grad[k][d] in lane C + k D + d, the rate in lane tl + k.
         let tl = C * (1 + D);
         let qp = QuadPoint {
@@ -498,7 +500,7 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
         eval(&qp, &mut eq);
         let mut r = select(sel, &eq);
         if !facet && mode == Mode::Consistent {
-            let v = cell::values::<B, C, D>(pt, ve);
+            let v = cell::values::<B, C, D, N>(pt, ve);
             for (k, (f, &m)) in r.f0.iter_mut().zip(&eq.mass).enumerate() {
                 *f += m * Dual::variable(v[k], tl + k);
             }
@@ -542,7 +544,7 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
 
     /// Adds the matrix of cell `c` and its natural facets to `ke`.
     #[allow(clippy::too_many_arguments)]
-    fn cell_jacobian<B: RealScalar, const L: usize>(
+    fn cell_jacobian<B: RealScalar, const L: usize, const N: usize>(
         &self,
         c: usize,
         t: f64,
@@ -554,19 +556,19 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
     ) {
         let s = self.space;
         for q in 0..s.quadrature().len() {
-            let pt = cell::cell_point::<D>(s, c, q);
+            let pt = cell::cell_point::<D, N>(s, c, q);
             let eval = |qp: &QuadPoint<_, C, D>, eq: &mut _| self.model.eval(t, qp, p, eq);
-            Self::point_jacobian::<B, L>(&pt, cv, (sel, mode, false), coef, eval, ke);
+            Self::point_jacobian::<B, L, N>(&pt, cv, (sel, mode, false), coef, eval, ke);
         }
         for f in cell::facets(s, c) {
-            let (group, n) = (&s.natural_names()[f.group], f.normal);
+            let group = &s.natural_names()[f.group];
             for q in 0..s.facet_quad.len() {
-                let pt = cell::facet_point::<D>(s, c, f, q);
+                let pt = cell::facet_point::<D, N>(s, c, f, q);
                 let eval = |qp: &QuadPoint<_, C, D>, eq: &mut _| {
-                    let fp = cell::facet_point_of(qp, &n);
+                    let fp = cell::facet_point_of(qp, &pt.n);
                     self.model.boundary(group, t, &fp, p, eq)
                 };
-                Self::point_jacobian::<B, L>(&pt, cv, (sel, mode, true), coef, eval, ke);
+                Self::point_jacobian::<B, L, N>(&pt, cv, (sel, mode, true), coef, eval, ke);
             }
         }
     }
@@ -610,33 +612,35 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
             vec![B::zero(); n * n],
         );
         let (mut rows, mut cols) = (vec![-1_i64; n], vec![-1_i64; n]);
-        for c in 0..s.mesh().num_cells() {
-            if !self.gather(c, (x, v), (&bc, &bct), &mut ue, &mut ve) {
-                continue;
-            }
-            cell::rows_cols(s, &self.ghost_cols, c, &mut rows, &mut cols);
-            ke.fill(B::zero());
-            self.cell_jacobian::<B, L>(c, t, (sel, mode), coef, (&ue, &ve), &pl, &mut ke);
-            cell::scatter(
-                (drowptr, dcols),
-                (orowptr, ocols),
-                &rows,
-                &cols,
-                |off, k, e| {
-                    let (val, der) = ke[e].split();
-                    match off {
-                        false => dvalues[k] += val,
-                        true => ovalues[k] += val,
-                    }
-                    if let Some((dv, ov)) = dd.as_mut() {
+        cell::with_nodes!(s, N => {
+            for c in 0..s.mesh().num_cells() {
+                if !self.gather(c, (x, v), (&bc, &bct), &mut ue, &mut ve) {
+                    continue;
+                }
+                cell::rows_cols(s, &self.ghost_cols, c, &mut rows, &mut cols);
+                ke.fill(B::zero());
+                self.cell_jacobian::<B, L, N>(c, t, (sel, mode), coef, (&ue, &ve), &pl, &mut ke);
+                cell::scatter(
+                    (drowptr, dcols),
+                    (orowptr, ocols),
+                    &rows,
+                    &cols,
+                    |off, k, e| {
+                        let (val, der) = ke[e].split();
                         match off {
-                            false => dv[k] += der,
-                            true => ov[k] += der,
+                            false => dvalues[k] += val,
+                            true => ovalues[k] += val,
                         }
-                    }
-                },
-            )?;
-        }
+                        if let Some((dv, ov)) = dd.as_mut() {
+                            match off {
+                                false => dv[k] += der,
+                                true => ov[k] += der,
+                            }
+                        }
+                    },
+                )?;
+            }
+        });
         Ok(())
     }
 
@@ -875,21 +879,23 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
         let (bc, bct) = self.bc(t, p);
         let (mut ue, mut ve) = (vec![S::zero(); n], vec![S::zero(); n]);
         let (mut sums, mut r) = (vec![S::zero(); nc], vec![S::zero(); nc]);
-        for c in 0..s.mesh().num_owned_cells() {
-            self.gather(c, (x, x), (&bc, &bct), &mut ue, &mut ve);
-            for q in 0..s.quadrature().len() {
-                let pt = cell::cell_point::<D>(s, c, q);
-                let qp = cell::quad_point(&pt, cell::interpolate(&pt, &ue));
-                r.fill(S::zero());
-                match terminal {
-                    true => cost.terminal(t, &qp, p, &mut r),
-                    false => cost.integrand(t, &qp, p, &mut r),
-                }
-                for (s, &v) in sums.iter_mut().zip(&r) {
-                    *s += S::from_f64(pt.w) * v;
+        cell::with_nodes!(s, N => {
+            for c in 0..s.mesh().num_owned_cells() {
+                self.gather(c, (x, x), (&bc, &bct), &mut ue, &mut ve);
+                for q in 0..s.quadrature().len() {
+                    let pt = cell::cell_point::<D, N>(s, c, q);
+                    let qp = cell::quad_point(&pt, cell::interpolate(&pt, &ue));
+                    r.fill(S::zero());
+                    match terminal {
+                        true => cost.terminal(t, &qp, p, &mut r),
+                        false => cost.integrand(t, &qp, p, &mut r),
+                    }
+                    for (s, &v) in sums.iter_mut().zip(&r) {
+                        *s += S::from_f64(pt.w) * v;
+                    }
                 }
             }
-        }
+        });
         sums
     }
 
@@ -913,51 +919,53 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
         let mut re = vec![B::zero(); nc * n];
         let mut r = vec![Dual::<B, L>::constant(B::zero()); nc];
         let mut out = vec![vec![B::zero(); s.owned_free]; nc];
-        for c in 0..s.mesh().num_cells() {
-            if !self.gather(c, (x, x), (&bc, &bct), &mut ue, &mut ve) {
-                continue;
-            }
-            re.fill(B::zero());
-            for q in 0..s.quadrature().len() {
-                let pt = cell::cell_point::<D>(s, c, q);
-                let (u, grad) = cell::interpolate::<B, C, D>(&pt, &ue);
-                let qp = QuadPoint {
-                    u: std::array::from_fn(|k| Dual::<B, L>::variable(u[k], k)),
-                    grad: std::array::from_fn(|k| {
-                        std::array::from_fn(|d| Dual::variable(grad[k][d], C + k * D + d))
-                    }),
-                    x: pt.x.map(|x| Dual::constant(B::from_f64(x))),
-                };
-                r.fill(Dual::constant(B::zero()));
-                match terminal {
-                    true => cost.terminal(t, &qp, &pl, &mut r),
-                    false => cost.integrand(t, &qp, &pl, &mut r),
+        cell::with_nodes!(s, N => {
+            for c in 0..s.mesh().num_cells() {
+                if !self.gather(c, (x, x), (&bc, &bct), &mut ue, &mut ve) {
+                    continue;
                 }
-                let w = B::from_f64(pt.w);
-                for (j, rj) in r.iter().enumerate() {
-                    let dv = rj.derivatives();
-                    for (m, &phi) in pt.phi.iter().enumerate() {
-                        for a in 0..C {
-                            let mut v = dv[a] * B::from_f64(phi);
-                            for d in 0..D {
-                                v += dv[C + a * D + d] * B::from_f64(pt.g[m][d]);
+                re.fill(B::zero());
+                for q in 0..s.quadrature().len() {
+                    let pt = cell::cell_point::<D, N>(s, c, q);
+                    let (u, grad) = cell::interpolate::<B, C, D, N>(&pt, &ue);
+                    let qp = QuadPoint {
+                        u: std::array::from_fn(|k| Dual::<B, L>::variable(u[k], k)),
+                        grad: std::array::from_fn(|k| {
+                            std::array::from_fn(|d| Dual::variable(grad[k][d], C + k * D + d))
+                        }),
+                        x: pt.x.map(|x| Dual::constant(B::from_f64(x))),
+                    };
+                    r.fill(Dual::constant(B::zero()));
+                    match terminal {
+                        true => cost.terminal(t, &qp, &pl, &mut r),
+                        false => cost.integrand(t, &qp, &pl, &mut r),
+                    }
+                    let w = B::from_f64(pt.w);
+                    for (j, rj) in r.iter().enumerate() {
+                        let dv = rj.derivatives();
+                        for (m, &phi) in pt.phi.iter().enumerate() {
+                            for a in 0..C {
+                                let mut v = dv[a] * B::from_f64(phi);
+                                for d in 0..D {
+                                    v += dv[C + a * D + d] * B::from_f64(pt.g[m][d]);
+                                }
+                                re[j * n + m * C + a] += w * v;
                             }
-                            re[j * n + m * C + a] += w * v;
+                        }
+                    }
+                }
+                for (i, &node) in s.cell_nodes(c).iter().enumerate() {
+                    for k in 0..C {
+                        let slot = s.slots[node as usize * C + k];
+                        if owned.contains(&slot) {
+                            for (j, o) in out.iter_mut().enumerate() {
+                                o[slot as usize] += re[j * n + i * C + k];
+                            }
                         }
                     }
                 }
             }
-            for (i, &node) in s.cell_nodes(c).iter().enumerate() {
-                for k in 0..C {
-                    let slot = s.slots[node as usize * C + k];
-                    if owned.contains(&slot) {
-                        for (j, o) in out.iter_mut().enumerate() {
-                            o[slot as usize] += re[j * n + i * C + k];
-                        }
-                    }
-                }
-            }
-        }
+        });
         out
     }
 

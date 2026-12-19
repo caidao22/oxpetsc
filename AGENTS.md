@@ -45,7 +45,7 @@ published.
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (261), ex14 (90), ex78 (30), ex12 (156), ex17 (144), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (172), ex29 (252)
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (261), ex14 (90), ex78 (30), ex12 (312), ex17 (240), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex29 (252)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (108), ex29 (207), and ex19 (126) on the GPU against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
@@ -132,7 +132,8 @@ selects the launcher.
   and Hessian products match central differences. ex45 (heat equation) matches C PETSc in 172
   configurations on 1, 2, and 4 processes.
 - M4 is done. FE residuals take 0.04 to 0.20 of C's time and AD Jacobians 0.08 to 0.54 (ex12,
-  ex17, ex45 on 1, 2, and 4 processes); solves on one process 0.86 to 1.14. C's elasticity
+  ex17, ex45 on 1, 2, and 4 processes; rerun on the ParMETIS build after quadrilaterals:
+  0.07 to 0.22 and 0.15 to 0.59); solves on one process 0.86 to 1.14. C's elasticity
   products use inodes, so ex17's P2 square solve takes 1.12. With ParMETIS
   (`arch-leapfrog-cuda-opt`), parallel CG+Jacobi solves take 0.83 to 1.16 (ex12, ex17).
 - M5 started (decision 14): native multigrid (geometric, p-multigrid, smoothed aggregation)
@@ -162,13 +163,21 @@ selects the launcher.
   spaces from the problem (rigid-body modes in FE, component constants in `GridResidual`),
   coarse levels on fewer processes, the same hierarchy on any process count for a fixed
   numbering, distance-4 aggregation on wide finest stencils. Against GAMG on 1, 2, and 4
-  processes: setup 0.25 to 0.94 of its time, solves 0.44 to 1.19; against BoomerAMG, setup
+  processes: setup 0.21 to 0.94 of its time, solves 0.71 to 1.43; against BoomerAMG, setup
   0.27 to 0.82, solves 0.37 to 1.93 (BoomerAMG takes fewer iterations on Poisson). Our
   BoomerAMG takes 0.96 to 1.12 of PCHYPRE's time on ex12 and ex17. Galerkin products are kept
   across setups (`Product`): later setups recompute values only.
 - p-multigrid is done (decision 21): with `-pc_type mg`, P2 problems (SNES and FE stage solves
   in TS) coarsen to P1 (`DegreeLevels` in oxpetsc-fe), then smoothed aggregation continues
-  below any hierarchy whose coarsest level has more than 1000 rows, unless `-mg_levels` is set
-  (`-mg_aggregate_coarse`). On ex12 and ex17 P2: 12 to 14 iterations against GAMG's 20 to 24;
-  setup 0.07 to 0.44 of GAMG's time, solves 0.30 to 0.67, totals 0.15 to 0.46; against
-  PCHYPRE, setup 0.10 to 0.33, solves 0.42 to 1.45 (1.05 to 1.45 on ex12's square only).
+  below any hierarchy whose coarsest level has more than 1000 rows (`-mg_aggregate_coarse`),
+  up to the total that `-mg_levels` gives. On ex12 and ex17 P2: 12 to 14 iterations against
+  GAMG's 20 to 24; setup 0.07 to 0.43 of GAMG's time, solves 0.52 to 0.74, totals 0.19 to
+  0.46; against PCHYPRE, setup 0.10 to 0.33, solves 0.42 to 1.45 (1.05 to 1.45 on ex12's
+  square only).
+- Quadrilaterals and hexahedra are done (design section 16, choices 16 to 18): Q1 and Q2 with
+  Gauss tensor rules, geometry recomputed at each quadrature point, one cell type per mesh,
+  Gmsh test meshes `square-quad` and `cube-hex`. ex12, ex17, and ex45 match C PETSc in 312,
+  240, and 344 configurations (ex17's CG runs leave quadrilaterals out: C's own norms differ
+  between process counts there). On them, residuals take 0.08 to 0.30 of C's time, AD
+  Jacobians 0.19 to 0.69, Jacobi solves 0.71 to 1.14; p-multigrid totals 0.12 to 0.46 of
+  GAMG's. `-mg_levels` caps the levels, aggregation's included (`Hierarchy::max_levels`).

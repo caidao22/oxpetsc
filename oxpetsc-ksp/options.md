@@ -57,7 +57,7 @@ Multigrid (MG):
 | --- | --- | --- | --- |
 | `-mg_cycle` | `(v\|w)` | `v` | cycle |
 | `-mg_cycles` | `int` | `1` | cycles in each application |
-| `-mg_levels` | `int` | `the grid hierarchy's` | number of levels, the finest included |
+| `-mg_levels` | `int` | `the grid hierarchy's` | most levels, the finest included, smoothed aggregation's too |
 | `-mg_coarse_operators` | `(galerkin\|rediscretize)` | `galerkin` | coarse operators |
 | `-mg_smoother` | `(chebyshev\|gauss-seidel)` | `chebyshev` | smoother |
 | `-mg_point_blocks` | `bool` | `true` | smooth the rows of each node (rows with the same columns) together |

@@ -1,21 +1,68 @@
-//! Quadrature on the reference simplex.
+//! Quadrature on the reference simplex, square, and cube.
 
 use oxpetsc_core::{Result, bail};
 
-/// A quadrature rule on the reference simplex `x_i >= 0, x_1 + ... + x_d <= 1`.
+/// A quadrature rule on the reference simplex `x_i >= 0, x_1 + ... + x_d <= 1`, or on the
+/// reference square or cube `[0, 1]^d` ([`Quadrature::tensor`]).
 ///
 /// The rules are the fully symmetric rules with the fewest points, the ones C PETSc uses by
 /// default: Witherden and Vincent's for triangles (doi:10.1016/j.camwa.2015.03.017) and
 /// Jaśkowiec and Sukumar's for tetrahedra (doi:10.1002/nme.6313), and Gauss-Legendre rules on
 /// segments, for the facets of triangles. A symmetric rule gives the same points whatever the
 /// order of a cell's vertices.
+///
+/// Rules on the square and cube are products of Gauss-Legendre rules, as C PETSc's
+/// `PetscDTGaussTensorQuadrature`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Quadrature {
     dim: usize,
     degree: usize,
-    // Barycentric coordinates, dim + 1 per point.
+    tensor: bool,
+    // Barycentric coordinates, dim + 1 per point (simplices only).
     bary: Vec<f64>,
+    // Reference coordinates, dim per point.
+    points: Vec<f64>,
     weights: Vec<f64>,
+}
+
+/// The nodes and weights of the Gauss-Legendre rule with `n` points on `[0, 1]`, by Newton's
+/// method on the Legendre polynomial, mirrored so the rule is exactly symmetric.
+fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
+    // P_n(t) and P_n'(t) by the three-term recurrence.
+    let legendre = |t: f64| {
+        let (mut p0, mut p1) = (1.0, t);
+        for k in 2..=n {
+            let p2 = ((2 * k - 1) as f64 * t * p1 - (k - 1) as f64 * p0) / k as f64;
+            (p0, p1) = (p1, p2);
+        }
+        let pm = if n == 1 { 1.0 } else { p0 };
+        (p1, n as f64 * (t * p1 - pm) / (t * t - 1.0))
+    };
+    let (mut x, mut w) = (vec![0.5; n], vec![0.0; n]);
+    for i in 0..n.div_ceil(2) {
+        // Roots in decreasing order on [-1, 1]; the middle one of an odd rule is 0.
+        let mut t = if 2 * i + 1 == n {
+            0.0
+        } else {
+            (std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos()
+        };
+        for _ in 0..100 {
+            let (p, dp) = legendre(t);
+            let dt = p / dp;
+            t -= dt;
+            if dt.abs() <= 1e-16 {
+                break;
+            }
+        }
+        let (_, dp) = legendre(t);
+        let weight = 1.0 / ((1.0 - t * t) * dp * dp);
+        // Ascending on [0, 1].
+        x[n - 1 - i] = 0.5 * (1.0 + t);
+        x[i] = 0.5 * (1.0 - t);
+        w[i] = weight;
+        w[n - 1 - i] = weight;
+    }
+    (x, w)
 }
 
 // Orbits of barycentric coordinates: (weight on the biunit simplex, distinct coordinates). The
@@ -116,15 +163,63 @@ impl Quadrature {
                 weights.push(w * scale);
             }
         }
+        let points = bary.chunks_exact(n).flat_map(|b| b[1..].to_vec()).collect();
         Ok(Quadrature {
             dim,
             degree,
+            tensor: false,
             bary,
+            points,
             weights,
         })
     }
 
-    /// The dimension of the simplex.
+    /// The product Gauss-Legendre rule on `[0, 1]^dim` that integrates polynomials of degree
+    /// `degree` in each coordinate exactly: `degree / 2 + 1` points per direction, so a space of
+    /// degree `k` gets C PETSc's `k + 1` with the default degree `2 k`. The first coordinate
+    /// varies fastest.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for dimensions other than 1 to 3 and degrees above 39.
+    #[track_caller]
+    pub fn tensor(dim: usize, degree: usize) -> Result<Quadrature> {
+        if !(1..=3).contains(&dim) || degree > 39 {
+            bail!(
+                Unsupported,
+                "no product quadrature of degree {degree} in dimension {dim}"
+            );
+        }
+        let n = degree / 2 + 1;
+        let (x, w) = gauss_legendre(n);
+        let total = n.pow(dim as u32);
+        let (mut points, mut weights) = (Vec::with_capacity(total * dim), Vec::new());
+        for q in 0..total {
+            let mut weight = 1.0;
+            let mut r = q;
+            for _ in 0..dim {
+                points.push(x[r % n]);
+                weight *= w[r % n];
+                r /= n;
+            }
+            weights.push(weight);
+        }
+        Ok(Quadrature {
+            dim,
+            degree,
+            tensor: true,
+            bary: Vec::new(),
+            points,
+            weights,
+        })
+    }
+
+    /// Whether the rule is on the reference square or cube.
+    pub fn is_tensor(&self) -> bool {
+        self.tensor
+    }
+
+    /// The dimension of the reference cell.
     pub fn dim(&self) -> usize {
         self.dim
     }
@@ -144,14 +239,29 @@ impl Quadrature {
         self.weights.is_empty()
     }
 
-    /// The barycentric coordinates of point `q`, `dim + 1` values; coordinate `i > 0` is the
-    /// reference coordinate `x_i`.
+    /// The barycentric coordinates of point `q` of a rule on a simplex, `dim + 1` values;
+    /// coordinate `i > 0` is the reference coordinate `x_i`.
+    ///
+    /// # Panics
+    ///
+    /// For a rule on the square or cube.
     pub fn barycentric(&self, q: usize) -> &[f64] {
+        // Slicing the empty coordinates of a tensor rule panics in release builds too.
+        debug_assert!(
+            !self.tensor,
+            "a rule on a square or cube has no barycentric coordinates"
+        );
         let n = self.dim + 1;
         &self.bary[q * n..(q + 1) * n]
     }
 
-    /// The weights, which add up to the measure of the reference simplex, `1 / d!`.
+    /// The reference coordinates of point `q`, `dim` values.
+    pub fn point(&self, q: usize) -> &[f64] {
+        &self.points[q * self.dim..(q + 1) * self.dim]
+    }
+
+    /// The weights, which add up to the measure of the reference cell: `1 / d!` for the simplex,
+    /// 1 for the square and cube.
     pub fn weights(&self) -> &[f64] {
         &self.weights
     }
@@ -170,10 +280,39 @@ impl Quadrature {
                 std::cmp::Ordering::Greater => l[i - 1],
             }));
         }
+        let points = bary
+            .chunks_exact(n + 1)
+            .flat_map(|b| b[1..].to_vec())
+            .collect();
         Quadrature {
             dim: self.dim + 1,
             degree: self.degree,
+            tensor: false,
             bary,
+            points,
+            weights: self.weights.clone(),
+        }
+    }
+
+    /// This rule of a side placed on side `face` of a square or cube one dimension higher, the
+    /// side where coordinate `face / 2` equals `face % 2`. The weights stay the side's.
+    pub(crate) fn on_side(&self, face: usize) -> Quadrature {
+        let (axis, side) = (face / 2, (face % 2) as f64);
+        let mut points = Vec::with_capacity(self.len() * (self.dim + 1));
+        for q in 0..self.len() {
+            let x = self.point(q);
+            points.extend((0..=self.dim).map(|i| match i.cmp(&axis) {
+                std::cmp::Ordering::Less => x[i],
+                std::cmp::Ordering::Equal => side,
+                std::cmp::Ordering::Greater => x[i - 1],
+            }));
+        }
+        Quadrature {
+            dim: self.dim + 1,
+            degree: self.degree,
+            tensor: true,
+            bary: Vec::new(),
+            points,
             weights: self.weights.clone(),
         }
     }
@@ -233,5 +372,34 @@ mod tests {
         // A facet rule on the facet opposite vertex 1 has x_1 = 0.
         let f = Quadrature::simplex(1, 3).unwrap().on_facet(1);
         assert!((0..f.len()).all(|q| f.barycentric(q)[1] == 0.0 && f.dim() == 2));
+    }
+
+    #[test]
+    fn product_rules_are_exact_to_their_degree() {
+        for dim in [1, 2, 3] {
+            for degree in 0..=9 {
+                let q = Quadrature::tensor(dim, degree).unwrap();
+                assert_eq!(q.len(), (degree / 2 + 1).pow(dim as u32));
+                // Every monomial of degree up to `degree` in each coordinate.
+                let e = degree as u32 + 1;
+                for m in 0..e.pow(dim as u32) {
+                    let p: Vec<i32> = (0..dim).map(|i| (m / e.pow(i as u32) % e) as i32).collect();
+                    let got: f64 = (0..q.len())
+                        .map(|k| {
+                            let x = q.point(k);
+                            q.weights()[k] * (0..dim).map(|i| x[i].powi(p[i])).product::<f64>()
+                        })
+                        .sum();
+                    let want: f64 = p.iter().map(|&a| 1.0 / f64::from(a + 1)).product();
+                    assert!(
+                        (got - want).abs() < 1e-14,
+                        "{dim}-D degree {degree} {p:?}: {got} {want}"
+                    );
+                }
+            }
+        }
+        // The side y = 1 of the square.
+        let s = Quadrature::tensor(1, 4).unwrap().on_side(3);
+        assert!((0..s.len()).all(|q| s.point(q)[1] == 1.0 && s.dim() == 2));
     }
 }
