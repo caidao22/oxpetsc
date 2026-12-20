@@ -21,12 +21,13 @@
 
 use crate::{Error, ErrorKind, Result};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// A database of options, shared by all objects of a program. It is safe to use from several threads.
-#[derive(Default)]
+/// Clones share the database, so an object can keep one to read options when it sets up.
+#[derive(Clone, Default)]
 pub struct Options {
-    db: Mutex<Db>,
+    db: Arc<Mutex<Db>>,
 }
 
 #[derive(Default)]
@@ -287,6 +288,16 @@ impl Options {
             .map(|(_, name)| format!("-{name}"))
     }
 
+    /// Whether an option whose key starts with `prefix` is set. Does not mark options as used.
+    pub fn has_prefix(&self, prefix: &str) -> bool {
+        let prefix = normalize(prefix);
+        self.lock()
+            .entries
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix))
+    }
+
     /// The keys of the options that were set but never read.
     pub fn unused_keys(&self) -> Vec<String> {
         self.lock()
@@ -339,6 +350,17 @@ impl<'a> Prefixed<'a> {
     /// The prefix, without a leading `-`.
     pub fn prefix(&self) -> &str {
         &self.prefix
+    }
+
+    /// The database.
+    pub fn options(&self) -> &'a Options {
+        self.options
+    }
+
+    /// Whether an option whose key starts with this view's prefix and `prefix` is set, as
+    /// [`Options::has_prefix`].
+    pub fn has_prefix(&self, prefix: &str) -> bool {
+        self.options.has_prefix(&self.key(prefix))
     }
 
     /// A view that adds `prefix` after this view's prefix, as in `-sub_pc_type`.

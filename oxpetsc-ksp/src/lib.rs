@@ -9,6 +9,7 @@ pub mod boomeramg;
 mod cg;
 #[cfg(feature = "faer")]
 mod direct;
+mod fieldsplit;
 mod gmres;
 mod ksp;
 pub mod mg;
@@ -19,6 +20,7 @@ mod pc;
 pub use boomeramg::BoomerAmg;
 #[cfg(feature = "faer")]
 pub use direct::{Direct, Factorization};
+pub use fieldsplit::{FieldSplit, SchurFactType, SchurPre, Split, SplitType};
 pub use ksp::{ConvergedReason, Ksp, KspType, SolveInfo};
 pub use mg::{Hierarchy, Mg};
 pub use null_space::NullSpace;
@@ -44,6 +46,14 @@ mod tests {
         crate::pc::PcConfig::read(&mg.with_prefix("")).unwrap();
         table.push_str(
             mg.table(&["Multigrid (MG)"])
+                .trim_start_matches("# Options\n"),
+        );
+        let split = oxpetsc_core::Options::new();
+        split.parse_str("-pc_type fieldsplit -pc_fieldsplit_type schur");
+        crate::pc::PcConfig::read(&split.with_prefix("")).unwrap();
+        table.push_str(
+            split
+                .table(&["Field split (PCFIELDSPLIT)"])
                 .trim_start_matches("# Options\n"),
         );
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/options.md");

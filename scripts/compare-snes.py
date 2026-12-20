@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares oxpetsc's nonlinear examples with PETSc's src/snes/tutorials over solver configurations.
 
-Usage: [GPU=1] compare-snes.py (ex19|ex14|ex78|ex12|ex17)
+Usage: [GPU=1] compare-snes.py (ex19|ex14|ex78|ex12|ex17|ex62)
 
 Needs PETSC_DIR and PETSC_ARCH. Builds the C example in target/petsc-ref, outside PETSC_DIR.
 Both runs print the SNES monitor, the line search monitor, and the converged reasons. A
@@ -167,6 +167,57 @@ EX17_ALL = EX17_COARSE + ex12_meshes(FINE_MESHES, "displacement_")
 # processes in 5 of these 16 configurations, so they run on the other coarse meshes.
 EX17_CG_MESHES = ex12_meshes([m for m in COARSE_MESHES if m != "square-quad"], "displacement_")
 EX17 = [(EX17_ALL, EX17_LU, [1]), (EX17_CG_MESHES, EX17_CG, [1, 2, 4])]
+# ex62 (Stokes) with Taylor-Hood elements and ex62's field splits. The preconditioner matrix has
+# the pressure mass matrix unless -petscds_jac_pre 0. Velocity LU runs on one process; on more,
+# GMRES with Jacobi solves the velocity block.
+EX62_MESHES = [f"-dm_plex_filename {MESHES}/{m}.msh -vel_petscspace_degree 2 "
+               "-pres_petscspace_degree 1" for m in COARSE_MESHES]
+EX62_FINE = [f"-dm_plex_filename {MESHES}/{m}.msh -vel_petscspace_degree 2 "
+             "-pres_petscspace_degree 1" for m in ["square-fine", "square-quad-fine"]]
+FS = "-ksp_type fgmres -ksp_gmres_restart 100 -ksp_error_if_not_converged -pc_type fieldsplit"
+# Tolerances keep counts off roundoff: the trig solution leaves a pressure constant, so 3-D
+# residuals stall near 4e-6 relative (6e-5 with -mu 0.1), and the additive, multiplicative,
+# and SIMPLE solves (Jacobi on a zero block, inner Krylov solves) drift by roundoff after
+# about 100 iterations, where a second Newton step would compare noise.
+SCHUR = (f"{FS} -pc_use_amat -pc_fieldsplit_type schur "
+         "-pc_fieldsplit_off_diag_use_amat -fieldsplit_pressure_ksp_rtol 1e-10 "
+         "-fieldsplit_pressure_pc_type jacobi")
+SIMPLE = (f"-petscds_jac_pre 0 {FS} -ksp_rtol 1e-8 -pc_fieldsplit_type schur "
+          "-pc_fieldsplit_schur_factorization_type full -fieldsplit_pressure_ksp_rtol 1e-10 "
+          "-fieldsplit_pressure_pc_type jacobi -fieldsplit_pressure_inner_ksp_type preonly "
+          "-fieldsplit_pressure_inner_pc_type jacobi -fieldsplit_pressure_upper_ksp_type preonly "
+          "-fieldsplit_pressure_upper_pc_type jacobi")
+
+
+def ex62(velocity):
+    return [
+        f"-dmsnes_check -petscds_jac_pre 0 {FS} -snes_rtol 1e-3 -ksp_rtol 1e-4 "
+        f"-pc_fieldsplit_type additive {velocity} -fieldsplit_pressure_pc_type jacobi",
+        f"-petscds_jac_pre 0 {FS} -snes_rtol 1e-5 -ksp_rtol 1e-6 "
+        f"-pc_fieldsplit_type multiplicative {velocity} -fieldsplit_pressure_pc_type jacobi",
+        *[f"{SCHUR} -ksp_rtol 1e-9 -pc_fieldsplit_schur_factorization_type {t} {velocity}"
+          for t in ["diag", "upper", "lower", "full"]],
+        f"{SCHUR} -ksp_rtol 1e-9 -pc_fieldsplit_schur_factorization_type diag "
+        f"-pc_fieldsplit_schur_scale 1 {velocity}",
+        f"{SCHUR} -ksp_rtol 1e-9 -pc_fieldsplit_schur_precondition selfp {velocity}",
+        f"{SCHUR} -ksp_rtol 1e-9 -pc_fieldsplit_schur_precondition self "
+        f"-fieldsplit_pressure_pc_type none {velocity}",
+        f"{SIMPLE} {velocity}",
+        f"-sol trig -dmsnes_check {SCHUR} -snes_rtol 1e-4 -ksp_rtol 1e-5 "
+        f"-pc_fieldsplit_schur_precondition a11 {velocity}",
+        f"-sol trig -mu 0.1 {SCHUR} -snes_rtol 1e-3 -ksp_rtol 1e-4 {velocity}",
+    ]
+
+
+EX62_LU = ex62("-fieldsplit_velocity_pc_type lu")
+EX62_KRYLOV = ex62("-fieldsplit_velocity_ksp_type gmres -fieldsplit_velocity_ksp_rtol 1e-12 "
+                   "-fieldsplit_velocity_pc_type jacobi")
+# Multiplicative with velocity LU leaves square-quad out: C's own count there changes (12 to 13)
+# when GMRES to 1e-12 replaces LU, so LU's roundoff decides the norms.
+EX62_QUAD = [m for m in EX62_MESHES if "square-quad." in m]
+EX62 = [([m for m in EX62_MESHES + EX62_FINE if m not in EX62_QUAD], EX62_LU, [1]),
+        (EX62_QUAD, [c for c in EX62_LU if "multiplicative" not in c], [1]),
+        (EX62_MESHES, EX62_KRYLOV, [1, 2, 4])]
 # C's ex19 uses finite differences with coloring, and ex14, ex78, and ex12 an exact Jacobian like
 # AD. Each example: configurations, grids, oxpetsc's default options, C's options, processes.
 EXAMPLES = {
@@ -181,6 +232,7 @@ EXAMPLES = {
     "ex78": (EX78, ["-da_refine 3", "-n 7 -da_refine 2"], "", "", [1, 2, 4]),
     "ex12": (EX12, None, "", "-dm_plex_boundary_label marker -quiet", [1, 2, 4]),
     "ex17": (EX17, None, "", "-dm_plex_boundary_label marker", [1, 2, 4]),
+    "ex62": (EX62, None, "", "-dm_plex_boundary_label marker", [1, 2, 4]),
 }
 
 NUMBER = re.compile(r"[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?")
@@ -192,14 +244,14 @@ def parse(out):
     norms, lines, initial = [], [], None
     for line in out.splitlines():
         m = re.match(r"\s*\d+ SNES Function norm (\S+)", line)
-        t = re.match(r"(Linear )?L_2 (Error|Residual): ([-+.\de]+)$", line.strip())
+        t = re.match(r"(Linear )?L_2 (Error|Residual): \[?([-+.\de, ]+)\]?$", line.strip())
         if m:
             norms.append(float(m.group(1)))
             initial = norms[-1] if initial is None else initial
         elif t:
             lines.append(line.split(":")[0])
-            value = float(t.group(3))
-            norms.append(value if value >= 1e-10 else 0.0)
+            for value in map(float, t.group(3).split(",")):
+                norms.append(value if value >= 1e-10 else 0.0)
         elif "Line search:" in line:
             lines.append(NUMBER.sub("#", line.strip()))
         elif line.strip():
@@ -274,6 +326,7 @@ def main():
             failures += not ok
             its = len(c_norms) - 1
             label = re.sub(r"-dm_plex_filename \S*/|-4\.1-ascii|\.msh", "", grid)
+            label = re.sub(r"-vel_petscspace_degree 2 -pres_petscspace_degree 1", "TH", label)
             label = re.sub(r"-(displacement_)?petscspace_degree ", "P", label)
             print(f"{np:<3} {label or '(default)':<28} {cfg or '(default)':<52} {its:>4} "
                   f"{worst:>12.2e} {'ok' if ok else 'MISMATCH'}")

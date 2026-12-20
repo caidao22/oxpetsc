@@ -17,6 +17,17 @@ pub trait Pc<T: Scalar>: Send + Sync {
     /// factorization fails on this process, `Remote` if setup failed on another process, and `Comm`
     /// if the communication library fails.
     fn setup(&mut self, pmat: &CsrMat<T>) -> Result<()>;
+    /// Builds the preconditioner from `pmat`, given the operator `amat` too when it is an
+    /// assembled matrix, as PETSc's `-pc_use_amat` needs. [`Ksp`](crate::Ksp) calls this one.
+    /// The default implementation ignores `amat`. Collective.
+    ///
+    /// # Errors
+    ///
+    /// As [`Pc::setup`].
+    fn setup_with(&mut self, amat: Option<&CsrMat<T>>, pmat: &CsrMat<T>) -> Result<()> {
+        let _ = amat;
+        self.setup(pmat)
+    }
     /// Computes `y = B x`.
     ///
     /// # Errors
@@ -50,6 +61,17 @@ pub trait Pc<T: Scalar>: Send + Sync {
     /// Ignored by default.
     fn set_near_null_space(&mut self, near_null: Option<Arc<crate::NullSpace<T>>>) {
         let _ = near_null;
+    }
+    /// Takes the fields of the unknowns, or `None`, for the next setup, as a field split
+    /// does. [`Ksp`](crate::Ksp) passes its own before each setup. Ignored by default.
+    fn set_splits(&mut self, splits: Option<Arc<[crate::Split]>>) {
+        let _ = splits;
+    }
+    /// Takes the tab level of the solver that holds the preconditioner and whether that solver
+    /// fails when it does not converge, for solvers inside the preconditioner.
+    /// [`Ksp`](crate::Ksp) passes its own before each setup. Ignored by default.
+    fn set_nesting(&mut self, tab_level: usize, error_if_not_converged: bool) {
+        let _ = (tab_level, error_if_not_converged);
     }
 }
 
@@ -128,6 +150,9 @@ pub enum PcType {
     /// Smoothed aggregation: native multigrid with levels built from the matrix, fitting the
     /// near-null space ([`Ksp::set_near_null_space`](crate::Ksp::set_near_null_space)).
     Sa,
+    /// A solver for each field of the unknowns
+    /// ([`Ksp::set_splits`](crate::Ksp::set_splits)), combined by [`FieldSplit`](crate::FieldSplit).
+    FieldSplit,
 }
 
 oxpetsc_core::option_choices!(PcType {
@@ -140,6 +165,7 @@ oxpetsc_core::option_choices!(PcType {
     "boomeramg" => PcType::BoomerAmg,
     "mg" => PcType::Mg,
     "sa" => PcType::Sa,
+    "fieldsplit" => PcType::FieldSplit,
 });
 
 /// The precision a local preconditioner stores and applies its data in.
@@ -169,7 +195,7 @@ pub(crate) fn default_type(comm: &Comm) -> PcType {
 }
 
 /// The preconditioner options: types left out take the defaults when the preconditioner is built.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PcConfig {
     ty: Option<PcType>,
     precision: Option<Precision>,
@@ -177,6 +203,8 @@ pub(crate) struct PcConfig {
     sub_precision: Option<Precision>,
     amg: Option<crate::boomeramg::Config>,
     mg: Option<crate::mg::Config>,
+    // The options and prefix the field solvers read at setup.
+    split: Option<(crate::fieldsplit::Config, oxpetsc_core::Options, String)>,
 }
 
 impl PcConfig {
@@ -195,6 +223,7 @@ impl PcConfig {
             ty,
             amg: None,
             mg: None,
+            split: None,
             precision: opts.read_optional("pc_precision", "same", precision)?,
             sub_ty: sub.read_optional("pc_type", "ilu", "block preconditioner of bjacobi")?,
             sub_precision: sub.read_optional(
@@ -209,6 +238,10 @@ impl PcConfig {
             }
             Some(PcType::Mg | PcType::Sa) => {
                 config.mg = Some(crate::mg::Config::default().read(opts)?);
+            }
+            Some(PcType::FieldSplit) => {
+                let split = crate::fieldsplit::Config::default().read(opts)?;
+                config.split = Some((split, opts.options().clone(), opts.prefix().to_owned()));
             }
             _ => {}
         }
@@ -237,6 +270,12 @@ impl PcConfig {
                 let mut mg = crate::Mg::new(self.mg.unwrap_or_default());
                 mg.set_aggregation();
                 return Ok(Built::Mg(Box::new(mg)));
+            }
+            PcType::FieldSplit => {
+                let (config, options, prefix) = self.split.clone().unwrap_or_default();
+                return Ok(Built::Other(Box::new(crate::FieldSplit::new(
+                    config, options, &prefix,
+                ))));
             }
             #[cfg(feature = "hypre")]
             PcType::BoomerAmg => {
@@ -328,6 +367,7 @@ fn local<T: Scalar>(ty: PcType) -> Result<Box<dyn LocalPc<T>>> {
         ),
         PcType::Mg => bail!(Unsupported, "mg is not a block preconditioner"),
         PcType::Sa => bail!(Unsupported, "sa is not a block preconditioner"),
+        PcType::FieldSplit => bail!(Unsupported, "fieldsplit is not a block preconditioner"),
     })
 }
 

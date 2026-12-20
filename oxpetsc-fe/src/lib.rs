@@ -24,4 +24,4 @@ pub use model::{FacetPoint, FeCost, FeModel, FeTerms, FeTimeModel, Integrands, Q
 pub use ode::FeOde;
 pub use quadrature::Quadrature;
 pub use residual::FeResidual;
-pub use space::{BOUNDARY, Space, SpaceBuilder};
+pub use space::{BOUNDARY, Field, Space, SpaceBuilder};

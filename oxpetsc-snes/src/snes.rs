@@ -452,6 +452,9 @@ impl<T: Scalar> Snes<T> {
             if let Some(ns) = problem.near_null_space() {
                 self.ksp.set_near_null_space(Some(ns));
             }
+            if let Some(splits) = problem.splits() {
+                self.ksp.set_splits(Some(splits));
+            }
             self.problem_layout = Some(problem.layout().clone());
         }
         let key = |m: &CsrMat<T>| (m.diag_block().pattern_id(), m.offd_block().pattern_id());
@@ -616,9 +619,15 @@ impl<T: Scalar> Snes<T> {
             let mut call = |a: &Vector<T>, b: &mut Vector<T>| eval(p, nfuncs, a, b);
             let func = Residual::new(&mut call);
             let func = &func;
-            let pmat = match &*mode {
+            let jac = match &*mode {
                 _ if pure_mf => None,
                 Mode::Matrix => p.matrix(),
+                Mode::Coloring(fd) => Some(fd.matrix()),
+                Mode::MatrixFree | Mode::Product => None,
+            };
+            let pmat = match &*mode {
+                _ if pure_mf => None,
+                Mode::Matrix => p.preconditioner_matrix().or(p.matrix()),
                 Mode::Coloring(fd) => Some(fd.matrix()),
                 Mode::MatrixFree | Mode::Product => None,
             };
@@ -626,7 +635,7 @@ impl<T: Scalar> Snes<T> {
             // Matrix-free operators linearize around copies of x and F(x), which stay fixed while
             // the line search moves x.
             let (mffd, linear);
-            let op: &dyn Operator<T> = match (mf, pmat) {
+            let op: &dyn Operator<T> = match (mf, jac) {
                 (true, _) => {
                     let [u, fu, perturbed] = &mut *mf_work else {
                         unreachable!("solve() creates three more work vectors for mf")

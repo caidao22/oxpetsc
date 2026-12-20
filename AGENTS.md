@@ -45,11 +45,11 @@ published.
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (261), ex14 (90), ex78 (30), ex12 (312), ex17 (240), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (261), ex14 (90), ex78 (30), ex12 (312), ex17 (240), ex62 (215), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (108), ex29 (207), and ex19 (126) on the GPU against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
-PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19|ex5adj|ex12|ex17|ex45|ex29|ex11; GMSH names gmsh); C_OPTS adds options to the C runs only; CONFIGS and PROCS select runs
+PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19|ex5adj|ex12|ex17|ex62|ex45|ex29|ex11; GMSH names gmsh); C_OPTS adds options to the C runs only; CONFIGS and PROCS select runs
 GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing (ex2|ex19|ex29); GPU_TIME=1 adds -log_view_gpu_time
 HYPRE=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # BoomerAMG timing
 python3 scripts/readme_figures.py                              # README figures from the bench logs
@@ -188,3 +188,9 @@ selects the launcher.
   matches C PETSc in 192 configurations on 1, 2, and 4 processes. Limited runs match for 5
   steps: limiters amplify the last-place differences of C's least-squares weights. Whole runs
   take 0.13 to 0.28 of C's time, residuals 0.06 to 0.26 (shallow water, 1, 2, and 4 processes).
+- Field split is done (decision 23; section 16, choice 21): `-pc_type fieldsplit` over named
+  fields of one space (`SpaceBuilder::field`, Taylor-Hood P2-P1 and Q2-Q1), splits and the
+  preconditioner matrix from the problem (`NonlinearProblem::splits`, `preconditioner_matrix`,
+  `FeModel::eval_preconditioner` by AD). ex62 (Stokes) matches C PETSc in 215 configurations
+  on 1, 2, and 4 processes. With Schur splits and smoothed aggregation on the velocity
+  against GAMG, whole runs take 0.59 to 0.93 of C's time, KSPSolve 0.66 to 1.05.

@@ -5,8 +5,8 @@
 # Usage: make check-hypre HYPRE_DIR=...
 #   Lints and tests the hypre feature. $HYPRE_DIR/lib must be on LD_LIBRARY_PATH.
 # Usage: make compare PETSC_DIR=... PETSC_ARCH=...
-#   Compares the examples ex2, ex19, ex14, ex78, ex12, ex17, ex20adj, ex5adj, ex9adj, ex45, and ex29 with
-#   their PETSc originals over solver configurations and process counts.
+#   Compares the examples ex2, ex19, ex14, ex78, ex12, ex17, ex62, ex20adj, ex5adj, ex9adj, ex45,
+#   ex11, and ex29 with their PETSc originals over solver configurations and process counts.
 # Usage: make compare-cuda PETSC_DIR=... PETSC_ARCH=...
 #   Compares ex2, ex29 (multigrid), and ex19 (residual and AD Jacobian on the device) on the
 #   GPU with PETSc's CUDA build (-vec_type cuda -mat_type aijcusparse).
@@ -39,6 +39,7 @@ compare:
 	scripts/compare-snes.py ex78
 	scripts/compare-snes.py ex12
 	scripts/compare-snes.py ex17
+	scripts/compare-snes.py ex62
 	scripts/compare-ts.py ex20adj
 	scripts/compare-ts.py ex5adj
 	scripts/compare-ts.py ex9adj

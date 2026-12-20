@@ -84,6 +84,20 @@ pub trait NonlinearProblem<T: Scalar> {
         None
     }
 
+    /// The matrix the preconditioner is built from, which [`NonlinearProblem::jacobian`] fills
+    /// beside the Jacobian, or `None` (the default) to build it from the Jacobian, as PETSc's
+    /// `Pmat`. Field splits take the operator's blocks from the Jacobian with `-pc_use_amat`.
+    fn preconditioner_matrix(&self) -> Option<&CsrMat<T>> {
+        None
+    }
+
+    /// The fields of the unknowns for field splits (`-pc_type fieldsplit`,
+    /// [`Ksp::set_splits`](oxpetsc_ksp::Ksp::set_splits)), or `None` (the default). The solver
+    /// asks once for each layout it solves on.
+    fn splits(&self) -> Option<Vec<oxpetsc_ksp::Split>> {
+        None
+    }
+
     /// Sets `y = J(x) a` (`-snes_jacobian ad_product`). Collective.
     ///
     /// # Errors

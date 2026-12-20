@@ -242,12 +242,7 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
     pub fn nodal_values(&self, t: f64, u: &Vector<T>) -> Result<Vec<T>> {
         let local = self.ghost(u)?;
         let (bc, _) = self.bc(t, &Params::<T>::new(self.params));
-        Ok(self
-            .space
-            .slots
-            .iter()
-            .map(|&s| value(&local, &bc, s))
-            .collect())
+        Ok(self.space.nodal(|s| value(&local, &bc, s)))
     }
 
     /// The L2 norm of `u - exact` at time `t` (PETSc's `DMComputeL2Diff`). Collective.
@@ -378,6 +373,8 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
                 any |= (0..owned).contains(&slot);
             }
         }
+        s.embed(ue);
+        s.embed(ve);
         any
     }
 
@@ -461,6 +458,7 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
                 }
                 re.fill(S::zero());
                 self.cell_residual::<S, N>(c, t, (sel, mode), (&ue, &ve), p, &mut re);
+                s.fold(&mut re);
                 for (i, &node) in s.cell_nodes(c).iter().enumerate() {
                     for k in 0..C {
                         let slot = s.slots[node as usize * C + k];
@@ -620,6 +618,7 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
                 cell::rows_cols(s, &self.ghost_cols, c, &mut rows, &mut cols);
                 ke.fill(B::zero());
                 self.cell_jacobian::<B, L, N>(c, t, (sel, mode), coef, (&ue, &ve), &pl, &mut ke);
+                s.fold_matrix(&mut ke);
                 cell::scatter(
                     (drowptr, dcols),
                     (orowptr, ocols),
@@ -953,6 +952,9 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
                             }
                         }
                     }
+                }
+                for block in re.chunks_exact_mut(n) {
+                    s.fold(block);
                 }
                 for (i, &node) in s.cell_nodes(c).iter().enumerate() {
                     for k in 0..C {
@@ -1693,6 +1695,10 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> Nonlin
         self.ode.space.near_null_space().ok()
     }
 
+    fn splits(&self) -> Option<Vec<oxpetsc_ksp::Split>> {
+        self.ode.space.splits(&[])
+    }
+
     fn hierarchy(&self) -> Option<Arc<dyn oxpetsc_ksp::mg::Hierarchy<T>>> {
         crate::levels::DegreeLevels::<T>::new(self.ode.space)
             .map(|h| Arc::new(h) as Arc<dyn oxpetsc_ksp::mg::Hierarchy<T>>)
@@ -2056,5 +2062,57 @@ mod tests {
                 "{opts} lumped {lumped}: tangent differs by {err:e}"
             );
         }
+    }
+
+    /// Stage and adjoint solves split a space's named fields as the options say.
+    #[test]
+    fn stage_solves_split_named_fields() {
+        let mesh = cube(2, 3);
+        let space = SpaceBuilder::new(&mesh)
+            .field("u", 1, 1)
+            .field("v", 1, 1)
+            .dirichlet("left")
+            .natural("right")
+            .build()
+            .unwrap();
+        let mut u0 = space.global_vector::<f64>();
+        space
+            .interpolate(|x| vec![1.0 + 0.5 * x[0], 3.0 - x[1]], &mut u0)
+            .unwrap();
+        let split = "-ksp_type fgmres -pc_type fieldsplit -pc_fieldsplit_type multiplicative \
+                     -fieldsplit_u_pc_type ilu -fieldsplit_v_ksp_type gmres \
+                     -fieldsplit_v_ksp_rtol 1e-14 -fieldsplit_v_pc_type jacobi";
+        for method in ["-ts_type beuler", "-ts_type arkimex -ts_arkimex_type 2e"] {
+            let (u, j, l, mu, _) = run(&space, &options(method), false, &u0, &[1.0, 3.0], None);
+            let opts = options(&format!("{method} {split}"));
+            let (su, sj, sl, smu, _) = run(&space, &opts, false, &u0, &[1.0, 3.0], None);
+            let diff = |a: &Vector<f64>, b: &Vector<f64>| {
+                let mut d = a.clone();
+                d.axpy(-1.0, b).unwrap();
+                d.norm(NormType::Infinity).unwrap() / b.norm(NormType::Infinity).unwrap()
+            };
+            assert!(diff(&su, &u) < 1e-11, "{method}: state");
+            assert!(diff(&sl, &l) < 1e-10, "{method}: gradient");
+            assert!((sj - j).abs() < 1e-11 * j.abs(), "{method}: cost");
+            for k in 0..2 {
+                assert!(
+                    (smu[k] - mu[k]).abs() < 1e-10 * mu[k].abs().max(1.0),
+                    "{method}"
+                );
+            }
+        }
+        // Without named fields there is nothing to split.
+        let plain = SpaceBuilder::new(&mesh)
+            .components(2)
+            .dirichlet("left")
+            .build()
+            .unwrap();
+        let mut ts = Ts::<f64>::new(plain.layout().comm());
+        let options = options(&format!("-ts_type beuler {split}"));
+        ts.set_from_options(&options).unwrap();
+        let mut ode = FeOde::new(&plain, &Bruss, &[1.0, 3.0]).unwrap();
+        let mut u = plain.global_vector::<f64>();
+        let e = ts.solve(&mut ode, &mut u).unwrap_err();
+        assert!(e.to_string().contains("fieldsplit needs the fields"), "{e}");
     }
 }

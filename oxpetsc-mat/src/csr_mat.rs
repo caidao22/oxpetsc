@@ -399,6 +399,80 @@ impl<T: Scalar> CsrMat<T> {
         entries
     }
 
+    /// The submatrix of the owned rows `rows` and the owned columns `cols` of each process, both
+    /// strictly increasing local indices, numbered in order by `row_layout` and `col_layout`
+    /// (PETSc's `MatCreateSubMatrix`). Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if a layout's local size is not the number of indices given, or its
+    ///   communicator is not the matrix's.
+    /// - `ArgWrong` if the indices are not strictly increasing owned indices.
+    /// - `Comm` if the communication library fails.
+    #[track_caller]
+    pub fn submatrix(
+        &self,
+        rows: &[usize],
+        row_layout: &Arc<Layout>,
+        cols: &[usize],
+        col_layout: &Arc<Layout>,
+    ) -> Result<CsrMat<T>> {
+        let comm = self.comm();
+        let ok = row_layout.local_size() == rows.len()
+            && col_layout.local_size() == cols.len()
+            && row_layout.comm().is_same(comm)
+            && col_layout.comm().is_same(comm);
+        comm.all_ok(if ok {
+            Ok(())
+        } else {
+            Err(oxpetsc_core::Error::new(
+                oxpetsc_core::ErrorKind::Incompatible,
+                "the submatrix layouts must hold the indices given, on the matrix's communicator",
+            ))
+        })?;
+        let increasing = |ix: &[usize], n: usize| {
+            ix.windows(2).all(|w| w[0] < w[1]) && ix.last().is_none_or(|&i| i < n)
+        };
+        let ok =
+            increasing(rows, self.rows.local_size()) && increasing(cols, self.cols.local_size());
+        comm.all_ok(if ok {
+            Ok(())
+        } else {
+            Err(oxpetsc_core::Error::new(
+                oxpetsc_core::ErrorKind::ArgWrong,
+                "submatrix indices must be strictly increasing owned indices",
+            ))
+        })?;
+        let _e = log_event!("MatCreateSubMat");
+        // The new global column of each owned column, or -1, sent to the ghost columns.
+        let mut map = vec![-1 as GlobalIndex; self.cols.local_size()];
+        for (k, &c) in cols.iter().enumerate() {
+            map[c] = col_layout.start() + k as GlobalIndex;
+        }
+        let mut ghosts = vec![-1 as GlobalIndex; self.garray.len()];
+        self.sf.bcast(&map, &mut ghosts)?;
+        let b = self.blocks();
+        let (mut rowptr, mut columns, mut values) = (vec![0], Vec::new(), Vec::new());
+        let mut row: Vec<(GlobalIndex, T)> = Vec::new();
+        for &i in rows {
+            row.clear();
+            let (dc, dv) = b.diag.row(i);
+            let (oc, ov) = b.offd.row(i);
+            row.extend(dc.iter().map(|&c| map[c as usize]).zip(dv.iter().copied()));
+            row.extend(
+                oc.iter()
+                    .map(|&c| ghosts[c as usize])
+                    .zip(ov.iter().copied()),
+            );
+            row.retain(|e| e.0 >= 0);
+            row.sort_by_key(|e| e.0);
+            columns.extend(row.iter().map(|e| e.0));
+            values.extend(row.iter().map(|e| e.1));
+            rowptr.push(columns.len());
+        }
+        CsrMat::from_rows(row_layout, col_layout, rowptr, columns, values)
+    }
+
     /// The transpose, distributed by the column layout. Collective.
     ///
     /// The diagonal block transposes in place; off-diagonal entries move to the processes that
@@ -1070,6 +1144,10 @@ impl<T: Scalar> Operator<T> for CsrMat<T> {
 
     fn apply(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         self.mult(x, y)
+    }
+
+    fn as_csr(&self) -> Option<&CsrMat<T>> {
+        Some(self)
     }
 }
 

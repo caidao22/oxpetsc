@@ -2,7 +2,7 @@
 
 use crate::Hierarchy;
 use crate::pc::{self, BlockPc, Built, Ilu0, Pc, PcType};
-use crate::{Mg, NullSpace};
+use crate::{Mg, NullSpace, Split};
 use crate::{cg, gmres};
 use oxpetsc_core::{Comm, Options, RealScalar, Result, Scalar, bail, cfmt, ensure, log_event};
 use oxpetsc_mat::{CsrMat, Operator};
@@ -19,12 +19,16 @@ pub enum KspType {
     /// Restarted flexible GMRES with right preconditioning, which may vary between iterations.
     /// Its residual norm is that of the unpreconditioned residual.
     Fgmres,
+    /// One application of the preconditioner, as for a solver inside a preconditioner. Needs a
+    /// zero initial guess.
+    Preonly,
 }
 
 oxpetsc_core::option_choices!(KspType {
     "cg" => KspType::Cg,
     "gmres" => KspType::Gmres,
     "fgmres" => KspType::Fgmres,
+    "preonly" => KspType::Preonly,
 });
 
 /// Why a solve stopped.
@@ -34,6 +38,8 @@ pub enum ConvergedReason {
     ConvergedRtol,
     /// The residual norm fell below `atol`.
     ConvergedAtol,
+    /// The method ran its fixed number of iterations, as `preonly` does.
+    ConvergedIts,
     /// The iteration limit was reached.
     DivergedIts,
     /// The residual norm grew above `divtol` times the initial norm.
@@ -55,7 +61,9 @@ impl ConvergedReason {
     pub fn converged(self) -> bool {
         matches!(
             self,
-            ConvergedReason::ConvergedRtol | ConvergedReason::ConvergedAtol
+            ConvergedReason::ConvergedRtol
+                | ConvergedReason::ConvergedAtol
+                | ConvergedReason::ConvergedIts
         )
     }
 
@@ -64,6 +72,7 @@ impl ConvergedReason {
         match self {
             ConvergedReason::ConvergedRtol => "CONVERGED_RTOL",
             ConvergedReason::ConvergedAtol => "CONVERGED_ATOL",
+            ConvergedReason::ConvergedIts => "CONVERGED_ITS",
             ConvergedReason::DivergedIts => "DIVERGED_ITS",
             ConvergedReason::DivergedDtol => "DIVERGED_DTOL",
             ConvergedReason::DivergedNanOrInf => "DIVERGED_NANORINF",
@@ -153,7 +162,9 @@ pub struct Ksp<T: Scalar> {
     pc_from_user: bool,
     pc_default: PcType,
     pc_config: pc::PcConfig,
-    pc_key: Option<(u64, u64)>,
+    // The preconditioner matrix and the operator, as matrix and state, of the last setup.
+    pc_key: Option<[(u64, u64); 2]>,
+    splits: Option<Arc<[Split]>>,
     hierarchy: Option<Arc<dyn Hierarchy<T>>>,
     null_space: Option<Arc<NullSpace<T>>>,
     near_null_space: Option<Arc<NullSpace<T>>>,
@@ -186,6 +197,7 @@ impl<T: Scalar> Ksp<T> {
             pc_default: pc::default_type(comm),
             pc_config: pc::PcConfig::default(),
             pc_key: None,
+            splits: None,
             hierarchy: None,
             null_space: None,
             near_null_space: None,
@@ -346,6 +358,14 @@ impl<T: Scalar> Ksp<T> {
         self
     }
 
+    /// Gives the fields of the unknowns, or `None`, for a field split preconditioner
+    /// (`-pc_type fieldsplit`). The preconditioner is set up again.
+    pub fn set_splits(&mut self, splits: Option<Vec<Split>>) -> &mut Self {
+        self.splits = splits.map(Arc::from);
+        self.pc_key = None;
+        self
+    }
+
     /// The null space, from [`Ksp::set_null_space`].
     pub fn null_space(&self) -> Option<&NullSpace<T>> {
         self.null_space.as_deref()
@@ -496,14 +516,26 @@ impl<T: Scalar> Ksp<T> {
             Incompatible,
             "the null space does not have the layout of the operator"
         );
+        ensure!(
+            self.ksp_type != KspType::Preonly || !self.guess_nonzero,
+            ArgWrong,
+            "ksp_type preonly applies the preconditioner once and needs a zero initial guess"
+        );
         self.pc.set_null_space(self.null_space.clone());
         self.pc.set_near_null_space(self.near_null_space.clone());
+        self.pc.set_splits(self.splits.clone());
+        self.pc
+            .set_nesting(self.tab_level, self.error_if_not_converged);
         match pmat {
             Some(pmat) => {
-                let key = (pmat.id(), pmat.state());
+                let amat = op.as_csr();
+                let key = [
+                    (pmat.id(), pmat.state()),
+                    amat.map_or((0, 0), |a| (a.id(), a.state())),
+                ];
                 if self.pc_key != Some(key) {
                     self.pc_key = None;
-                    self.pc.setup(pmat)?;
+                    self.pc.setup_with(amat, pmat)?;
                     self.pc_key = Some(key);
                 }
             }
@@ -567,6 +599,7 @@ impl<T: Scalar> Ksp<T> {
             KspType::Cg => cg::solve(&mut ctx, &mut self.work, b, x)?,
             KspType::Gmres => gmres::solve(&mut ctx, &mut self.work, self.restart, false, b, x)?,
             KspType::Fgmres => gmres::solve(&mut ctx, &mut self.work, self.restart, true, b, x)?,
+            KspType::Preonly => preonly(&mut ctx, &mut self.work, self.monitor, b, x)?,
         };
         if self.print_reason && self.comm.rank() == 0 {
             let solve = match self.prefix.trim_end_matches('_') {
@@ -609,6 +642,34 @@ impl<T: Scalar> std::fmt::Debug for Ksp<T> {
             .field("max_it", &self.max_it)
             .finish_non_exhaustive()
     }
+}
+
+/// `ksp_type preonly`: `x = B b` without the null space. Monitoring prints the norms of `b` and
+/// of the true residual, as PETSc does.
+fn preonly<T: Scalar>(
+    ctx: &mut Context<'_, T>,
+    pool: &mut Vec<Vector<T>>,
+    monitor: bool,
+    b: &Vector<T>,
+    x: &mut Vector<T>,
+) -> Result<SolveInfo> {
+    if monitor {
+        ctx.monitor(0, b.norm(NormType::Two)?.to_f64());
+    }
+    ctx.precondition(b, x)?;
+    let mut residual_norm = 0.0;
+    if monitor {
+        let [r] = work(pool, b);
+        ctx.op.apply(x, r)?;
+        r.aypx(-T::one(), b)?;
+        residual_norm = r.norm(NormType::Two)?.to_f64();
+        ctx.monitor(1, residual_norm);
+    }
+    Ok(SolveInfo {
+        reason: ConvergedReason::ConvergedIts,
+        iterations: 1,
+        residual_norm,
+    })
 }
 
 /// What a Krylov method needs during one solve.

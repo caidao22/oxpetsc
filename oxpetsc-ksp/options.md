@@ -4,7 +4,7 @@ Krylov solver (KSP):
 
 | Option | Values | Default | Description |
 | --- | --- | --- | --- |
-| `-ksp_type` | `(cg\|gmres\|fgmres)` | `gmres` | Krylov method |
+| `-ksp_type` | `(cg\|gmres\|fgmres\|preonly)` | `gmres` | Krylov method |
 | `-ksp_rtol` | `real` | `1e-05` | relative decrease in the residual norm for convergence |
 | `-ksp_atol` | `real` | `1e-50` | residual norm for convergence |
 | `-ksp_divtol` | `real` | `100000` | residual norm growth, relative to the initial norm, for divergence |
@@ -19,9 +19,9 @@ Preconditioner (PC):
 
 | Option | Values | Default | Description |
 | --- | --- | --- | --- |
-| `-pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky\|boomeramg\|mg\|sa)` | `ilu on one process, bjacobi on more` | preconditioner |
+| `-pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky\|boomeramg\|mg\|sa\|fieldsplit)` | `ilu on one process, bjacobi on more` | preconditioner |
 | `-pc_precision` | `(same\|single)` | `same` | precision of the preconditioner inside the solve |
-| `-sub_pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky\|boomeramg\|mg\|sa)` | `ilu` | block preconditioner of bjacobi |
+| `-sub_pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky\|boomeramg\|mg\|sa\|fieldsplit)` | `ilu` | block preconditioner of bjacobi |
 | `-sub_pc_precision` | `(same\|single)` | `the -pc_precision value` | precision of the block preconditioner |
 
 BoomerAMG:
@@ -68,3 +68,15 @@ Multigrid (MG):
 | `-mg_estimate_steps` | `int` | `10` | GMRES iterations that estimate the largest eigenvalue |
 | `-mg_aggregate_coarse` | `bool` | `true` | continue below the coarsest level by smoothed aggregation |
 | `-mg_view` | `bool` | `false` | print the levels and the operator complexity after setup |
+
+Field split (PCFIELDSPLIT):
+
+| Option | Values | Default | Description |
+| --- | --- | --- | --- |
+| `-pc_fieldsplit_type` | `(additive\|multiplicative\|schur)` | `multiplicative` | how the field solvers combine |
+| `-pc_use_amat` | `bool` | `false` | build the field operators from the operator, not the preconditioner matrix |
+| `-pc_fieldsplit_diag_use_amat` | `bool` | `false` | build the diagonal blocks' operators from the operator |
+| `-pc_fieldsplit_off_diag_use_amat` | `bool` | `false` | build the off-diagonal blocks from the operator |
+| `-pc_fieldsplit_schur_fact_type` | `(diag\|lower\|upper\|full)` | `full` | factors of the Schur factorization |
+| `-pc_fieldsplit_schur_precondition` | `(a11\|selfp\|self)` | `a11` | matrix of the Schur complement's preconditioner |
+| `-pc_fieldsplit_schur_scale` | `real` | `-1` | factor of the Schur solve with the diag factorization |

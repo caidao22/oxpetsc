@@ -89,6 +89,19 @@ pub trait FeModel<const C: usize, const D: usize> {
     /// Fills the integrands at the quadrature point `p`. `r` is zero on entry.
     fn eval<S: Scalar>(&self, p: &QuadPoint<S, C, D>, r: &mut Integrands<S, C, D>);
 
+    /// Fills the integrands whose Jacobian is the matrix the preconditioner is built from, such
+    /// as a pressure mass matrix in place of the zero block of Stokes flow, and returns `true`;
+    /// or returns `false` (the default) to build the preconditioner from the Jacobian. The
+    /// answer cannot depend on the point. The boundary terms are the Jacobian's.
+    fn eval_preconditioner<S: Scalar>(
+        &self,
+        p: &QuadPoint<S, C, D>,
+        r: &mut Integrands<S, C, D>,
+    ) -> bool {
+        let _ = (p, r);
+        false
+    }
+
     /// The solution at a node at position `x` of the constrained group `group`. Zero by default.
     fn dirichlet<S: Scalar>(&self, group: &str, x: &[S; D]) -> [S; C] {
         let _ = (group, x);

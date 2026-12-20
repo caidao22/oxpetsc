@@ -30,6 +30,13 @@ Changes that users see. oxpetsc has not had a release yet.
   problem (`NonlinearProblem::null_space`). Multigrid borders its coarse LU with it
   (`Pc::set_null_space`).
 - Preconditioners in single precision inside a double-precision solve (`-pc_precision single`).
+- Field split (`-pc_type fieldsplit`, PETSc's PCFIELDSPLIT): additive, multiplicative, and
+  Schur splits (`diag`, `lower`, `upper`, `full`; `a11`, `selfp`, `self`), a matrix-free Schur
+  complement, and `inner_` and `upper_` solvers; each split takes the near-null space
+  restricted to its field. Problems name their fields
+  (`NonlinearProblem::splits`, `Ksp::set_splits`), so options read `-fieldsplit_<name>_*`.
+  A preconditioner matrix other than the operator (`NonlinearProblem::preconditioner_matrix`,
+  `Pc::setup_with`, `-pc_use_amat`, `-pc_fieldsplit_off_diag_use_amat`).
 
 ### Direct solvers (M4)
 
@@ -103,6 +110,11 @@ Changes that users see. oxpetsc has not had a release yet.
   files or arrays, with Q1 and Q2 Lagrange spaces and Gauss tensor quadrature. Spaces, models,
   p-multigrid, and VTU output take them as they take simplices; a mesh holds one cell type.
   Test meshes `square-quad` and `cube-hex` (with `-fine` variants) are in `oxpetsc-dm/meshes`.
+- Mixed spaces: `SpaceBuilder::field(name, components, degree)` gives each field its degree
+  (Taylor-Hood P2-P1 and Q2-Q1), `FeModel::eval_preconditioner` a preconditioner term
+  differentiated like the residual, and `FeResidual::set_constant_null_space` a field's
+  constants. `FeResidual::l2_field_errors` gives each field's error. `FeOde`'s stage and
+  adjoint solves split the fields as well. `examples/ex62.rs` ports SNES ex62 (Stokes).
 - Time-dependent finite elements: `FeTimeModel` gives stiff and nonstiff integrands and a mass
   per component at `(t, p)`, and Dirichlet values as functions of time; `FeOde` binds it to a
   space for `Ts`, with the consistent mass (its own solver, prefix `mass_`) or the lumped mass
@@ -236,10 +248,10 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ### Testing against PETSc
 
-- `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex12, ex17, ex20adj, ex5adj, ex9adj,
-  ex45, ex11, and ex29 beside their ports in 1989 configurations on 1, 2, and 4 processes; `make compare-cuda`
-  runs ex2 on the GPU beside PETSc's CUDA build in 108, and `make compare-hypre` runs ex2 with
-  BoomerAMG beside PCHYPRE in 126.
+- `make compare` runs PETSc's ex2, ex19, ex14, ex78, ex12, ex17, ex62, ex20adj, ex5adj,
+  ex9adj, ex45, ex11, and ex29 beside their ports in 2204 configurations on 1, 2, and 4
+  processes; `make compare-cuda` runs ex2 on the GPU beside PETSc's CUDA build in 108, and
+  `make compare-hypre` runs ex2 with BoomerAMG beside PCHYPRE in 126.
 - `scripts/bench.py` times the ports against an optimized PETSc, on the CPU, with `GPU=1`, or with
   hypre (`HYPRE=1`);
   ex12, ex17, ex45, and ex11 run on meshes it generates with Gmsh.

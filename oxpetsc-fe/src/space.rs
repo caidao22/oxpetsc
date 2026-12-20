@@ -7,6 +7,7 @@ use oxpetsc_dm::Mesh;
 use oxpetsc_ksp::NullSpace;
 use oxpetsc_vec::{Layout, Sf, Vector};
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The name [`FeModel::dirichlet`](crate::FeModel::dirichlet) gets for the whole boundary.
@@ -37,12 +38,28 @@ pub(crate) struct Facet {
     pub(crate) normal: [f64; 3],
 }
 
+/// A field of a [`Space`]: consecutive components of one degree, whose owned values are
+/// consecutive in the global vector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    /// The name, such as `velocity`; empty for a space built without fields.
+    pub name: String,
+    /// The components.
+    pub components: Range<usize>,
+    /// The polynomial degree.
+    pub degree: usize,
+    /// The field's owned values, local to this process.
+    pub values: Range<usize>,
+}
+
 /// Builds a [`Space`].
 #[derive(Clone, Debug)]
 pub struct SpaceBuilder<'m> {
     mesh: &'m Mesh,
     degree: usize,
     components: usize,
+    // (name, components, degree)
+    fields: Vec<(String, usize, usize)>,
     quadrature: Option<usize>,
     constraints: Vec<Constraint>,
     natural: Vec<String>,
@@ -55,6 +72,7 @@ impl<'m> SpaceBuilder<'m> {
             mesh,
             degree: 1,
             components: 1,
+            fields: Vec::new(),
             quadrature: None,
             constraints: Vec::new(),
             natural: Vec::new(),
@@ -71,6 +89,15 @@ impl<'m> SpaceBuilder<'m> {
     /// Sets the number of components.
     pub fn components(mut self, components: usize) -> Self {
         self.components = components;
+        self
+    }
+
+    /// Adds a field of `components` components of `degree`, 1 or 2, such as the velocity and
+    /// the pressure of Taylor-Hood elements (P2-P1, Q2-Q1). A space with fields takes its
+    /// components from them, in order, and its degree is their highest; it numbers its owned
+    /// values field by field.
+    pub fn field(mut self, name: &str, components: usize, degree: usize) -> Self {
+        self.fields.push((name.to_owned(), components, degree));
         self
     }
 
@@ -111,6 +138,16 @@ impl<'m> SpaceBuilder<'m> {
         self
     }
 
+    /// Constrains the given components at the nodes on the boundary of the mesh, such as the
+    /// velocity of Stokes flow, under the name [`BOUNDARY`].
+    pub fn dirichlet_boundary_components(mut self, components: &[usize]) -> Self {
+        self.constraints.push(Constraint {
+            at: Where::Boundary,
+            components: Some(components.to_vec()),
+        });
+        self
+    }
+
     /// Adds the natural boundary terms of [`FeModel::boundary`](crate::FeModel::boundary) on the
     /// facets of the mesh group `name`.
     pub fn natural(mut self, name: &str) -> Self {
@@ -128,15 +165,29 @@ impl<'m> SpaceBuilder<'m> {
     ///   is out of range, or a natural group does not hold facets.
     /// - `Comm` if the communication library fails.
     #[track_caller]
-    pub fn build(self) -> Result<Space<'m>> {
+    pub fn build(mut self) -> Result<Space<'m>> {
         let mesh = self.mesh;
         let dim = mesh.dim();
-        ensure!(
-            matches!(self.degree, 1 | 2),
-            Unsupported,
-            "Lagrange spaces of degree 1 and 2 only, not {}",
-            self.degree
-        );
+        if self.fields.is_empty() {
+            self.fields
+                .push((String::new(), self.components, self.degree));
+        }
+        for (name, nc, degree) in &self.fields {
+            ensure!(
+                matches!(degree, 1 | 2),
+                Unsupported,
+                "Lagrange spaces of degree 1 and 2 only, not {degree}"
+            );
+            ensure!(*nc > 0, ArgWrong, "the field {name:?} has no components");
+        }
+        self.components = self.fields.iter().map(|f| f.1).sum();
+        self.degree = self.fields.iter().map(|f| f.2).max().expect("a field");
+        // Per component: whether its degree is below the space's.
+        let low: Vec<bool> = self
+            .fields
+            .iter()
+            .flat_map(|&(_, nc, degree)| std::iter::repeat_n(degree < self.degree, nc))
+            .collect();
         ensure!(
             matches!(dim, 2 | 3),
             Unsupported,
@@ -300,24 +351,38 @@ impl<'m> SpaceBuilder<'m> {
         };
         let rank = mesh.comm().rank();
 
-        // Owned free values first, node by node; nodes no cell uses get no slots.
+        // Owned free values first, field by field and node by node; nodes no cell uses get no
+        // slots, and neither do components of lower degree at nodes other than vertices.
         let mut used = vec![false; nnodes];
         for &n in &cell_nodes {
             used[n as usize] = true;
         }
+        let has = |n: usize, k: usize| used[n] && (n < nvert || !low[k]);
         let (mut slots, mut constrained) = (vec![UNUSED; nnodes * nc], Vec::new());
         let mut free = 0;
-        for n in (0..nnodes).filter(|&n| used[n] && owner(n) == rank) {
-            for k in 0..nc {
-                let i = n * nc + k;
-                if group_of[i] == u16::MAX {
-                    slots[i] = free;
-                    free += 1;
-                } else {
-                    slots[i] = -1 - constrained.len() as i64;
-                    constrained.push((n as u32, k as u16, group_of[i]));
+        let mut fields = Vec::new();
+        let mut first = 0;
+        for (name, fnc, degree) in &self.fields {
+            let (components, start) = (first..first + fnc, free as usize);
+            first += fnc;
+            for n in (0..nnodes).filter(|&n| owner(n) == rank) {
+                for k in components.clone().filter(|&k| has(n, k)) {
+                    let i = n * nc + k;
+                    if group_of[i] == u16::MAX {
+                        slots[i] = free;
+                        free += 1;
+                    } else {
+                        slots[i] = -1 - constrained.len() as i64;
+                        constrained.push((n as u32, k as u16, group_of[i]));
+                    }
                 }
             }
+            fields.push(Field {
+                name: name.clone(),
+                components,
+                degree: *degree,
+                values: start..free as usize,
+            });
         }
         let layout = Layout::from_local(mesh.comm(), free as usize)?;
 
@@ -359,6 +424,7 @@ impl<'m> SpaceBuilder<'m> {
                 };
                 out.extend(slots[n * nc..(n + 1) * nc].iter().map(|&s| match s {
                     0.. => start + s,
+                    UNUSED => GlobalIndex::MIN,
                     s => -1 - constrained[(-1 - s) as usize].2 as GlobalIndex,
                 }));
             })?;
@@ -367,7 +433,9 @@ impl<'m> SpaceBuilder<'m> {
                 .flatten()
                 .flat_map(|&n| (0..nc).map(move |k| (n, k)));
             for ((n, k), a) in values.zip(answers) {
-                if a >= 0 {
+                if a == GlobalIndex::MIN {
+                    continue;
+                } else if a >= 0 {
                     slots[n * nc + k] = free + ghosts.len() as i64;
                     ghosts.push(a);
                 } else {
@@ -439,10 +507,15 @@ impl<'m> SpaceBuilder<'m> {
         } else {
             (None, Vec::new())
         };
+        let mixed = low.iter().any(|&l| l);
         Ok(Space {
             mesh,
             degree: self.degree,
             components: self.components,
+            fields,
+            low,
+            mixed,
+            entities,
             quad,
             tab,
             cell_nodes,
@@ -624,6 +697,12 @@ pub struct Space<'m> {
     mesh: &'m Mesh,
     degree: usize,
     components: usize,
+    fields: Vec<Field>,
+    // Per component: whether its degree is below the space's, and whether any is.
+    low: Vec<bool>,
+    pub(crate) mixed: bool,
+    // The local vertices of the entity of each node of a cell.
+    entities: Vec<Vec<usize>>,
     quad: Quadrature,
     pub(crate) tab: Tabulation,
     pub(crate) cell_nodes: Vec<u32>,
@@ -665,9 +744,29 @@ impl<'m> Space<'m> {
         self.mesh.dim()
     }
 
-    /// The polynomial degree.
+    /// The polynomial degree, the highest of the fields'.
     pub fn degree(&self) -> usize {
         self.degree
+    }
+
+    /// The fields: one unnamed field for a space built without fields.
+    pub fn fields(&self) -> &[Field] {
+        &self.fields
+    }
+
+    /// Field splits over the fields, with the constants as null space of those in `constant`,
+    /// or `None` for one field.
+    pub(crate) fn splits(&self, constant: &[String]) -> Option<Vec<oxpetsc_ksp::Split>> {
+        (self.fields.len() > 1).then(|| {
+            let split = |f: &Field| {
+                let s = oxpetsc_ksp::Split::new(&f.name, f.values.clone().collect());
+                match constant.contains(&f.name) {
+                    true => s.with_constant_null_space(),
+                    false => s,
+                }
+            };
+            self.fields.iter().map(split).collect()
+        })
     }
 
     /// The number of components.
@@ -766,6 +865,24 @@ impl<'m> Space<'m> {
         NullSpace::new(&self.layout, false, vectors)
     }
 
+    /// The constants on the field `name`, zero on the others, as for the pressure of Stokes
+    /// flow with velocity conditions on the whole boundary. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `ArgWrong` if the space has no field `name`, or it is constrained everywhere.
+    /// - `Comm` if the communication library fails.
+    #[track_caller]
+    pub fn field_constants<T: Scalar>(&self, name: &str) -> Result<NullSpace<T>> {
+        let Some(f) = self.fields.iter().find(|f| f.name == name) else {
+            bail!(ArgWrong, "the space has no field named {name:?}")
+        };
+        let mut v = vec![T::zero(); self.owned_free];
+        v[f.values.clone()].fill(T::one());
+        let v = Vector::from_vec(&self.layout, v)?;
+        NullSpace::new(&self.layout, false, vec![v])
+    }
+
     /// The names of the constrained groups, in the order given, with [`BOUNDARY`] for the whole
     /// boundary.
     pub fn constraint_names(&self) -> &[String] {
@@ -841,5 +958,114 @@ impl<'m> Space<'m> {
     pub(crate) fn node_vertices(&self, n: usize) -> &[u32] {
         let h = n - self.mesh.num_vertices();
         &self.hverts[self.hptr[h]..self.hptr[h + 1]]
+    }
+
+    /// Sets the values `ue` of cell `c`, node by node, from `value` at the free and
+    /// constrained slots, zero where unused, and embeds the components of lower degree
+    /// ([`Space::embed`]).
+    #[inline(always)]
+    pub(crate) fn cell_values<S: Scalar>(
+        &self,
+        c: usize,
+        mut value: impl FnMut(i64) -> S,
+        ue: &mut [S],
+    ) {
+        let nc = self.components;
+        for (i, &n) in self.cell_nodes(c).iter().enumerate() {
+            for k in 0..nc {
+                let slot = self.slots[n as usize * nc + k];
+                ue[i * nc + k] = if slot == UNUSED {
+                    S::zero()
+                } else {
+                    value(slot)
+                };
+            }
+        }
+        self.embed(ue);
+    }
+
+    /// The nodes of a cell other than vertices, with the local vertices of their entities, and
+    /// the components of lower degree: empty unless the space mixes degrees.
+    #[inline(always)]
+    fn lowered(&self) -> impl Iterator<Item = (usize, &[usize], usize)> + '_ {
+        let nv = self.mesh.cell_type().vertices();
+        let nodes = if self.mixed { self.tab.nodes } else { nv };
+        (nv..nodes).flat_map(move |i| {
+            let e = &self.entities[i][..];
+            (0..self.components)
+                .filter(|&k| self.low[k])
+                .map(move |k| (i, e, k))
+        })
+    }
+
+    /// Sets the cell values `ue` of the components of lower degree at the nodes other than
+    /// vertices to the means of the values at the vertices of their entities: their
+    /// interpolant in the space's degree, since a node lies at its entity's mean.
+    #[inline(always)]
+    pub(crate) fn embed<S: Scalar>(&self, ue: &mut [S]) {
+        let nc = self.components;
+        for (i, e, k) in self.lowered() {
+            let w = S::from_f64(1.0 / e.len() as f64);
+            ue[i * nc + k] = e.iter().map(|&v| ue[v * nc + k]).sum::<S>() * w;
+        }
+    }
+
+    /// The transpose of [`Space::embed`] on the cell vector `re`: moves the entries of the
+    /// components of lower degree at the nodes other than vertices to the vertices.
+    #[inline(always)]
+    pub(crate) fn fold<S: Scalar>(&self, re: &mut [S]) {
+        let nc = self.components;
+        for (i, e, k) in self.lowered() {
+            let r = std::mem::replace(&mut re[i * nc + k], S::zero());
+            let w = r * S::from_f64(1.0 / e.len() as f64);
+            for &v in e {
+                re[v * nc + k] += w;
+            }
+        }
+    }
+
+    /// `E^T K E` for the cell matrix `ke` (row by row) and the embedding `E` of
+    /// [`Space::embed`].
+    pub(crate) fn fold_matrix<S: Scalar>(&self, ke: &mut [S]) {
+        if !self.mixed {
+            return;
+        }
+        let nc = self.components;
+        let n = self.tab.nodes * nc;
+        for row in ke.chunks_exact_mut(n) {
+            self.fold(row);
+        }
+        for (i, e, k) in self.lowered() {
+            let r = i * nc + k;
+            let w = S::from_f64(1.0 / e.len() as f64);
+            for col in 0..n {
+                let x = std::mem::replace(&mut ke[r * n + col], S::zero()) * w;
+                for &v in e {
+                    ke[(v * nc + k) * n + col] += x;
+                }
+            }
+        }
+    }
+
+    /// The values at every node on this process, `components` per node, from `value` at the
+    /// free and constrained slots; components of lower degree take the means of their values
+    /// at the vertices of the entity of a node other than a vertex, and unused values are zero.
+    pub(crate) fn nodal<S: Scalar>(&self, value: impl Fn(i64) -> S) -> Vec<S> {
+        let nc = self.components;
+        let mut out: Vec<S> = self
+            .slots
+            .iter()
+            .map(|&s| if s == UNUSED { S::zero() } else { value(s) })
+            .collect();
+        if self.mixed {
+            for n in self.mesh.num_vertices()..self.num_nodes() {
+                let vs = self.node_vertices(n);
+                let w = S::from_f64(1.0 / vs.len() as f64);
+                for k in (0..nc).filter(|&k| self.low[k]) {
+                    out[n * nc + k] = vs.iter().map(|&v| out[v as usize * nc + k]).sum::<S>() * w;
+                }
+            }
+        }
+        out
     }
 }

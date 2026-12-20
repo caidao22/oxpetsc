@@ -439,27 +439,42 @@ pub(crate) fn l2_error<const C: usize, const D: usize>(
     value: impl Fn(i64) -> f64,
     exact: impl Fn(&[f64]) -> Vec<f64>,
 ) -> Result<f64> {
+    let e = l2_field_errors::<C, D>(s, value, exact)?;
+    Ok(e.iter().map(|e| e * e).sum::<f64>().sqrt())
+}
+
+/// The L2 norm of `u - exact` over each field.
+pub(crate) fn l2_field_errors<const C: usize, const D: usize>(
+    s: &Space<'_>,
+    value: impl Fn(i64) -> f64,
+    exact: impl Fn(&[f64]) -> Vec<f64>,
+) -> Result<Vec<f64>> {
     let quad = s.quadrature();
-    let mut sum = 0.0;
+    let mut sum = [0.0; C];
+    let mut ue = vec![0.0; s.nodes_per_cell() * C];
     with_nodes!(s, N => {
         for c in 0..s.mesh().num_owned_cells() {
-            let nodes = s.cell_nodes(c);
+            s.cell_values(c, &value, &mut ue);
             for q in 0..quad.len() {
                 let p = cell_point::<D, N>(s, c, q);
                 let want = exact(&p.x);
                 for (k, want) in want.iter().enumerate().take(C) {
                     let mut uh = 0.0;
-                    for (&phi, &n) in p.phi.iter().zip(nodes) {
-                        uh += phi * value(s.slots[n as usize * C + k]);
+                    for (n, &phi) in p.phi.iter().enumerate() {
+                        uh += phi * ue[n * C + k];
                     }
-                    sum += p.w * (uh - want) * (uh - want);
+                    sum[k] += p.w * (uh - want) * (uh - want);
                 }
             }
         }
     });
-    let total = s
-        .layout()
+    let mut fields: Vec<f64> = s
+        .fields()
+        .iter()
+        .map(|f| sum[f.components.clone()].iter().sum())
+        .collect();
+    s.layout()
         .comm()
-        .all_reduce(sum, oxpetsc_core::ReduceOp::Sum)?;
-    Ok(total.sqrt())
+        .all_reduce_in_place(&mut fields, oxpetsc_core::ReduceOp::Sum)?;
+    Ok(fields.into_iter().map(f64::sqrt).collect())
 }

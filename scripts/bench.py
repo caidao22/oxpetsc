@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Times an oxpetsc example (release build) against its PETSc tutorial with -log_view.
 
-Usage: bench.py (ex2|ex19|ex5adj|ex12|ex17|ex45|ex11|ex29)
+Usage: bench.py (ex2|ex19|ex5adj|ex12|ex17|ex62|ex45|ex11|ex29)
 
 Needs PETSC_DIR and PETSC_ARCH (an optimized PETSc build). Builds the C tutorial in
 target/petsc-bench. Reports the best of REPEAT runs of each configuration, or one run when it
@@ -50,6 +50,10 @@ HYPRE_DEFAULTS = ("-pc_type hypre -pc_hypre_boomeramg_coarsen_type HMIS "
 MG_C = "-pc_type mg -pc_mg_galerkin pmat -mg_levels_pc_type jacobi -ksp_converged_reason"
 # For each example: the C source, the events to report, the configurations, the grids as a name
 # and options, and the pattern of the iteration count in the output.
+# ex62's Schur splits: the pressure mass preconditions the Schur complement.
+EX62_SCHUR = ("-ksp_type fgmres -ksp_rtol 1e-8 -pc_type fieldsplit -pc_use_amat "
+              "-pc_fieldsplit_type schur -pc_fieldsplit_off_diag_use_amat "
+              "-fieldsplit_pressure_ksp_rtol 1e-5 -fieldsplit_pressure_pc_type jacobi")
 EXAMPLES = {
     "ex2": {
         "source": "src/ksp/ksp/tutorials/ex2.c",
@@ -199,6 +203,20 @@ EXAMPLES = {
         ],
         "hypre_grids": "displacement_petscspace_degree",
     },
+    # Stokes with Taylor-Hood elements on meshes twice as coarse: Schur splits with the
+    # pressure mass (-pc_use_amat), the velocity by smoothed aggregation against GAMG.
+    "ex62": {
+        "source": "src/snes/tutorials/ex62.c",
+        "c_opts": "-dm_plex_boundary_label marker",
+        "events": ["SNESSolve", "SNESJacobianEval", "KSPSolve", "PCSetUp", "PCApply"],
+        "configs": [(f"{t}+sa", f"{EX62_SCHUR} -pc_fieldsplit_schur_factorization_type {t} "
+                     "-fieldsplit_velocity_pc_type sa",
+                     f"{EX62_SCHUR} -pc_fieldsplit_schur_factorization_type {t} "
+                     "-fieldsplit_velocity_pc_type gamg") for t in ["full", "lower"]],
+        "grids": "taylor-hood",
+        "coarsen": 2,
+        "iterations": r"iterations (\d+)",
+    },
     # Ten implicit steps reassemble the Jacobian each step; explicit steps divide by the lumped
     # mass (P1 only) and are timed as TSStep.
     "ex45": {
@@ -245,13 +263,15 @@ MESHES = [m for m in ALL_MESHES
           if m[0] in os.environ.get("MESHES", "square cube quad hex").split()]
 
 
-def fe_grids(root, degree_option, opts):
-    """The meshes as grids, generated on first use; P2 has no lumped mass, and p-multigrid
-    needs P2. Without a degree option (finite volumes), the 2-D meshes with walls."""
+def fe_grids(root, degree_option, opts, coarsen=1):
+    """The meshes as grids, generated on first use and coarsened by `coarsen`; P2 has no lumped
+    mass, and p-multigrid needs P2. Without a degree option (finite volumes), the 2-D meshes
+    with walls; with "taylor-hood", P2-P1 or Q2-Q1."""
     out = os.path.join(root, "target/petsc-bench/meshes")
     os.makedirs(out, exist_ok=True)
     grids = []
     for name, geo, dim, scale in MESHES:
+        scale = f"{float(scale) * coarsen:g}"
         path = os.path.join(out, f"{name}-{scale}.msh")
         if not os.path.exists(path):
             subprocess.run([os.environ.get("GMSH", "gmsh"), dim,
@@ -263,6 +283,10 @@ def fe_grids(root, degree_option, opts):
             if dim == "-2":
                 walls = "11,12" if name == "square" else "1,2,3,4"
                 grids.append((name, f"-dm_plex_filename {path} -bc_wall {walls}"))
+            continue
+        if degree_option == "taylor-hood":
+            grids.append((f"{name} TH", f"-dm_plex_filename {path} "
+                          "-vel_petscspace_degree 2 -pres_petscspace_degree 1", dim[1:]))
             continue
         for k in [1] if "-explicit" in opts else [2] if "-pc_type mg" in opts else [1, 2]:
             grids.append((f"{name} {letter}{k}", f"-dm_plex_filename {path} -{degree_option} {k}",
@@ -387,7 +411,7 @@ def main():
           "  ".join(f"{c:>17}" for c in cols))
     print(f"{'':>30}" + "  ".join(f"{'C / ox / ox:C':>17}" for _ in cols))
     cases = [(g, c) for g in grids for c in configs] if isinstance(grids, list) else [
-        (g, c) for c in configs for g in fe_grids(root, grids, c[1])]
+        (g, c) for c in configs for g in fe_grids(root, grids, c[1], ex.get("coarsen", 1))]
     for np in PROCS:
         for (grid, grid_opts, *dim), (config, opts, *c_only) in cases:
                 opts = opts.replace("{dim}", dim[0] if dim else "")

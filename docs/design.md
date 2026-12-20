@@ -194,7 +194,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
 | M3 | time integrators with discrete adjoints (decision 10); models for SNES and TS (decision 11) | `ex20adj`, then `ex5adj`, match C PETSc's gradients |
 | M4 | sparse direct solvers through faer (done); unstructured simplicial meshes from Gmsh, P1 and P2 Lagrange, models at quadrature points (decision 12) | `-pc_type lu` and `cholesky` match C PETSc; SNES ex12, ex17, and TS ex45 match C PETSc on DMPlex |
-| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid (done, decision 21), null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals and hexahedra (done, section 16, choices 16 to 18), and finite volumes (done, decision 22) | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); ex12, ex17, and ex45 match on quadrilaterals and hexahedra (done); TS ex11 matches on Gmsh meshes (done); the rest to be planned |
+| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid (done, decision 21), null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals and hexahedra (done, section 16, choices 16 to 18), finite volumes (done, decision 22), and field split with mixed spaces (done, decision 23) | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); ex12, ex17, and ex45 match on quadrilaterals and hexahedra (done); TS ex11 matches on Gmsh meshes (done); SNES ex62 (Stokes) matches (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
 | G3 | step 3 of section 15: multigrid in CUDA memory (decision 19), GPU-aware MPI, residuals, AD Jacobians and products on the device (decision 20; done); assembly on the device (done); fused smoother steps (done; CUDA Graphs not done) | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device (done) |
@@ -686,6 +686,23 @@ G1 and G2 come before M3.
   on all sides; upwind, minmod least squares with Rusanov and with HLL): whole runs take 0.13
   to 0.28 of C's time on 1, 2, and 4 processes, steps 0.07 to 0.26, and residuals (C's
   `TSFunctionEval`, our `FVResidual`) 0.06 to 0.26.
+- Field split (decision 23; section 16, choice 21): `ex62.rs` ports SNES ex62 (Stokes) with
+  Taylor-Hood P2-P1 and Q2-Q1 on the Gmsh squares and cubes. It matches C in 215
+  configurations on 1, 2, and 4 processes: additive and multiplicative splits, Schur
+  factorizations `diag` (scaled either way), `lower`, `upper`, and `full`, preconditioners
+  `a11`, `selfp`, and `self` (matrix-free), SIMPLE through `inner_` and `upper_` solvers, the
+  pressure mass matrix as preconditioner matrix or none, with Newton and linear steps, each
+  field's L_2 error, and the residual at the exact solution. With the trig solution the
+  interpolated boundary velocity has a net flux, so the discrete system is inconsistent in
+  the pressure constant and 3-D residuals stall near 4e-6 relative; C stalls the same way.
+- Timing of ex62 (`scripts/bench.py ex62`; the bench meshes coarsened by 2, Taylor-Hood;
+  FGMRES with full and lower Schur splits, the pressure mass with Jacobi to 1e-5, the
+  velocity by GMRES with our smoothed aggregation against GAMG; `arch-leapfrog-double-opt` on
+  one process, `arch-leapfrog-cuda-opt` on 2 and 4): the same iteration counts; whole runs
+  take 0.59 to 0.93 of C's time, AD Jacobians 0.28 to 0.43, KSPSolve 0.66 to 1.05 (above 1
+  only on the triangle square), PCSetUp 0.59 to 1.10. Each split takes the near-null space
+  restricted to its field; without the velocity component constants, aggregation took 27 to
+  43 iterations per velocity solve against GAMG's 12 to 14 (now 11 to 13).
 
 ## 14. Decisions
 
@@ -955,6 +972,25 @@ G1 and G2 come before M3.
     oxpetsc-fe, was the alternative, but a face loop computes each flux once. ex11's Euler
     equations (gas dynamics), ROSW, and C's time 0 for the ghosts it builds from the limited
     states are left out.
+23. **Decided: field split over named fields of one space** (2026-12-19). A mixed problem is
+    one `Space` with a degree per field (`SpaceBuilder::field(name, components, degree)`) and
+    one `FeModel` over all components, so AD, adjoints, and multigrid see one model (section
+    16, choice 21). The problem names its splits (`NonlinearProblem::splits`, filled by
+    `FeResidual` from the fields), so options read `-fieldsplit_velocity_*`; `Ksp::set_splits`
+    takes them from linear users. A preconditioner matrix comes from a second model term,
+    `FeModel::eval_preconditioner`, differentiated like the residual
+    (`NonlinearProblem::preconditioner_matrix`, `Pc::setup_with(amat, pmat)`, `-pc_use_amat`,
+    `-pc_fieldsplit_off_diag_use_amat`), in place of PETSc's separate `g0` to `g3` kernels.
+    `-pc_type fieldsplit` covers PCFIELDSPLIT's additive, multiplicative, and Schur splits
+    (diag, lower, upper, full; `a11`, `selfp`, `self`; a matrix-free complement; the `inner_`
+    and `upper_` solvers). A field's constant null space (`set_constant_null_space`) goes to
+    its split solvers, as C's "nullspace" on the field's index set does; the near-null space
+    goes restricted to each field, so smoothed aggregation on the velocity keeps its component
+    constants (or rigid-body modes), as GAMG takes the block size. `FeOde`'s stage
+    solves, and the adjoint solves that reuse their solver, split the fields too; a separate
+    preconditioner term for time models is not done. The alternatives were
+    a space per field with a model per pair of fields, which multiplies per discretization,
+    and index sets from the user only. FETI-DP, BDDC, and Vanka splits are left out.
 
 ## 15. GPUs
 
@@ -1327,7 +1363,7 @@ kernels halved them on any number of processes (chosen 2026-12-17).
 ## 16. Unstructured meshes
 
 The direction was chosen on 2026-12-11 and the choices below on 2026-12-12, choices 14 and 15
-on 2026-12-13, and 16 to 18 on 2026-12-18 (decision 12).
+on 2026-12-13, 16 to 18 on 2026-12-18, and 21 on 2026-12-19 (decision 12).
 
 **Direction.** Meshes come from outside: Gmsh files, or plain arrays of cell types,
 connectivity, coordinates, and boundary labels. oxpetsc owns everything after that:
@@ -1441,3 +1477,9 @@ differences, as the Hessian products are.
     it reconstruct gradients on both sides of its cells' faces. Both owners of a face between
     processes compute its flux, each for its own cell. Sending fluxes to one owner was the
     alternative: half the flux work on those faces, for a second exchange.
+21. *Mixed spaces.* Fields of lower degree live on the nodes of the highest degree, with
+    their values only at vertices; the others are filled by the mean of their entity's
+    vertices, the residual is folded back by the transpose, and cell matrices as `EᵀKE`.
+    Values are numbered field by field on each process, so a split is a contiguous range.
+    Separate node sets per field were the alternative; they need a second numbering path for
+    each pair of degrees.

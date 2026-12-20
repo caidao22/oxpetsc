@@ -31,7 +31,7 @@ pub(crate) struct DegreeLevels<T: Scalar> {
 impl<T: Scalar> DegreeLevels<T> {
     /// The levels of `space`, or `None` if it has degree 1.
     pub(crate) fn new(space: &Space<'_>) -> Option<Self> {
-        if space.degree() != 2 {
+        if space.degree() != 2 || space.mixed {
             return None;
         }
         let vertices = space.mesh().num_vertices();

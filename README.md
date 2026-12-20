@@ -122,6 +122,8 @@ this figure from its logs.
   and Jacobi solves 0.71 to 1.14.
 - With finite volumes (ex11, shallow water), whole runs take 0.13 to 0.28 of C's time and
   residuals 0.06 to 0.26.
+- With field split (ex62, Stokes with Schur splits), whole runs take 0.59 to 0.93 of C's time,
+  AD Jacobians 0.28 to 0.43, and solves 0.66 to 1.05.
 - With hypre's BoomerAMG, preconditioner setup takes 0.84 to 0.96 of C's time on ex2 (0.97 to
   1.12 on ex12 and ex17) and applications 0.98 to 1.03; whole ex2 runs take 0.65 to 0.95.
 - With geometric multigrid (ex29), whole runs take 0.67 to 0.91 of C's time, preconditioner
@@ -155,6 +157,7 @@ and requires the same iteration counts and matching error or function norms.
 | [`ex9adj`](oxpetsc/examples/ex9adj.rs) | generator swing equation with a fault | 14 | an integral cost and its gradients for the initial state and a parameter |
 | [`ex12`](oxpetsc/examples/ex12.rs) | Poisson on unstructured meshes, P1, P2, Q1, and Q2 | 312 | Newton and linear steps; error and residual at the exact solution |
 | [`ex17`](oxpetsc/examples/ex17.rs) | linear elasticity on unstructured meshes | 240 | linear steps; error, residual, and Taylor test at the exact solution |
+| [`ex62`](oxpetsc/examples/ex62.rs) | Stokes with Taylor-Hood P2-P1 and Q2-Q1, field split | 215 | Newton and linear steps with additive, multiplicative, and Schur splits; each field's error and the residual at the exact solution |
 | [`ex45`](oxpetsc/examples/ex45.rs) | heat equation on unstructured meshes | 344 | time steps with implicit and explicit methods, lumped and consistent mass; errors at each step |
 | [`ex11`](oxpetsc/examples/ex11.rs) | finite volumes: advection and shallow water | 192 | SSP time steps with upwind and limited least-squares reconstruction; the range and integral of each functional at every step |
 | [`ex29`](oxpetsc/examples/ex29.rs) | variable-coefficient Poisson, geometric multigrid | 252 | iterations; residual histories to 12 digits, V- and W-cycles, Chebyshev and Gauss-Seidel, Galerkin and rediscretized coarse operators, Neumann conditions with a null space |
@@ -281,10 +284,10 @@ User-visible changes are in [`CHANGELOG.md`](CHANGELOG.md).
 ```sh
 make check                                      # formatting, lints, docs, and tests, with and without MPI
 make check-cuda                                 # tests that need a CUDA GPU
-make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, ex45, ex11, ex29, and the TS adjoint examples against C PETSc
+make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, ex62, ex45, ex11, ex29, and the TS adjoint examples against C PETSc
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2, ex29, and ex19 on the GPU against C PETSc's CUDA build
 make compare-hypre PETSC_DIR=... PETSC_ARCH=... # ex2 with BoomerAMG against C PETSc's PCHYPRE
-python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj, ex29, ex11; GPU=1, HYPRE=1)
+python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj, ex29, ex11, ex62; GPU=1, HYPRE=1)
 python3 scripts/readme_figures.py               # the figures in this README, from the bench logs
 ```
 

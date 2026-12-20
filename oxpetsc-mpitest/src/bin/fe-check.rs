@@ -1,9 +1,9 @@
 //! Checks finite elements on distributed meshes of simplices, quadrilaterals, and hexahedra: AD
 //! Jacobians against AD products and colored finite differences, and a solve, with constraints on
-//! the whole boundary or on some components and boundary terms; p-multigrid on degree 2; and time
-//! steps with their gradients, Hessian products, and tangents, with the gradients against central
-//! differences. Prints norms that must not depend on the number of processes. Run it with any
-//! number of processes.
+//! the whole boundary or on some components and boundary terms; p-multigrid on degree 2; Stokes
+//! flow with field splits; and time steps with their gradients, Hessian products, and tangents,
+//! with the gradients against central differences. Prints norms that must not depend on the
+//! number of processes. Run it with any number of processes.
 
 use oxpetsc::{
     CellType, Env, FacetPoint, FdColoring, FeCost, FeModel, FeOde, FeResidual, FeTerms,
@@ -147,6 +147,77 @@ fn mg_check<const C: usize>(mesh: &Mesh) -> Result<f64> {
         );
     }
     Ok(norm)
+}
+
+/// Stokes flow with the quadratic velocity and linear pressure of PETSc's SNES ex62: u = (x^2 +
+/// y^2, 2x^2 - 2xy), p = x + y - 1. The preconditioner matrix has the pressure mass matrix.
+struct Stokes;
+impl FeModel<3, 2> for Stokes {
+    fn eval_preconditioner<S: Scalar>(
+        &self,
+        p: &QuadPoint<S, 3, 2>,
+        r: &mut Integrands<S, 3, 2>,
+    ) -> bool {
+        for c in 0..2 {
+            for d in 0..2 {
+                r.f1[c][d] = p.grad[c][d] + p.grad[d][c];
+            }
+        }
+        r.f0[2] = p.u[2];
+        true
+    }
+    fn eval<S: Scalar>(&self, p: &QuadPoint<S, 3, 2>, r: &mut Integrands<S, 3, 2>) {
+        for c in 0..2 {
+            r.f0[c] = S::from_f64(3.0);
+            for d in 0..2 {
+                r.f1[c][d] = p.grad[c][d] + p.grad[d][c];
+            }
+            r.f1[c][c] -= p.u[2];
+        }
+        r.f0[2] = -(p.grad[0][0] + p.grad[1][1]);
+    }
+    fn dirichlet<S: Scalar>(&self, _group: &str, x: &[S; 2]) -> [S; 3] {
+        let (a, b) = (x[0], x[1]);
+        let two = S::from_f64(2.0);
+        [a * a + b * b, two * a * a - two * a * b, S::zero()]
+    }
+}
+
+/// Taylor-Hood elements with Schur field splits on distributed fields: the velocity is exact,
+/// and with exact block solves the full factorization takes one iteration, the lower two.
+fn stokes_check(mesh: &Mesh) -> Result<()> {
+    let space = SpaceBuilder::new(mesh)
+        .field("velocity", 2, 2)
+        .field("pressure", 1, 1)
+        .dirichlet_boundary_components(&[0, 1])
+        .build()?;
+    let mut p: FeResidual<f64, _, 3, 2> = FeResidual::new(&space, &Stokes)?;
+    p.set_constant_null_space("pressure")?;
+    let schur = "-ksp_type fgmres -ksp_rtol 1e-11 -pc_type fieldsplit -pc_use_amat \
+                 -pc_fieldsplit_type schur -pc_fieldsplit_off_diag_use_amat \
+                 -fieldsplit_velocity_ksp_type gmres -fieldsplit_velocity_ksp_rtol 1e-13 \
+                 -fieldsplit_velocity_pc_type jacobi -fieldsplit_velocity_ksp_gmres_restart 200 \
+                 -fieldsplit_pressure_ksp_rtol 1e-13 -fieldsplit_pressure_pc_type jacobi";
+    for (fact, its) in [("full", 1), ("lower", 2)] {
+        let options = Options::new();
+        options.parse_str(&format!("{schur} -pc_fieldsplit_schur_fact_type {fact}"));
+        let mut snes = Snes::new(mesh.comm());
+        snes.set_from_options(&options)?;
+        snes.set_tolerances(1e-14, 1e-9, 1e-14)?;
+        let mut u = space.global_vector();
+        let info = snes.solve(&mut p, &mut u)?;
+        assert!(info.reason.converged(), "{fact}: {info:?}");
+        assert_eq!(
+            info.linear_iterations,
+            its * info.iterations,
+            "{fact}: {info:?}"
+        );
+        let errors = p.l2_field_errors(&u, |x| {
+            vec![x[0] * x[0] + x[1] * x[1], 2.0 * x[0] * (x[0] - x[1]), 0.0]
+        })?;
+        assert!(errors[0] < 1e-9, "{fact}: {errors:?}");
+    }
+    Ok(())
 }
 
 /// A Brusselator with diffusion, `p = [a, b]`: nonlinear mass, diffusion, reaction, boundary
@@ -366,6 +437,8 @@ fn main() -> Result<()> {
             _ => mg_check::<2>(&fine)?,
         });
     }
+    stokes_check(&square)?;
+    stokes_check(&quads)?;
     norms.extend(ts_check(&sides)?);
     if world.rank() == 0 {
         let norms: Vec<String> = norms.iter().map(|n| format!("{n:.15e}")).collect();

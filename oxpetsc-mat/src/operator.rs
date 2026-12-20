@@ -1,5 +1,6 @@
 //! The operator trait.
 
+use crate::CsrMat;
 use oxpetsc_core::{Result, Scalar};
 use oxpetsc_vec::{Layout, Vector};
 use std::sync::Arc;
@@ -20,4 +21,9 @@ pub trait Operator<T: Scalar> {
     /// `Incompatible` if `x` or `y` does not have the operator's layouts. Implementations may
     /// return other kinds for their own failures.
     fn apply(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()>;
+    /// The operator as an assembled matrix, if it is one. Preconditioners that use the operator's
+    /// entries ask for it.
+    fn as_csr(&self) -> Option<&CsrMat<T>> {
+        None
+    }
 }
