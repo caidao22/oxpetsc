@@ -212,7 +212,7 @@ fn run<const D: usize>(
     } else {
         builder.dirichlet_boundary()
     };
-    let space = builder.build()?;
+    let space = builder.from_options(env.options())?.build()?;
     let mut problem: FeResidual<f64, _, D, D> = FeResidual::new(&space, model)?;
     if checks {
         check(&mut problem, model)?;

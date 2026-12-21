@@ -94,8 +94,7 @@ selects the launcher.
   (`Da::create_matrix`, and the AD Jacobian's positions). ex19 matches C's CUDA build in 126
   configurations; totals 0.25 to 0.55 of C's, SNESSolve 0.27 to 0.43, Jacobian 0.02 to 0.07.
   CUDA Graphs are not done: fused smoother steps cut the launches instead (design section 15).
-- Known gaps: matrix products have no inodes (C's are 9 percent faster on 2-component
-  elasticity). VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
+- Known gaps: VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
   vector width). The ex2 matrix product is up to 7 percent slower on 2 and 4 processes. In ex19,
   the function evaluation is 1.4 to 1.8 times slower, under 1 percent of the time.
 - M3 is done: `oxpetsc-ts` with models (decision 11), RK, DIRK, and ARKIMEX tableaux, BDF,
@@ -133,9 +132,9 @@ selects the launcher.
   configurations on 1, 2, and 4 processes.
 - M4 is done. FE residuals take 0.04 to 0.20 of C's time and AD Jacobians 0.08 to 0.54 (ex12,
   ex17, ex45 on 1, 2, and 4 processes; rerun on the ParMETIS build after quadrilaterals:
-  0.07 to 0.22 and 0.15 to 0.59); solves on one process 0.86 to 1.14. C's elasticity
-  products use inodes, so ex17's P2 square solve takes 1.12. With ParMETIS
-  (`arch-leapfrog-cuda-opt`), parallel CG+Jacobi solves take 0.83 to 1.16 (ex12, ex17).
+  0.07 to 0.22 and 0.15 to 0.59). With the owned nodes in RCM order (decision 25), Jacobi
+  solves take 0.39 to 0.84 of C's time on one process and 0.54 to 1.01 on 2 and 4 with
+  ParMETIS (`arch-leapfrog-cuda-opt`; ex12, ex17).
 - M5 started (decision 14): native multigrid (geometric, p-multigrid, smoothed aggregation)
   with hypre's BoomerAMG beside it. BoomerAMG is done (`-pc_type boomeramg`, feature `hypre`,
   linked from `HYPRE_DIR`; oxpetsc's `-boomeramg_*` options and hypre's defaults, not PCHYPRE's,
@@ -201,3 +200,8 @@ selects the launcher.
   DMPlex meshes in 138, 92, and 40 more configurations; compares on refined meshes accept
   fewer linear iterations than C's. Whole runs take 0.11 to 0.30 of PCMG's time (ex12), 0.15
   to 0.29 (ex17), and 0.34 to 0.64 of GAMG's with the Stokes velocity on multigrid (ex62).
+- FE spaces number their owned nodes in reverse Cuthill-McKee order (decision 25,
+  `-fe_reorder rcm|none`): neighbors get nearby numbers, so products miss the cache less. Matrix
+  products on ex17's P2 square take 0.41 of the time in C's order (C uses inodes there); Jacobi
+  solves 0.39 to 0.84 of C's time on one process, 0.54 to 1.01 on 2 and 4 (ex12, ex17, all
+  cell types). The compares pass unchanged (ex12 450, ex17 332, ex62 255, ex45 344).

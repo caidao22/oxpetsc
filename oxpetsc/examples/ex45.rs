@@ -167,7 +167,7 @@ fn run<const D: usize>(env: &Env, mesh: &Mesh, degree: usize, model: &Heat) -> R
     if model.sol != Solution::TrigTrig {
         builder = builder.dirichlet_boundary();
     }
-    let space = builder.build()?;
+    let space = builder.from_options(env.options())?.build()?;
     let mut ode: FeOde<f64, _, 1, D> = FeOde::new(&space, model, &[])?;
     ode.lump_mass(explicit && lumped)
         .set_from_options(options)?;

@@ -514,14 +514,16 @@ G1 and G2 come before M3.
   0.29. Solves on one process take 0.86 to 1.14 of C's time (1.12 to 1.14 only on the cube's
   P1 solves of 0.03 to 0.2 seconds). C's elasticity products use inodes (rows in pairs), 9
   percent faster than without; oxpetsc's take 1.03 of C's without inodes, so ex17's P2 square
-  solve takes 1.12. `arch-leapfrog-double-opt` has neither ParMETIS nor PT-Scotch, so DMPlex
+  solve took 1.12 before the RCM order (decision 25). `arch-leapfrog-double-opt` has neither ParMETIS nor PT-Scotch, so DMPlex
   uses its `simple` partitioner on the file's cell order and C's solves do not scale there.
   Against `arch-leapfrog-cuda-opt` (ParMETIS, also `-O3` with the same BLAS), CG with Jacobi
   on 2 and 4 processes takes 0.83 to 1.16 of C's time (ex12, ex17). Rerun on
   `arch-leapfrog-cuda-opt` after quadrilaterals and hexahedra, with the settings of the
   timing bullet below: residuals 0.07 to 0.22, AD Jacobians 0.15 to 0.59, Jacobi solves 0.84 to
   1.20 (above 1.12 only on the cube's P1 solves of 0.01 to 0.23 seconds), and lumped steps 0.24
-  to 0.31.
+  to 0.31. With the owned nodes in RCM order (decision 25), Jacobi solves take 0.39 to 0.84 of
+  C's time on one process (all cell types, P1 to Q2) and 0.54 to 1.01 on 2 and 4 (triangles
+  and tetrahedra).
 
 ### M5 results
 
@@ -1036,6 +1038,19 @@ G1 and G2 come before M3.
     builds from the meshes, which every discretization would need its own of, and P1 on the
     coarser meshes below P2, which C's PCMG on DMPlex does not do, so it could not be checked
     against C.
+25. **Decided: finite element spaces number their owned nodes by reverse Cuthill-McKee**
+    (2026-12-21). Matrix products on large FE problems are bound by the gather of `x`: in C's
+    order (vertices, then edges, faces, cells), the median distance between a row and its
+    columns on ex17's P2 square is 313,000, and the 12 MB `x` barely fits in the cache. C's
+    inodes and our row groups read each `x` entry once per pair of rows, and prefetching helped
+    some meshes and hurt others by up to 27 percent. Each process orders its owned nodes by RCM
+    over the nodes that share cells (`Reorder::Rcm`, the default; `-fe_reorder none` keeps C's
+    order), and fields keep their contiguous ranges. The median distance falls to 21, products
+    on that matrix take 0.41 of the time, and the p-multigrid P1 level keeps the order. Products
+    stay bit for bit with `-device_mat_mult cpu_order`; ILU, SOR, and aggregation see another
+    order, and the compares pass unchanged. The alternatives were reordering the assembled
+    matrix, which every discretization would need, and tuning the product kernel, which the
+    measurements above ruled out.
 
 ## 15. GPUs
 

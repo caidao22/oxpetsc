@@ -120,7 +120,9 @@ this figure from its logs.
   build with the current benchmark settings: residuals 0.07 to 0.22, AD Jacobians 0.15 to 0.59,
   Jacobi solves 0.84 to 1.20. On quadrilaterals and
   hexahedra (Q1 and Q2), residuals take 0.08 to 0.30 of C's time, AD Jacobians 0.19 to 0.69,
-  and Jacobi solves 0.71 to 1.14.
+  and Jacobi solves 0.71 to 1.14. With the owned nodes in reverse Cuthill-McKee order (the
+  default), Jacobi solves take 0.39 to 0.84 of C's time on one process and 0.54 to 1.01 on 2
+  and 4 (ex12, ex17).
 - With finite volumes (ex11, shallow water), whole runs take 0.13 to 0.28 of C's time and
   residuals 0.06 to 0.26.
 - With field split (ex62, Stokes with Schur splits), whole runs take 0.59 to 0.93 of C's time,
@@ -142,8 +144,7 @@ this figure from its logs.
   DMPlex), whole runs take 0.11 to 0.30 of C's time on ex12 and 0.15 to 0.29 on ex17, with
   setup 0.04 to 0.22 and solves 0.10 to 0.84. ex62 with the Stokes velocity on multigrid
   takes 0.34 to 0.64 of the time of C's with GAMG.
-- Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. Matrix products have no
-  inodes, so elasticity solves take up to 1.12 times C's time. On the CPU, VecNorm and
+- Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. On the CPU, VecNorm and
   VecMDot are up to 1.3 times slower than OpenBLAS.
 
 ## Tested against PETSc

@@ -2,7 +2,7 @@
 
 use crate::Quadrature;
 use crate::element::{Tabulation, node_entities};
-use oxpetsc_core::{GlobalIndex, LocalIndex, Result, Scalar, bail, ensure};
+use oxpetsc_core::{GlobalIndex, LocalIndex, Options, Result, Scalar, bail, ensure};
 use oxpetsc_dm::Mesh;
 use oxpetsc_ksp::NullSpace;
 use oxpetsc_vec::{Layout, Sf, Vector};
@@ -52,6 +52,23 @@ pub struct Field {
     pub values: Range<usize>,
 }
 
+/// How a [`Space`] orders its owned nodes (`-fe_reorder`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Reorder {
+    /// Reverse Cuthill-McKee over the nodes that share cells: neighbors get nearby numbers, so
+    /// matrix products miss the cache less.
+    #[default]
+    Rcm,
+    /// The vertices, then the nodes of edges, faces, and cells, as C PETSc numbers them.
+    None,
+}
+
+oxpetsc_core::option_choices!(Reorder {
+    "rcm" => Reorder::Rcm,
+    "none" => Reorder::None,
+});
+
 /// Builds a [`Space`].
 #[derive(Clone, Debug)]
 pub struct SpaceBuilder<'m> {
@@ -63,6 +80,7 @@ pub struct SpaceBuilder<'m> {
     quadrature: Option<usize>,
     constraints: Vec<Constraint>,
     natural: Vec<String>,
+    reorder: Reorder,
 }
 
 /// A [`SpaceBuilder`]'s settings without its mesh, to build the same space on other meshes.
@@ -74,6 +92,7 @@ pub(crate) struct Spec {
     quadrature: Option<usize>,
     constraints: Vec<Constraint>,
     natural: Vec<String>,
+    reorder: Reorder,
 }
 
 impl Spec {
@@ -88,6 +107,7 @@ impl Spec {
             quadrature: self.quadrature,
             constraints: self.constraints.clone(),
             natural: self.natural.clone(),
+            reorder: self.reorder,
         }
         .build()
     }
@@ -104,7 +124,26 @@ impl<'m> SpaceBuilder<'m> {
             quadrature: None,
             constraints: Vec::new(),
             natural: Vec::new(),
+            reorder: Reorder::default(),
         }
+    }
+
+    /// Sets the order of the owned nodes; reverse Cuthill-McKee by default.
+    pub fn reorder(mut self, reorder: Reorder) -> Self {
+        self.reorder = reorder;
+        self
+    }
+
+    /// Takes the settings the options give: `-fe_reorder`.
+    ///
+    /// # Errors
+    ///
+    /// `Options` if an option is invalid.
+    #[track_caller]
+    pub fn from_options(mut self, options: &Options) -> Result<Self> {
+        options.section("Finite element spaces");
+        self.reorder = options.read("fe_reorder", self.reorder, "order of the owned nodes")?;
+        Ok(self)
     }
 
     /// Sets the polynomial degree, 1 or 2 (P1 and P2 on simplices, Q1 and Q2 on quadrilaterals
@@ -387,6 +426,12 @@ impl<'m> SpaceBuilder<'m> {
             used[n as usize] = true;
         }
         let has = |n: usize, k: usize| used[n] && (n < nvert || !low[k]);
+        let owned_nodes: Vec<usize> = match self.reorder {
+            Reorder::Rcm => rcm_order(nnodes, &cell_nodes, tab.nodes, |n| {
+                used[n] && owner(n) == rank
+            }),
+            Reorder::None => (0..nnodes).filter(|&n| owner(n) == rank).collect(),
+        };
         let (mut slots, mut constrained) = (vec![UNUSED; nnodes * nc], Vec::new());
         let mut free = 0;
         let mut fields = Vec::new();
@@ -394,7 +439,7 @@ impl<'m> SpaceBuilder<'m> {
         for (name, fnc, degree) in &self.fields {
             let (components, start) = (first..first + fnc, free as usize);
             first += fnc;
-            for n in (0..nnodes).filter(|&n| owner(n) == rank) {
+            for &n in &owned_nodes {
                 for k in components.clone().filter(|&k| has(n, k)) {
                     let i = n * nc + k;
                     if group_of[i] == u16::MAX {
@@ -544,6 +589,7 @@ impl<'m> SpaceBuilder<'m> {
             quadrature: self.quadrature,
             constraints: self.constraints.clone(),
             natural: self.natural.clone(),
+            reorder: self.reorder,
         };
         Ok(Space {
             mesh,
@@ -660,6 +706,77 @@ const UNUSED: i64 = i64::MIN;
 
 /// The sorted vertices of an entity, padded with `u32::MAX`.
 type Key = [u32; 8];
+
+/// The nodes that `keep` accepts in reverse Cuthill-McKee order, over the graph whose edges join
+/// nodes of a cell; `per` nodes per cell. Each component starts from the far end of a search
+/// from its first node, and neighbors go in order of their number of cells.
+fn rcm_order(
+    nnodes: usize,
+    cell_nodes: &[u32],
+    per: usize,
+    keep: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    // The cells around each node.
+    let mut ptr = vec![0; nnodes + 1];
+    for &n in cell_nodes {
+        ptr[n as usize + 1] += 1;
+    }
+    for i in 0..nnodes {
+        ptr[i + 1] += ptr[i];
+    }
+    let mut cells = vec![0; cell_nodes.len()];
+    let mut fill = ptr.clone();
+    for (i, &n) in cell_nodes.iter().enumerate() {
+        cells[fill[n as usize]] = i / per;
+        fill[n as usize] += 1;
+    }
+    let ncells = |n: usize| ptr[n + 1] - ptr[n];
+    // Searches mark nodes with their stamp; placed nodes stay marked PLACED.
+    const PLACED: u32 = u32::MAX;
+    let mut mark = vec![0; nnodes];
+    let mut stamp = 0;
+    let mut order = Vec::new();
+    // Cuthill-McKee from `start` into `out`, which keeps the nodes only if `place`; returns the
+    // last node.
+    let mut search = |start: usize, place: bool, mark: &mut [u32], out: &mut Vec<usize>| {
+        stamp += 1;
+        let tag = if place { PLACED } else { stamp };
+        let first = out.len();
+        mark[start] = tag;
+        out.push(start);
+        let mut head = first;
+        while head < out.len() {
+            let u = out[head];
+            head += 1;
+            let level = out.len();
+            for &c in &cells[ptr[u]..ptr[u + 1]] {
+                for &v in &cell_nodes[c * per..][..per] {
+                    let v = v as usize;
+                    if mark[v] != tag && mark[v] != PLACED && keep(v) {
+                        mark[v] = tag;
+                        out.push(v);
+                    }
+                }
+            }
+            out[level..].sort_unstable_by_key(|&v| (ncells(v), v));
+        }
+        let last = out[out.len() - 1];
+        if !place {
+            out.truncate(first);
+        }
+        last
+    };
+    let mut scratch = Vec::new();
+    for n in 0..nnodes {
+        if mark[n] == PLACED || !keep(n) {
+            continue;
+        }
+        let far = search(n, false, &mut mark, &mut scratch);
+        search(far, true, &mut mark, &mut order);
+    }
+    order.reverse();
+    order
+}
 
 fn key_of(vertices: impl IntoIterator<Item = u32>) -> Key {
     let mut k = [u32::MAX; 8];
@@ -1110,5 +1227,33 @@ impl<'m> Space<'m> {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rcm_order;
+
+    #[test]
+    fn rcm_recovers_a_shuffled_path() {
+        // A path of 2-node cells whose nodes are numbered out of order; node 5 is left out.
+        let n = 11;
+        let label: Vec<u32> = (0..n as u32).map(|i| (i * 7) % n as u32).collect();
+        let cells: Vec<u32> = (0..n - 1).flat_map(|i| [label[i], label[i + 1]]).collect();
+        let order = rcm_order(n, &cells, 2, |v| v != 5);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..n).filter(|&v| v != 5).collect::<Vec<_>>());
+        // Neighbors along each piece of the path get consecutive positions.
+        let mut pos = vec![usize::MAX; n];
+        for (p, &v) in order.iter().enumerate() {
+            pos[v] = p;
+        }
+        for c in cells.chunks(2) {
+            let (a, b) = (c[0] as usize, c[1] as usize);
+            if a != 5 && b != 5 {
+                assert_eq!(pos[a].abs_diff(pos[b]), 1);
+            }
+        }
     }
 }

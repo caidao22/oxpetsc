@@ -132,6 +132,9 @@ Changes that users see. oxpetsc has not had a release yet.
   (`-fv_limiter`), with Jacobians and adjoints by AD. `Mesh::faces` and
   `Mesh::distribute_faces` give the faces and two rings of ghost cells. `examples/ex11.rs`
   ports TS ex11 (advection and shallow water); an annulus mesh is in `oxpetsc-dm/meshes`.
+- Spaces number their owned nodes in reverse Cuthill-McKee order (`Reorder`,
+  `SpaceBuilder::reorder`, `-fe_reorder rcm|none` through `SpaceBuilder::from_options`), so
+  matrix products miss the cache less; `none` keeps the vertices-first order.
 - `Mesh::refine` refines a distributed mesh in place (triangles and tetrahedra into 4 and 8,
   quadrilaterals and hexahedra at their centers), with its groups, and keeps the coarser mesh
   (`Mesh::coarser`, `Mesh::parent`). `-dm_refine` and `-dm_refine_hierarchy`

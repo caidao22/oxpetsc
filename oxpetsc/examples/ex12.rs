@@ -118,6 +118,7 @@ fn run<const D: usize>(
     let space = SpaceBuilder::new(mesh)
         .degree(degree)
         .dirichlet_boundary()
+        .from_options(env.options())?
         .build()?;
     let mut residual: FeResidual<f64, _, 1, D> = FeResidual::new(&space, model)?;
     let mut u = space.global_vector();

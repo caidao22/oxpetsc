@@ -196,6 +196,7 @@ fn run<const C: usize, const D: usize>(
         .field("velocity", D, vel)
         .field("pressure", 1, pres)
         .dirichlet_boundary_components(&(0..D).collect::<Vec<_>>())
+        .from_options(env.options())?
         .build()?;
     let mut problem: FeResidual<f64, _, C, D> = FeResidual::new(&space, model)?;
     problem.set_constant_null_space("pressure")?;

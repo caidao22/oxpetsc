@@ -339,10 +339,15 @@ impl<T: Scalar> DegreeLevels<T> {
         let nc = self.components;
         let owned = 0..self.owned as i64;
         // P1 numbers the owned free vertex values in slot order.
-        let vertex_slots = &self.slots[..self.vertices * nc];
+        let mut vertex_slots: Vec<i64> = self.slots[..self.vertices * nc]
+            .iter()
+            .copied()
+            .filter(|s| owned.contains(s))
+            .collect();
+        vertex_slots.sort_unstable();
         let mut p1 = vec![-1 as GlobalIndex; self.owned];
         let mut n1 = 0;
-        for &s in vertex_slots.iter().filter(|s| owned.contains(s)) {
+        for s in vertex_slots {
             p1[s as usize] = n1;
             n1 += 1;
         }
