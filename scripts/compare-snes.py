@@ -15,8 +15,12 @@ example oxpetsc's exact Jacobian by AD against C's finite-difference Jacobian. A
 without "|" gives oxpetsc the example's default options, which choose the Jacobian C uses. Configurations
 with such options also allow JAC_RTOL relative to the previous norm, since the truncation error of
 the finite differences changes each Newton step by that much.
-With -pc_type mg, C also gets oxpetsc's multigrid defaults: Galerkin coarse operators and
-point-block Jacobi inside Chebyshev. A configuration's C options come after these, so -pc_mg_galerkin none overrides.
+Multigrid on refined meshes allows JAC_RTOL too (see EX12_MG), and fewer iterations than C's
+("fewer": linear iterations, or Newton steps with no more linear iterations in all): Chebyshev's
+noise differs from C's, and we aim to be better, not the same. With
+-pc_type mg, C also gets oxpetsc's multigrid defaults: Galerkin coarse operators and point-block
+Jacobi inside Chebyshev. A configuration's C options come after these, so -pc_mg_galerkin none
+overrides. On meshes, oxpetsc stops at the coarsest mesh (-mg_aggregate_coarse false), as C does.
 With GPU=1, ex19 runs on the GPU (C with -dm_vec_type cuda -dm_mat_type aijcusparse, oxpetsc with
 -device cuda) with preconditioners that run there; oxpetsc's residual and AD Jacobian run on the
 device against C's finite differences, so every configuration allows JAC_RTOL. PETSC_ARCH must
@@ -139,6 +143,20 @@ EX12_COARSE = [
     "-ksp_type cg -pc_type jacobi -variable_coefficient analytic",
     "-ksp_type cg -pc_type jacobi -variable_coefficient ball",
 ]
+# Refined meshes, and multigrid on their levels with Galerkin coarse operators (C's
+# -pc_mg_galerkin pmat). Chebyshev estimates eigenvalues from noise by global index, and DMPlex
+# numbers differently, so multigrid norms may differ by JAC_RTOL relative to the previous norm.
+# oxpetsc refines by -dm_refine and then keeps -dm_refine_hierarchy levels; C takes the second
+# count only, so it refines first by -dm_refine_pre.
+EX12_MG = [
+    "-dm_refine 1 -ksp_type cg -pc_type jacobi",
+    "-dm_refine_hierarchy 1 -pc_type mg",
+    "-dm_refine_hierarchy 2 -pc_type mg",
+    "-dm_refine_hierarchy 2 -pc_type mg -ksp_type cg -ksp_rtol 1e-8",
+    "-dm_refine_hierarchy 1 -pc_type mg -variable_coefficient analytic | -dm_refine 1 "
+    "| -dm_refine_pre 1",
+    "-dm_refine_hierarchy 2 -pc_type mg | -mg_cycle w | -pc_mg_cycle_type w",
+]
 MESHES = Path(__file__).resolve().parent.parent / "oxpetsc-dm" / "meshes"
 
 
@@ -154,7 +172,11 @@ COARSE_MESHES = ["square-4.1-ascii", "cube-4.1-ascii", "square-quad", "cube-hex"
 FINE_MESHES = ["square-fine", "cube-fine", "square-quad-fine", "cube-hex-fine"]
 COARSE = ex12_meshes(COARSE_MESHES)
 ALL = COARSE + ex12_meshes(FINE_MESHES)
-EX12 = [(ALL, EX12_LU, [1]), (ALL, EX12_TEST, [1, 2, 4]), (COARSE, EX12_COARSE, [1, 2, 4])]
+# C's interpolation between refined cube P1 meshes fails on 4 processes (a new nonzero in
+# DMPlexComputeInterpolatorNested), in ex12 and ex17.
+EX12_MG_4 = [g for g in COARSE if not ("cube-4.1" in g and g.endswith("degree 1"))]
+EX12 = [(ALL, EX12_LU, [1]), (ALL, EX12_TEST, [1, 2, 4]), (COARSE, EX12_COARSE, [1, 2, 4]),
+        (COARSE, EX12_MG, [1, 2]), (EX12_MG_4, EX12_MG, [4])]
 # ex17 (elasticity) with the exact solution on the whole boundary; -dmsnes_check prints the
 # discretization error, the residual, and the Taylor test at the exact solution before the solve.
 EX17_SOLS = ["vlap_quad", "elas_quad", "vlap_trig", "elas_trig", "elas_uniform_strain", "mass_quad"]
@@ -166,7 +188,13 @@ EX17_ALL = EX17_COARSE + ex12_meshes(FINE_MESHES, "displacement_")
 # On quadrilaterals CG nearly exhausts the space, and C's own norms differ between 1, 2, and 4
 # processes in 5 of these 16 configurations, so they run on the other coarse meshes.
 EX17_CG_MESHES = ex12_meshes([m for m in COARSE_MESHES if m != "square-quad"], "displacement_")
-EX17 = [(EX17_ALL, EX17_LU, [1]), (EX17_CG_MESHES, EX17_CG, [1, 2, 4])]
+# Multigrid solves to 1e-10 so that one Newton step converges: a second starts from the first's
+# residual, which Chebyshev's noise changes, and may take one iteration more or less.
+EX17_MG = [f"-sol_type {s} -dm_refine_hierarchy 2 -pc_type mg -ksp_rtol 1e-10{k}"
+           for s in ["elas_quad", "elas_trig"] for k in ["", " -ksp_type cg"]]
+EX17_MG_4 = [g for g in EX17_COARSE if not ("cube-4.1" in g and g.endswith("degree 1"))]
+EX17 = [(EX17_ALL, EX17_LU, [1]), (EX17_CG_MESHES, EX17_CG, [1, 2, 4]),
+        (EX17_COARSE, EX17_MG, [1, 2]), (EX17_MG_4, EX17_MG, [4])]
 # ex62 (Stokes) with Taylor-Hood elements and ex62's field splits. The preconditioner matrix has
 # the pressure mass matrix unless -petscds_jac_pre 0. Velocity LU runs on one process; on more,
 # GMRES with Jacobi solves the velocity block.
@@ -212,12 +240,20 @@ def ex62(velocity):
 EX62_LU = ex62("-fieldsplit_velocity_pc_type lu")
 EX62_KRYLOV = ex62("-fieldsplit_velocity_ksp_type gmres -fieldsplit_velocity_ksp_rtol 1e-12 "
                    "-fieldsplit_velocity_pc_type jacobi")
+# Multigrid on the velocity of refined meshes (C's needs subDM hooks ex62 lacks): to 1e-12 it
+# takes the outer iterations of C's GAMG.
+TIGHT = "-fieldsplit_velocity_ksp_type gmres -fieldsplit_velocity_ksp_rtol 1e-12"
+EX62_MG = [f"{c} | -dm_refine_hierarchy 1 -fieldsplit_velocity_pc_type mg | -dm_refine 1 "
+           "-fieldsplit_velocity_pc_type gamg" for c in [ex62(TIGHT)[i] for i in [1, 2, 3, 7]]]
+# Refined hexahedra in parallel take most of the time, so they run on one process.
+EX62_MG_PAR = [m for m in EX62_MESHES if "cube-hex" not in m]
 # Multiplicative with velocity LU leaves square-quad out: C's own count there changes (12 to 13)
 # when GMRES to 1e-12 replaces LU, so LU's roundoff decides the norms.
 EX62_QUAD = [m for m in EX62_MESHES if "square-quad." in m]
 EX62 = [([m for m in EX62_MESHES + EX62_FINE if m not in EX62_QUAD], EX62_LU, [1]),
         (EX62_QUAD, [c for c in EX62_LU if "multiplicative" not in c], [1]),
-        (EX62_MESHES, EX62_KRYLOV, [1, 2, 4])]
+        (EX62_MESHES, EX62_KRYLOV, [1, 2, 4]), (EX62_MESHES, EX62_MG, [1]),
+        (EX62_MG_PAR, EX62_MG, [2, 4])]
 # C's ex19 uses finite differences with coloring, and ex14, ex78, and ex12 an exact Jacobian like
 # AD. Each example: configurations, grids, oxpetsc's default options, C's options, processes.
 EXAMPLES = {
@@ -260,6 +296,26 @@ def parse(out):
             line = line.strip().replace("CONVERGED_ATOL", "CONVERGED_RTOL")
             lines.append(re.sub(r"fnorm \S+", "fnorm #", line))
     return norms, initial if initial is not None else (norms[0] if norms else 0.0), lines
+
+
+def fewer_iterations(c_lines, o_lines):
+    """Whether oxpetsc converges the same way with no more iterations than C: fewer linear
+    iterations per solve, or fewer Newton steps with no more linear iterations in all."""
+    count = re.compile(r"(.*iterations )(\d+)$")
+    if c_lines == o_lines or not (c_lines and o_lines):
+        return False
+    if len(c_lines) == len(o_lines):
+        for a, b in zip(c_lines, o_lines):
+            ma, mb = count.match(a), count.match(b)
+            if a != b and not (ma and mb and ma[1] == mb[1] and int(mb[2]) <= int(ma[2])):
+                return False
+        return True
+    ca, cb = count.match(c_lines[-1]), count.match(o_lines[-1])
+    if not (ca and cb and ca[1] == cb[1] and int(cb[2]) < int(ca[2])):
+        return False
+    linear = lambda lines: sum(int(m[2]) for m in map(count.match, lines[:-1]) if m)
+    known = lambda line: count.match(line) or line.startswith("Line search:")
+    return all(map(known, c_lines + o_lines)) and linear(o_lines) <= linear(c_lines)
 
 
 def main():
@@ -310,11 +366,22 @@ def main():
                     # (and fails on 2 processes), so both use point Jacobi.
                     c_only += " -mg_levels_pc_type jacobi"
                     ox_only += " -mg_point_blocks false"
+                if "plex" in grid:
+                    # C's PCMG does not continue below the coarsest mesh by aggregation.
+                    ox_only += " -mg_aggregate_coarse false"
             options = f"{grid} {common} {MONITOR}"
             c_norms, c_initial, c_lines = parse(run(out / example, np,
                                                     f"{options} {c_only} {c_default} {c_gpu}"))
             o_norms, _, o_lines = parse(run(ox, np, f"{options} {ox_only} {ox_gpu}"))
-            ok = c_lines == o_lines and len(c_norms) == len(o_norms) and bool(c_norms)
+            mg_mesh = "-pc_type mg" in common and "plex" in grid
+            fewer = mg_mesh and fewer_iterations(c_lines, o_lines)
+            its = len(c_norms) - 1
+            if fewer and len(c_lines) != len(o_lines):
+                # Fewer Newton steps: compare the initial norm and the errors after the steps.
+                steps = lambda lines: int(lines[-1].split()[-1]) + 1
+                c_norms = c_norms[:1] + c_norms[steps(c_lines):]
+                o_norms = o_norms[:1] + o_norms[steps(o_lines):]
+            ok = (c_lines == o_lines or fewer) and len(c_norms) == len(o_norms) and bool(c_norms)
             worst = 0.0
             if ok:
                 previous = [0.0] + c_norms[:-1]
@@ -322,14 +389,14 @@ def main():
                     d = abs(a - b)
                     worst = max(worst, d / max(abs(a), 1e-300))
                     tol = RTOL * abs(a) + SNES_RTOL * c_initial
-                    ok = ok and d <= tol + (JAC_RTOL * p if "|" in cfg or gpu else 0.0)
+                    loose = "|" in cfg or gpu or mg_mesh
+                    ok = ok and d <= tol + (JAC_RTOL * p if loose else 0.0)
             failures += not ok
-            its = len(c_norms) - 1
             label = re.sub(r"-dm_plex_filename \S*/|-4\.1-ascii|\.msh", "", grid)
             label = re.sub(r"-vel_petscspace_degree 2 -pres_petscspace_degree 1", "TH", label)
             label = re.sub(r"-(displacement_)?petscspace_degree ", "P", label)
             print(f"{np:<3} {label or '(default)':<28} {cfg or '(default)':<52} {its:>4} "
-                  f"{worst:>12.2e} {'ok' if ok else 'MISMATCH'}")
+                  f"{worst:>12.2e} {('fewer' if fewer else 'ok') if ok else 'MISMATCH'}")
             if not ok and os.environ.get("VERBOSE"):
                 for a, b in zip(c_lines, o_lines):
                     if a != b:

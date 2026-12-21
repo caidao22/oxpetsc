@@ -65,6 +65,34 @@ pub struct SpaceBuilder<'m> {
     natural: Vec<String>,
 }
 
+/// A [`SpaceBuilder`]'s settings without its mesh, to build the same space on other meshes.
+#[derive(Clone, Debug)]
+pub(crate) struct Spec {
+    degree: usize,
+    components: usize,
+    fields: Vec<(String, usize, usize)>,
+    quadrature: Option<usize>,
+    constraints: Vec<Constraint>,
+    natural: Vec<String>,
+}
+
+impl Spec {
+    /// Builds the space on `mesh`. Collective.
+    #[track_caller]
+    pub(crate) fn build<'m>(&self, mesh: &'m Mesh) -> Result<Space<'m>> {
+        SpaceBuilder {
+            mesh,
+            degree: self.degree,
+            components: self.components,
+            fields: self.fields.clone(),
+            quadrature: self.quadrature,
+            constraints: self.constraints.clone(),
+            natural: self.natural.clone(),
+        }
+        .build()
+    }
+}
+
 impl<'m> SpaceBuilder<'m> {
     /// Starts a scalar P1 space on `mesh`.
     pub fn new(mesh: &'m Mesh) -> Self {
@@ -331,23 +359,24 @@ impl<'m> SpaceBuilder<'m> {
             }
         }
 
-        // Each node belongs to the owner of its vertex, or for another entity, of its vertex with
-        // the lowest global number, which has every cell around the node.
+        // Each node belongs to the owner of its vertex, or for another entity, of one of its
+        // vertices (`Mesh::entity_owner`), which has every cell around the node.
         let gid = |v: u32| mesh.global_vertex(v as usize);
-        let lead: Vec<u32> = (0..higher.len())
+        let lead: Vec<usize> = (0..higher.len())
             .map(|h| {
-                *hverts[hptr[h]..hptr[h + 1]]
+                let e: Vec<LocalIndex> = hverts[hptr[h]..hptr[h + 1]]
                     .iter()
-                    .min_by_key(|&&v| gid(v))
-                    .expect("entities have vertices")
+                    .map(|&v| v as LocalIndex)
+                    .collect();
+                mesh.entity_owner(&e)
             })
             .collect();
         let owner = |n: usize| {
-            mesh.vertex_owner(if n < nvert {
-                n
+            if n < nvert {
+                mesh.vertex_owner(n)
             } else {
-                lead[n - nvert] as usize
-            })
+                lead[n - nvert]
+            }
         };
         let rank = mesh.comm().rank();
 
@@ -508,8 +537,17 @@ impl<'m> SpaceBuilder<'m> {
             (None, Vec::new())
         };
         let mixed = low.iter().any(|&l| l);
+        let spec = Spec {
+            degree: self.degree,
+            components: self.components,
+            fields: self.fields.clone(),
+            quadrature: self.quadrature,
+            constraints: self.constraints.clone(),
+            natural: self.natural.clone(),
+        };
         Ok(Space {
             mesh,
+            spec,
             degree: self.degree,
             components: self.components,
             fields,
@@ -690,7 +728,7 @@ fn ask_owners(
 /// quadrature point.
 ///
 /// On a distributed mesh, a node belongs to the owner of its vertex, or for another entity, of
-/// its vertex with the lowest global number. Each process holds the nodes of its cells, ghost
+/// one of its vertices ([`Mesh::entity_owner`]). Each process holds the nodes of its cells, ghost
 /// cells included, and gets the values of nodes it does not own from their owners.
 #[derive(Clone, Debug)]
 pub struct Space<'m> {
@@ -701,6 +739,7 @@ pub struct Space<'m> {
     // Per component: whether its degree is below the space's, and whether any is.
     low: Vec<bool>,
     pub(crate) mixed: bool,
+    pub(crate) spec: Spec,
     // The local vertices of the entity of each node of a cell.
     entities: Vec<Vec<usize>>,
     quad: Quadrature,
@@ -941,6 +980,10 @@ impl<'m> Space<'m> {
     }
 
     /// The star forest from owned free values to the ghost free values.
+    pub(crate) fn is_low(&self, k: usize) -> bool {
+        self.low[k]
+    }
+
     pub(crate) fn sf(&self) -> &Arc<Sf> {
         &self.sf
     }

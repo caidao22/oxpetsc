@@ -16,3 +16,10 @@ Structured grid (DMDA):
 | `-da_refine_x` | `int` | `2` | refinement factor in x |
 | `-da_refine_y` | `int` | `2` | refinement factor in y |
 | `-da_refine_z` | `int` | `2` | refinement factor in z |
+
+Unstructured mesh (DMPlex):
+
+| Option | Values | Default | Description |
+| --- | --- | --- | --- |
+| `-dm_refine` | `int` | `0` | number of times to refine the mesh |
+| `-dm_refine_hierarchy` | `int` | `0` | number of refinements whose coarser meshes are kept |

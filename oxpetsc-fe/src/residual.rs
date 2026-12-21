@@ -497,10 +497,10 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
         self.space.near_null_space().ok()
     }
 
-    /// For degree 2, degree 1 below it (p-multigrid); smoothed aggregation continues below.
+    /// The coarser meshes of a refined mesh, else for degree 2, degree 1 below it
+    /// (p-multigrid); smoothed aggregation continues below.
     fn hierarchy(&self) -> Option<Arc<dyn oxpetsc_ksp::mg::Hierarchy<T>>> {
-        crate::levels::DegreeLevels::<T>::new(self.space)
-            .map(|h| Arc::new(h) as Arc<dyn oxpetsc_ksp::mg::Hierarchy<T>>)
+        crate::levels::hierarchy(self.space)
     }
 
     fn product(&self, u: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {

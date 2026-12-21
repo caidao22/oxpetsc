@@ -187,6 +187,7 @@ fn main() -> Result<()> {
         bail!(Options, "give a mesh with -dm_plex_filename");
     }
     let mesh = Mesh::read_gmsh(comm, &file)?.distribute()?;
+    let mesh = mesh.refine_from_options(options)?;
     let model = Poisson(coefficient);
     match mesh.dim() {
         2 => run::<2>(&env, &mesh, degree, &model, test)?,

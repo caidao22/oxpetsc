@@ -9,7 +9,8 @@
 //! A [`Mesh`] holds an unstructured mesh of triangles or tetrahedra, read from Gmsh
 //! ([`Mesh::read_gmsh`]) or built from arrays, with [`Group`]s of tagged entities for boundary
 //! conditions and regions. [`Mesh::distribute`] partitions it over the processes with ghost
-//! cells, and [`Mesh::write_vtu`] writes it with fields for ParaView.
+//! cells, [`Mesh::refine`] refines it in place and keeps the coarser mesh for multigrid, and
+//! [`Mesh::write_vtu`] writes it with fields for ParaView.
 //!
 #![doc = include_str!("../options.md")]
 
@@ -23,6 +24,7 @@ mod faces;
 mod gmsh;
 mod mesh;
 mod point;
+mod refine;
 mod residual;
 mod vtu;
 
@@ -46,7 +48,18 @@ mod tests {
         crate::DaBuilder::new_3d(&comm, 4, 4, 4)
             .set_from_options(&options)
             .unwrap();
-        let table = options.table(&["Structured grid (DMDA)"]);
+        let cells = vec![0, 1, 2];
+        crate::Mesh::from_arrays(
+            &comm,
+            crate::CellType::Triangle,
+            cells,
+            vec![0., 0., 1., 0., 0., 1.],
+            vec![],
+        )
+        .unwrap()
+        .refine_from_options(&options)
+        .unwrap();
+        let table = options.table(&["Structured grid (DMDA)", "Unstructured mesh (DMPlex)"]);
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/options.md");
         if std::env::var_os("OXPETSC_BLESS").is_some() {
             std::fs::write(path, &table).unwrap();

@@ -266,6 +266,27 @@ impl Quadrature {
         &self.weights
     }
 
+    /// Points without weights on the reference simplex, square, or cube, `dim` reference
+    /// coordinates each, to evaluate a basis at.
+    pub(crate) fn at_points(dim: usize, tensor: bool, points: Vec<f64>) -> Quadrature {
+        let bary = if tensor {
+            Vec::new()
+        } else {
+            points
+                .chunks_exact(dim)
+                .flat_map(|x| std::iter::once(1.0 - x.iter().sum::<f64>()).chain(x.iter().copied()))
+                .collect()
+        };
+        Quadrature {
+            dim,
+            degree: 0,
+            tensor,
+            bary,
+            weights: vec![0.0; points.len() / dim],
+            points,
+        }
+    }
+
     /// This rule of a facet placed on the facet of a simplex one dimension higher that is
     /// opposite vertex `skip`: barycentric coordinate `skip` is zero. The weights stay the
     /// facet's.

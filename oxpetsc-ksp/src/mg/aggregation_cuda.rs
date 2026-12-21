@@ -559,6 +559,7 @@ pub(super) fn coarsen<T: Scalar>(
     nodes: &Nodes<T>,
     k: usize,
     level: usize,
+    wide: bool,
     blocks: bool,
 ) -> Result<Option<(CsrMat<T>, Nodes<T>, f64)>> {
     let comm = a.comm();
@@ -572,7 +573,7 @@ pub(super) fn coarsen<T: Scalar>(
     };
     let mut theta = THETA * 0.5_f64.powi(level as i32);
     let mut radius = 1;
-    if level == 0 {
+    if wide {
         let edges = comm.all_reduce(graph.local_nnz() as u64, ReduceOp::Sum)?;
         let total = comm.all_reduce(nl as u64, ReduceOp::Sum)?;
         if edges as f64 > WIDE_STENCIL * total as f64 {

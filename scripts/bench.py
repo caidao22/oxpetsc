@@ -54,6 +54,10 @@ MG_C = "-pc_type mg -pc_mg_galerkin pmat -mg_levels_pc_type jacobi -ksp_converge
 EX62_SCHUR = ("-ksp_type fgmres -ksp_rtol 1e-8 -pc_type fieldsplit -pc_use_amat "
               "-pc_fieldsplit_type schur -pc_fieldsplit_off_diag_use_amat "
               "-fieldsplit_pressure_ksp_rtol 1e-5 -fieldsplit_pressure_pc_type jacobi")
+# Multigrid on meshes refined 3 times, as coarse as the bench mesh is fine, with Galerkin
+# coarse operators and point-block Jacobi in Chebyshev on both sides.
+GMG = "-dm_refine_hierarchy 3"
+GMG_C = "-pc_mg_galerkin pmat -mg_levels_pc_type pbjacobi"
 EXAMPLES = {
     "ex2": {
         "source": "src/ksp/ksp/tutorials/ex2.c",
@@ -163,7 +167,10 @@ EXAMPLES = {
                      "-ksp_type cg -pc_type gamg -ksp_rtol 1e-8"),
                     # p-multigrid (P2 only): P1, then smoothed aggregation.
                     ("cg+pmg", "-ksp_type cg -pc_type mg -ksp_rtol 1e-8",
-                     "-ksp_type cg -pc_type gamg -ksp_rtol 1e-8")],
+                     "-ksp_type cg -pc_type gamg -ksp_rtol 1e-8"),
+                    # Geometric multigrid on refined meshes against PCMG on DMPlex.
+                    ("cg+gmg", f"-ksp_type cg -pc_type mg -ksp_rtol 1e-8 {GMG}",
+                     f"-ksp_type cg -pc_type mg -ksp_rtol 1e-8 {GMG} {GMG_C}")],
         "grids": "petscspace_degree",
         "iterations": r"iterations (\d+)",
         # oxpetsc's BoomerAMG and smoothed aggregation against PCHYPRE.
@@ -187,7 +194,10 @@ EXAMPLES = {
                     ("elas+sa", "-sol_type elas_quad -ksp_type cg -pc_type sa -ksp_rtol 1e-8",
                      "-sol_type elas_quad -ksp_type cg -pc_type gamg -ksp_rtol 1e-8"),
                     ("elas+pmg", "-sol_type elas_quad -ksp_type cg -pc_type mg -ksp_rtol 1e-8",
-                     "-sol_type elas_quad -ksp_type cg -pc_type gamg -ksp_rtol 1e-8")],
+                     "-sol_type elas_quad -ksp_type cg -pc_type gamg -ksp_rtol 1e-8"),
+                    ("elas+gmg", f"-sol_type elas_quad -ksp_type cg -pc_type mg -ksp_rtol 1e-8 "
+                     f"{GMG}", f"-sol_type elas_quad -ksp_type cg -pc_type mg -ksp_rtol 1e-8 "
+                     f"{GMG} {GMG_C}")],
         "grids": "displacement_petscspace_degree",
         "iterations": r"iterations (\d+)",
         # PCHYPRE takes the components from the matrix's block size; oxpetsc from {dim}.
@@ -212,7 +222,11 @@ EXAMPLES = {
         "configs": [(f"{t}+sa", f"{EX62_SCHUR} -pc_fieldsplit_schur_factorization_type {t} "
                      "-fieldsplit_velocity_pc_type sa",
                      f"{EX62_SCHUR} -pc_fieldsplit_schur_factorization_type {t} "
-                     "-fieldsplit_velocity_pc_type gamg") for t in ["full", "lower"]],
+                     "-fieldsplit_velocity_pc_type gamg") for t in ["full", "lower"]]
+        + [("full+gmg", f"{EX62_SCHUR} -pc_fieldsplit_schur_factorization_type full "
+            "-fieldsplit_velocity_pc_type mg -dm_refine_hierarchy 2",
+            f"{EX62_SCHUR} -pc_fieldsplit_schur_factorization_type full "
+            "-fieldsplit_velocity_pc_type gamg -dm_refine 2")],
         "grids": "taylor-hood",
         "coarsen": 2,
         "iterations": r"iterations (\d+)",
@@ -265,11 +279,15 @@ MESHES = [m for m in ALL_MESHES
 
 def fe_grids(root, degree_option, opts, coarsen=1):
     """The meshes as grids, generated on first use and coarsened by `coarsen`; P2 has no lumped
-    mass, and p-multigrid needs P2. Without a degree option (finite volumes), the 2-D meshes
-    with walls; with "taylor-hood", P2-P1 or Q2-Q1."""
+    mass, and p-multigrid needs P2. Refined meshes start coarser by 2 per refinement. Without a
+    degree option (finite volumes), the 2-D meshes with walls; with "taylor-hood", P2-P1 or
+    Q2-Q1."""
     out = os.path.join(root, "target/petsc-bench/meshes")
     os.makedirs(out, exist_ok=True)
     grids = []
+    refine = re.search(r"-dm_refine_hierarchy (\d+)", opts)
+    if refine:
+        coarsen *= 2 ** int(refine.group(1))
     for name, geo, dim, scale in MESHES:
         scale = f"{float(scale) * coarsen:g}"
         path = os.path.join(out, f"{name}-{scale}.msh")
@@ -288,7 +306,8 @@ def fe_grids(root, degree_option, opts, coarsen=1):
             grids.append((f"{name} TH", f"-dm_plex_filename {path} "
                           "-vel_petscspace_degree 2 -pres_petscspace_degree 1", dim[1:]))
             continue
-        for k in [1] if "-explicit" in opts else [2] if "-pc_type mg" in opts else [1, 2]:
+        p2_only = "-pc_type mg" in opts and not refine
+        for k in [1] if "-explicit" in opts else [2] if p2_only else [1, 2]:
             grids.append((f"{name} {letter}{k}", f"-dm_plex_filename {path} -{degree_option} {k}",
                           dim[1:]))
     return grids

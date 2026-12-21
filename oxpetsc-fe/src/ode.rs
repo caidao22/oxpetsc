@@ -1700,8 +1700,7 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> Nonlin
     }
 
     fn hierarchy(&self) -> Option<Arc<dyn oxpetsc_ksp::mg::Hierarchy<T>>> {
-        crate::levels::DegreeLevels::<T>::new(self.ode.space)
-            .map(|h| Arc::new(h) as Arc<dyn oxpetsc_ksp::mg::Hierarchy<T>>)
+        crate::levels::hierarchy(self.ode.space)
     }
 
     fn residual(&self, x: &Vector<T>, f: &mut Vector<T>) -> Result<()> {

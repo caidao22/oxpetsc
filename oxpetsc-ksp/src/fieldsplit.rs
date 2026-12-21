@@ -1,7 +1,7 @@
 //! Field split preconditioners (PETSc's `PCFIELDSPLIT`): a solver for each field of the
 //! unknowns, combined additively, multiplicatively, or through a Schur complement.
 
-use crate::{Ksp, KspType, NullSpace, Pc, PcType};
+use crate::{Hierarchy, Ksp, KspType, NullSpace, Pc, PcType};
 use oxpetsc_core::{Options, Prefixed, Result, Scalar, ensure, log_event};
 use oxpetsc_mat::{CsrMat, Operator};
 use oxpetsc_vec::{Layout, Vector};
@@ -172,6 +172,7 @@ pub struct FieldSplit<T: Scalar> {
     prefix: String,
     splits: Option<Arc<[Split]>>,
     near_null: Option<Arc<NullSpace<T>>>,
+    hierarchy: Option<Arc<dyn Hierarchy<T>>>,
     tab_level: usize,
     error_if_not_converged: bool,
     state: Option<State<T>>,
@@ -213,25 +214,33 @@ struct Schur<T: Scalar> {
 }
 
 impl<T: Scalar> FieldSplit<T> {
-    /// A field split with the options of `options` under `prefix`.
-    pub(crate) fn new(config: Config, options: Options, prefix: &str) -> Self {
+    /// A field split with the options of `options` under `prefix`. The solvers of each field
+    /// take its levels of `hierarchy` ([`Hierarchy::field`]).
+    pub(crate) fn new(
+        config: Config,
+        options: Options,
+        prefix: &str,
+        hierarchy: Option<Arc<dyn Hierarchy<T>>>,
+    ) -> Self {
         FieldSplit {
             config,
             options,
             prefix: prefix.to_owned(),
             splits: None,
             near_null: None,
+            hierarchy,
             tab_level: 0,
             error_if_not_converged: false,
             state: None,
         }
     }
 
-    /// A solver with the options under `prefix` (after this one's), reading them after
-    /// `configure`.
+    /// A solver of the field `field` with the options under `prefix` (after this one's),
+    /// reading them after `configure`.
     fn ksp(
         &self,
         comm: &oxpetsc_core::Comm,
+        field: &str,
         prefix: &str,
         tab: usize,
         configure: impl FnOnce(&mut Ksp<T>),
@@ -242,6 +251,9 @@ impl<T: Scalar> FieldSplit<T> {
             .set_error_if_not_converged(self.error_if_not_converged);
         configure(&mut ksp);
         ksp.set_from_options(&self.options)?;
+        if let Some(h) = self.hierarchy.as_ref().and_then(|h| h.field(field)) {
+            ksp.set_hierarchy(h)?;
+        }
         Ok(ksp)
     }
 
@@ -288,7 +300,7 @@ impl<T: Scalar> FieldSplit<T> {
             } else {
                 KspType::Preonly
             };
-            let ksp = self.ksp(comm, &prefix, 1, |k| {
+            let ksp = self.ksp(comm, &s.name, &prefix, 1, |k| {
                 k.set_type(ty).set_null_space(null_space(f));
             })?;
             ksps.push(Arc::new(Mutex::new(ksp)));
@@ -298,7 +310,7 @@ impl<T: Scalar> FieldSplit<T> {
             let head: Ops<T> = Arc::new(Mutex::new(None));
             let inner_prefix = format!("fieldsplit_{pressure}_inner_");
             let inner = if self.has(&inner_prefix) {
-                let mut ksp = self.ksp(comm, &inner_prefix, 2, |k| {
+                let mut ksp = self.ksp(comm, velocity, &inner_prefix, 2, |k| {
                     k.set_error_if_not_converged(false);
                 })?;
                 // PETSc's PCKSP: the first field's solver, unless the options choose another.
@@ -314,19 +326,24 @@ impl<T: Scalar> FieldSplit<T> {
             };
             let upper_prefix = format!("fieldsplit_{pressure}_upper_");
             let upper = if self.has(&upper_prefix) {
-                Arc::new(Mutex::new(self.ksp(comm, &upper_prefix, 1, |_| {})?))
+                Arc::new(Mutex::new(self.ksp(
+                    comm,
+                    velocity,
+                    &upper_prefix,
+                    1,
+                    |_| {},
+                )?))
             } else {
                 ksps[0].clone()
             };
             let pre = self.config.pre;
-            let solver = self.ksp(comm, &format!("fieldsplit_{pressure}_"), 1, |k| {
+            let solver = self.ksp(comm, pressure, &format!("fieldsplit_{pressure}_"), 1, |k| {
                 k.set_null_space(null_space(1));
                 if pre == SchurPre::SelfOp {
                     k.set_default_pc_type(Some(PcType::None))
                         .expect("pc_type none needs no setup");
                 }
             })?;
-            let _ = velocity;
             let v = Vector::new(&layouts[0]);
             Some(Schur {
                 inner,

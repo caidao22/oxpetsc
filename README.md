@@ -20,8 +20,9 @@ configuration.
 > [!NOTE]
 > oxpetsc is young research software. It covers linear and nonlinear solvers and time
 > integrators with discrete adjoints on structured grids and on unstructured meshes
-> (simplices, quadrilaterals, hexahedra) with finite elements, with geometric multigrid,
-> p-multigrid, and smoothed aggregation; the API will change.
+> (simplices, quadrilaterals, hexahedra, refined in place) with finite elements and finite
+> volumes, with geometric multigrid, p-multigrid, smoothed aggregation, and field split; the
+> API will change.
 
 ## What you get over C PETSc
 
@@ -132,11 +133,15 @@ this figure from its logs.
   ex12 and ex17 (1, 2, and 4 processes), it sets up in 0.21 to 0.94 of GAMG's time and solves
   in 0.71 to 1.43 (above 1.15 only on 3-D P1 Poisson solves of 11 to 24 milliseconds). Against hypre's BoomerAMG it sets up in 0.27 to 0.82 and solves in 0.37
   to 1.93 (BoomerAMG takes fewer iterations on Poisson problems).
-- p-multigrid (`-pc_type mg` on P2 elements: P1 below, then smoothed aggregation) takes 12 to 14
-  iterations against GAMG's 20 to 24 on ex12 and ex17. It sets up in 0.07 to 0.44 of GAMG's
-  time and solves in 0.52 to 0.74; against hypre's BoomerAMG it sets up in 0.10 to 0.33 and
-  solves in 0.42 to 1.45. Whole runs take 0.19 to 0.46 of C's time, and 0.12 to 0.46 of
+- p-multigrid (`-pc_type mg` on P2 elements: P1 below, then smoothed aggregation) takes 9 to 14
+  iterations against GAMG's 20 to 24 on ex12 and ex17. It sets up in 0.06 to 0.44 of GAMG's
+  time and solves in 0.41 to 0.67; against hypre's BoomerAMG it sets up in 0.19 to 0.40 and
+  solves in 0.61 to 1.45. Whole runs take 0.17 to 0.45 of C's time, and 0.13 to 0.45 of
   GAMG's on Q2 quadrilaterals and hexahedra.
+- With geometric multigrid on refined Gmsh meshes (`-dm_refine_hierarchy 3`, against PCMG on
+  DMPlex), whole runs take 0.11 to 0.30 of C's time on ex12 and 0.15 to 0.29 on ex17, with
+  setup 0.04 to 0.22 and solves 0.10 to 0.84. ex62 with the Stokes velocity on multigrid
+  takes 0.34 to 0.64 of the time of C's with GAMG.
 - Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. Matrix products have no
   inodes, so elasticity solves take up to 1.12 times C's time. On the CPU, VecNorm and
   VecMDot are up to 1.3 times slower than OpenBLAS.
@@ -144,7 +149,8 @@ this figure from its logs.
 ## Tested against PETSc
 
 `make compare` runs PETSc's own tutorials beside their oxpetsc ports, on 1, 2, and 4 processes,
-and requires the same iteration counts and matching error or function norms.
+and requires the same iteration counts and matching error or function norms. With multigrid
+on refined meshes, oxpetsc may take fewer linear iterations than C.
 
 | Tutorial | Problem | Configurations | What matches |
 | --- | --- | ---: | --- |
@@ -155,9 +161,9 @@ and requires the same iteration counts and matching error or function norms.
 | [`ex20adj`](oxpetsc/examples/ex20adj.rs) | van der Pol, sensitivities | 29 | time steps, including adaptive RK and ARKIMEX; gradients for the initial state and `mu`, with every checkpoint schedule |
 | [`ex5adj`](oxpetsc/examples/ex5adj.rs) | Gray-Scott on a periodic 2-D grid | 63 | time steps, including adaptive DIRK and BDF and multigrid stage solves; the gradient for the initial state at every grid point |
 | [`ex9adj`](oxpetsc/examples/ex9adj.rs) | generator swing equation with a fault | 14 | an integral cost and its gradients for the initial state and a parameter |
-| [`ex12`](oxpetsc/examples/ex12.rs) | Poisson on unstructured meshes, P1, P2, Q1, and Q2 | 312 | Newton and linear steps; error and residual at the exact solution |
-| [`ex17`](oxpetsc/examples/ex17.rs) | linear elasticity on unstructured meshes | 240 | linear steps; error, residual, and Taylor test at the exact solution |
-| [`ex62`](oxpetsc/examples/ex62.rs) | Stokes with Taylor-Hood P2-P1 and Q2-Q1, field split | 215 | Newton and linear steps with additive, multiplicative, and Schur splits; each field's error and the residual at the exact solution |
+| [`ex12`](oxpetsc/examples/ex12.rs) | Poisson on unstructured meshes, P1, P2, Q1, and Q2 | 450 | Newton and linear steps, also with multigrid on refined meshes; error and residual at the exact solution |
+| [`ex17`](oxpetsc/examples/ex17.rs) | linear elasticity on unstructured meshes | 332 | linear steps, also with multigrid on refined meshes; error, residual, and Taylor test at the exact solution |
+| [`ex62`](oxpetsc/examples/ex62.rs) | Stokes with Taylor-Hood P2-P1 and Q2-Q1, field split | 255 | Newton and linear steps with additive, multiplicative, and Schur splits, and the velocity by multigrid on refined meshes; each field's error and the residual at the exact solution |
 | [`ex45`](oxpetsc/examples/ex45.rs) | heat equation on unstructured meshes | 344 | time steps with implicit and explicit methods, lumped and consistent mass; errors at each step |
 | [`ex11`](oxpetsc/examples/ex11.rs) | finite volumes: advection and shallow water | 192 | SSP time steps with upwind and limited least-squares reconstruction; the range and integral of each functional at every step |
 | [`ex29`](oxpetsc/examples/ex29.rs) | variable-coefficient Poisson, geometric multigrid | 252 | iterations; residual histories to 12 digits, V- and W-cycles, Chebyshev and Gauss-Seidel, Galerkin and rediscretized coarse operators, Neumann conditions with a null space |

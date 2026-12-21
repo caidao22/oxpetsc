@@ -250,6 +250,14 @@ pub trait Hierarchy<T: Scalar>: Send + Sync {
         let _ = levels;
         Ok(None)
     }
+
+    /// The levels of the field `name` of a field split ([`Split::name`](crate::Split::name)),
+    /// with the field's unknowns on each level, or `None` (the default). A field split gives
+    /// them to the field's solvers.
+    fn field(&self, name: &str) -> Option<Arc<dyn Hierarchy<T>>> {
+        let _ = name;
+        None
+    }
 }
 
 /// Where the interpolations come from.
@@ -667,6 +675,7 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                     self.near_null.as_deref(),
                     max,
                     config.point_blocks,
+                    false,
                 )?;
                 let mut t = Vec::with_capacity(built.interpolations.len());
                 for (p, r) in built.interpolations {
@@ -839,6 +848,7 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                     near.as_deref(),
                     room.saturating_add(1),
                     config.point_blocks,
+                    true,
                 )?;
                 let transfers = built
                     .interpolations

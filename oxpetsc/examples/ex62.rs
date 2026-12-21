@@ -234,6 +234,7 @@ fn main() -> Result<()> {
         bail!(Options, "give a mesh with -dm_plex_filename");
     }
     let mesh = Mesh::read_gmsh(env.world(), &file)?.distribute()?;
+    let mesh = mesh.refine_from_options(env.options())?;
     match mesh.dim() {
         2 => run::<3, 2>(&env, &mesh, &model, checks)?,
         3 => run::<4, 3>(&env, &mesh, &model, checks)?,

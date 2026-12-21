@@ -3,7 +3,7 @@
 //! Each level groups the rows of a node (consecutive rows with the same columns, such as the
 //! components of a grid point), measures the strength of the coupling between nodes, and
 //! aggregates nodes around roots chosen by a distance-2 maximal independent set (distance 4 on
-//! the finest level of wide stencils). Root
+//! the problem's finest level of wide stencils, not below a multigrid hierarchy). Root
 //! priorities are a hash of the global node number, so the aggregates do not depend on the
 //! number of processes. The tentative interpolation fits the near-null space on each
 //! aggregate; one Jacobi step smooths it. Nothing needs tuning: the strength threshold falls
@@ -63,7 +63,8 @@ struct Nodes<T> {
 
 /// Builds the levels for `a`, at most `max_levels` with the finest. The near-null space is
 /// the null space's basis followed by the near-null vectors, or the constants without them.
-/// Collective.
+/// `below` says `a` is the coarsest level of a hierarchy, which aggregates at distance 2 even
+/// with a wide stencil. Collective.
 #[track_caller]
 pub(crate) fn build<T: Scalar>(
     a: &CsrMat<T>,
@@ -71,6 +72,7 @@ pub(crate) fn build<T: Scalar>(
     near: Option<&NullSpace<T>>,
     max_levels: usize,
     blocks: bool,
+    below: bool,
 ) -> Result<Levels<T>> {
     let _e = log_event!("PCSetUp_SA");
     let (basis, m) = basis(a.rows(), null, near)?;
@@ -89,17 +91,18 @@ pub(crate) fn build<T: Scalar>(
             .last()
             .map_or(a, |(_, rap): &(Product<T>, Product<T>)| &**rap.matrix());
         let nfine = al.rows().global_size();
+        let wide = !below && ps.is_empty();
         if ps.len() + 1 >= max_levels || nfine <= COARSE_ROWS {
             break;
         }
         #[cfg(feature = "cuda")]
         let level = if cuda::applies(al, k) {
-            cuda::coarsen(al, &nodes, k, ps.len(), blocks)?
+            cuda::coarsen(al, &nodes, k, ps.len(), wide, blocks)?
         } else {
-            coarsen(al, &nodes, k, ps.len(), blocks)?
+            coarsen(al, &nodes, k, ps.len(), wide, blocks)?
         };
         #[cfg(not(feature = "cuda"))]
-        let level = coarsen(al, &nodes, k, ps.len(), blocks)?;
+        let level = coarsen(al, &nodes, k, ps.len(), wide, blocks)?;
         let Some((p, coarse, e)) = level else {
             break;
         };
@@ -209,13 +212,15 @@ struct Graph {
 }
 
 /// Coarsens one level: returns the smoothed interpolation, the coarse nodes and near-null
-/// space, and the eigenvalue estimate; `None` if no node has a neighbor. Collective.
+/// space, and the eigenvalue estimate; `None` if no node has a neighbor. A wide stencil
+/// aggregates at distance 4 if `wide`. Collective.
 #[allow(clippy::type_complexity)]
 fn coarsen<T: Scalar>(
     a: &CsrMat<T>,
     nodes: &Nodes<T>,
     k: usize,
     level: usize,
+    wide: bool,
     blocks: bool,
 ) -> Result<Option<(CsrMat<T>, Nodes<T>, f64)>> {
     let comm = a.comm();
@@ -230,7 +235,7 @@ fn coarsen<T: Scalar>(
     // Wide stencils aggregate the finest level at distance 4, which keeps its coarse operator
     // from filling in.
     let mut radius = 1;
-    if level == 0 {
+    if wide {
         let edges = comm.all_reduce(graph.nbr.len() as u64, ReduceOp::Sum)?;
         let total = comm.all_reduce(nl as u64, ReduceOp::Sum)?;
         if edges as f64 > WIDE_STENCIL * total as f64 {

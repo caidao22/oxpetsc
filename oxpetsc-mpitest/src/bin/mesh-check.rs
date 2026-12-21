@@ -3,7 +3,8 @@
 //! gets the dimension and the groups. Then checks distribution: each cell and vertex has one
 //! owner, ghost cells touch owned vertices, and ghost vertices match their owners'. With face
 //! rings, ghost cells have their owners' numbers and no process cut is within two faces of an
-//! owned cell. Run it with any number of processes.
+//! owned cell. Refining the distributed mesh twice gives the counts of refining the whole one,
+//! with the same checks. Run it with any number of processes.
 
 use oxpetsc::{CellType, Env, ErrorKind, Layout, Mesh, ReduceOp, Result, Sf};
 
@@ -15,20 +16,8 @@ fn check_face_rings(whole: Mesh) -> Result<()> {
     let owned = mesh.num_owned_cells();
     assert_eq!(world.all_reduce(owned as u64, ReduceOp::Sum)?, ncells);
     assert_eq!(mesh.cell_layout().global_size() as u64, ncells);
-    // Ghost cells' first vertex coordinates come from their owners.
+    check_ghost_cells(&mesh)?;
     let d = mesh.dim();
-    let first = |c: usize| mesh.vertex(mesh.cell(c)[0] as usize).to_vec();
-    let mine: Vec<f64> = (0..owned).flat_map(first).collect();
-    let roots = Layout::from_local(&world, owned * d)?;
-    let ghosts: Vec<i64> = mesh
-        .ghost_cells()
-        .iter()
-        .flat_map(|&g| (0..d as i64).map(move |k| g * d as i64 + k))
-        .collect();
-    let mut got = vec![0.0; ghosts.len()];
-    Sf::from_global_indices(&roots, &ghosts)?.bcast(&mine, &mut got)?;
-    let want: Vec<f64> = (owned..mesh.num_cells()).flat_map(first).collect();
-    assert_eq!(got, want);
     // The faces of owned cells and their neighbors with one cell lie on the unit box's sides.
     let faces = mesh.faces();
     let on_side = |f: usize| {
@@ -57,12 +46,29 @@ fn check_face_rings(whole: Mesh) -> Result<()> {
     Ok(())
 }
 
-/// Checks the distributed copy of `whole`.
-fn check_distribution(whole: Mesh, facets: &str) -> Result<()> {
-    let world = whole.comm().clone();
+/// Checks that ghost cells' first vertices have their owners' coordinates.
+fn check_ghost_cells(mesh: &Mesh) -> Result<()> {
+    let world = mesh.comm();
+    let (d, owned) = (mesh.dim(), mesh.num_owned_cells());
+    let first = |c: usize| mesh.vertex(mesh.cell(c)[0] as usize).to_vec();
+    let mine: Vec<f64> = (0..owned).flat_map(first).collect();
+    let roots = Layout::from_local(world, owned * d)?;
+    let ghosts: Vec<i64> = mesh
+        .ghost_cells()
+        .iter()
+        .flat_map(|&g| (0..d as i64).map(move |k| g * d as i64 + k))
+        .collect();
+    let mut got = vec![0.0; ghosts.len()];
+    Sf::from_global_indices(&roots, &ghosts)?.bcast(&mine, &mut got)?;
+    let want: Vec<f64> = (owned..mesh.num_cells()).flat_map(first).collect();
+    assert_eq!(got, want);
+    Ok(())
+}
+
+/// Checks a distributed mesh against the counts of the whole one.
+fn check_parts(mesh: &Mesh, ncells: u64, nvert: u64, facets: &str) -> Result<()> {
+    let world = mesh.comm();
     let sum = |n: usize| world.all_reduce(n as u64, ReduceOp::Sum);
-    let (ncells, nvert) = (sum(whole.num_cells())?, sum(whole.num_vertices())?);
-    let mesh = whole.distribute()?;
     assert_eq!(sum(mesh.num_owned_cells())?, ncells);
     assert_eq!(sum(mesh.num_owned_vertices())?, nvert);
     assert_eq!(mesh.vertex_layout().global_size() as u64, nvert);
@@ -76,7 +82,7 @@ fn check_distribution(whole: Mesh, facets: &str) -> Result<()> {
     assert!((world.all_reduce(measure, ReduceOp::Sum)? - 1.0).abs() < 1e-13);
     // Ghost coordinates come from their owners.
     let d = mesh.dim();
-    let roots = Layout::from_local(&world, owned_v * d)?;
+    let roots = Layout::from_local(world, owned_v * d)?;
     let ghosts: Vec<i64> = (owned_v..mesh.num_vertices())
         .flat_map(|v| (0..d as i64).map(move |k| (v, k)))
         .map(|(v, k)| mesh.global_vertex(v) * d as i64 + k)
@@ -85,6 +91,7 @@ fn check_distribution(whole: Mesh, facets: &str) -> Result<()> {
     let sf = Sf::from_global_indices(&roots, &ghosts)?;
     sf.bcast(&mesh.coordinates()[..owned_v * d], &mut got)?;
     assert_eq!(got, mesh.coordinates()[owned_v * d..]);
+    check_ghost_cells(mesh)?;
     // A facet is counted by the owner of its vertex with the lowest global number.
     let group = mesh.group(facets).expect("the group exists");
     let length: f64 = group
@@ -96,9 +103,38 @@ fn check_distribution(whole: Mesh, facets: &str) -> Result<()> {
         .map(|s| mesh.entity_measure(s))
         .sum();
     assert!((world.all_reduce(length, ReduceOp::Sum)? - 1.0).abs() < 1e-13);
+    Ok(())
+}
+
+/// Checks the distributed copy of `whole`, and its refinements.
+fn check_distribution(whole: Mesh, facets: &str) -> Result<()> {
+    let world = whole.comm().clone();
+    let sum = |n: usize| world.all_reduce(n as u64, ReduceOp::Sum);
+    let counts =
+        |m: &Mesh| -> Result<(u64, u64)> { Ok((sum(m.num_cells())?, sum(m.num_vertices())?)) };
+    let once = whole.clone().refine()?;
+    let twice = once.clone().refine()?;
+    let expected = [counts(&whole)?, counts(&once)?, counts(&twice)?];
+    let mesh = whole.distribute()?;
+    check_parts(&mesh, expected[0].0, expected[0].1, facets)?;
     if world.size() > 1 {
-        let again = mesh.distribute().unwrap_err();
+        let again = mesh.clone().distribute().unwrap_err();
         assert_eq!(again.kind(), ErrorKind::Unsupported);
+    }
+    let fine = mesh.refine()?.refine()?;
+    assert_eq!(fine.levels(), 3);
+    for (level, &(ncells, nvert)) in expected.iter().enumerate().rev() {
+        let mut m = &fine;
+        for _ in level..2 {
+            m = m.coarser().expect("the coarser mesh is kept");
+        }
+        check_parts(m, ncells, nvert, facets)?;
+        // Owned cells lie in owned coarse cells.
+        if let Some(coarse) = m.coarser() {
+            for c in 0..m.num_owned_cells() {
+                assert!(m.parent(c).expect("refined").0 < coarse.num_owned_cells());
+            }
+        }
     }
     Ok(())
 }

@@ -78,12 +78,18 @@ Changes that users see. oxpetsc has not had a release yet.
   included; a hierarchy that has fewer (`Hierarchy::max_levels`) leaves the rest to
   aggregation. `Mg::level_rows` gives
   the sizes of the levels built.
+- Geometric multigrid on refined meshes: with `-pc_type mg`, a finite element space on a mesh
+  that keeps its coarser meshes (`-dm_refine_hierarchy`) gets a level per mesh with the same
+  degree and fields, Galerkin coarse operators, and smoothed aggregation below the coarsest.
+  Field split gives each field's solvers that field's levels (`Hierarchy::field`), as for
+  `-fieldsplit_velocity_pc_type mg` on Stokes.
 - `Sf::bcast_blocks` and `Sf::reduce_blocks` move several values per root and combine leaves
   into roots.
 - Point-block smoothing by default (`-mg_point_blocks`): multigrid's Jacobi and Gauss-Seidel
   invert node blocks (`CsrMat::nodes`, `NodeBlocks`, `GaussSeidel::with_node_blocks`). Smoothed
   aggregation smooths its interpolation with the same blocks, and aggregates the finest level
-  at distance 4 when its stencil is wide (3-D, higher order).
+  at distance 4 when its stencil is wide (3-D, higher order), but not below a multigrid
+  hierarchy.
 - `Product` keeps a sparse product with what depends on its factors' patterns; `update`
   recomputes only the values while the patterns stay. Multigrid's Galerkin operators use it,
   so setups after the first (each Newton step) skip forming the coarse patterns.
@@ -126,6 +132,14 @@ Changes that users see. oxpetsc has not had a release yet.
   (`-fv_limiter`), with Jacobians and adjoints by AD. `Mesh::faces` and
   `Mesh::distribute_faces` give the faces and two rings of ghost cells. `examples/ex11.rs`
   ports TS ex11 (advection and shallow water); an annulus mesh is in `oxpetsc-dm/meshes`.
+- `Mesh::refine` refines a distributed mesh in place (triangles and tetrahedra into 4 and 8,
+  quadrilaterals and hexahedra at their centers), with its groups, and keeps the coarser mesh
+  (`Mesh::coarser`, `Mesh::parent`). `-dm_refine` and `-dm_refine_hierarchy`
+  (`Mesh::refine_from_options`) refine ex12, ex17, ex45, and ex62; unlike C's, the two
+  counts add up.
+- Shared vertices, and the nodes of shared edges, faces, and cells, go to one of their
+  possible owners by a hash of their global vertex numbers (`Mesh::entity_owner`), not to the
+  lowest process, so rows stay balanced after refinement.
 
 ### Nonlinear solvers (M2)
 

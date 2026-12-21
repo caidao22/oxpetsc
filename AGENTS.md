@@ -45,7 +45,7 @@ published.
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (261), ex14 (90), ex78 (30), ex12 (312), ex17 (240), ex62 (215), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
+make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (261), ex14 (90), ex78 (30), ex12 (450), ex17 (332), ex62 (255), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (108), ex29 (207), and ex19 (126) on the GPU against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
@@ -162,7 +162,7 @@ selects the launcher.
 - Smoothed aggregation is done (`-pc_type sa`, decision 17): no settings to tune, near-null
   spaces from the problem (rigid-body modes in FE, component constants in `GridResidual`),
   coarse levels on fewer processes, the same hierarchy on any process count for a fixed
-  numbering, distance-4 aggregation on wide finest stencils. Against GAMG on 1, 2, and 4
+  numbering, distance-4 aggregation on wide finest stencils (not below a hierarchy). Against GAMG on 1, 2, and 4
   processes: setup 0.21 to 0.94 of its time, solves 0.71 to 1.43; against BoomerAMG, setup
   0.27 to 0.82, solves 0.37 to 1.93 (BoomerAMG takes fewer iterations on Poisson). Our
   BoomerAMG takes 0.96 to 1.12 of PCHYPRE's time on ex12 and ex17. Galerkin products are kept
@@ -170,16 +170,16 @@ selects the launcher.
 - p-multigrid is done (decision 21): with `-pc_type mg`, P2 problems (SNES and FE stage solves
   in TS) coarsen to P1 (`DegreeLevels` in oxpetsc-fe), then smoothed aggregation continues
   below any hierarchy whose coarsest level has more than 1000 rows (`-mg_aggregate_coarse`),
-  up to the total that `-mg_levels` gives. On ex12 and ex17 P2: 12 to 14 iterations against
-  GAMG's 20 to 24; setup 0.07 to 0.43 of GAMG's time, solves 0.52 to 0.74, totals 0.19 to
-  0.46; against PCHYPRE, setup 0.10 to 0.33, solves 0.42 to 1.45 (1.05 to 1.45 on ex12's
-  square only).
+  up to the total that `-mg_levels` gives, at distance 2. On ex12 and ex17 P2: 9 to 14
+  iterations against GAMG's 20 to 24; setup 0.06 to 0.44 of GAMG's time, solves 0.41 to 0.67,
+  totals 0.17 to 0.45; against PCHYPRE, setup 0.19 to 0.40, solves 0.61 to 1.45 (above 1 on
+  the squares only).
 - Quadrilaterals and hexahedra are done (design section 16, choices 16 to 18): Q1 and Q2 with
   Gauss tensor rules, geometry recomputed at each quadrature point, one cell type per mesh,
   Gmsh test meshes `square-quad` and `cube-hex`. ex12, ex17, and ex45 match C PETSc in 312,
   240, and 344 configurations (ex17's CG runs leave quadrilaterals out: C's own norms differ
   between process counts there). On them, residuals take 0.08 to 0.30 of C's time, AD
-  Jacobians 0.19 to 0.69, Jacobi solves 0.71 to 1.14; p-multigrid totals 0.12 to 0.46 of
+  Jacobians 0.19 to 0.69, Jacobi solves 0.71 to 1.14; p-multigrid totals 0.13 to 0.45 of
   GAMG's. `-mg_levels` caps the levels, aggregation's included (`Hierarchy::max_levels`).
 - Finite volumes are done (decision 22; section 16, choices 19 and 20): `oxpetsc-fv` with
   `FvModel` (fluxes and boundary states over the scalar, `rusanov`, `hll`), `FvOde` for TS
@@ -194,3 +194,10 @@ selects the launcher.
   `FeModel::eval_preconditioner` by AD). ex62 (Stokes) matches C PETSc in 215 configurations
   on 1, 2, and 4 processes. With Schur splits and smoothed aggregation on the velocity
   against GAMG, whole runs take 0.59 to 0.93 of C's time, KSPSolve 0.66 to 1.05.
+- Refinement and multigrid on its levels are done (decision 24; section 16, choice 22):
+  `Mesh::refine` in place on distributed Gmsh meshes (vertex ghosts only), `-dm_refine` and
+  `-dm_refine_hierarchy` (which add up, unlike C's), `-pc_type mg` with Galerkin coarse
+  operators, `Hierarchy::field` for field splits. ex12, ex17, and ex62 match PCMG on refined
+  DMPlex meshes in 138, 92, and 40 more configurations; compares on refined meshes accept
+  fewer linear iterations than C's. Whole runs take 0.11 to 0.30 of PCMG's time (ex12), 0.15
+  to 0.29 (ex17), and 0.34 to 0.64 of GAMG's with the Stokes velocity on multigrid (ex62).

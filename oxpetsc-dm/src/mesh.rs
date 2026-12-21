@@ -237,6 +237,9 @@ pub struct Mesh {
     // Owned vertices are numbered vertices.start() + v; ghost vertices have these numbers.
     pub(crate) vertices: Arc<Layout>,
     pub(crate) ghost_vertices: Vec<GlobalIndex>,
+    // The mesh this one was refined from, and each cell's parent times the children plus child.
+    pub(crate) coarse: Option<Arc<Mesh>>,
+    pub(crate) parents: Vec<usize>,
 }
 
 /// The signed volume of a simplex times `dim!`, from its vertex coordinates.
@@ -423,6 +426,8 @@ impl Mesh {
             groups,
             vertices: Layout::from_local(comm, nvert)?,
             ghost_vertices: Vec::new(),
+            coarse: None,
+            parents: Vec::new(),
         })
     }
 
@@ -574,6 +579,23 @@ impl Mesh {
                 .owner(self.ghost_vertices[v - self.vertices.local_size()])
                 .expect("ghost vertices are in the layout")
         }
+    }
+
+    /// The process that owns an entity with local vertices `verts` (an edge, face, or cell
+    /// interior): the owner of one of them, picked by a hash of their global numbers, the same on
+    /// every process. Shared entities spread evenly over the processes of their vertices, and
+    /// the owner has every cell around the entity.
+    pub fn entity_owner(&self, verts: &[LocalIndex]) -> usize {
+        if let [v] = verts[..] {
+            return self.vertex_owner(v as usize);
+        }
+        let mut k: Vec<(GlobalIndex, LocalIndex)> = verts
+            .iter()
+            .map(|&v| (self.global_vertex(v as usize), v))
+            .collect();
+        k.sort_unstable();
+        let numbers: Vec<GlobalIndex> = k.iter().map(|p| p.0).collect();
+        self.vertex_owner(k[crate::distribute::pick_owner(&numbers, k.len())].1 as usize)
     }
 
     /// The vertices of cell `c`.

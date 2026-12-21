@@ -5,6 +5,20 @@ use crate::mesh::{Group, Mesh};
 use oxpetsc_core::{GlobalIndex, LocalIndex, ReduceOp, Result, ensure, log_event};
 use oxpetsc_vec::Layout;
 
+/// Picks one of `n` candidates for a shared entity from its global vertex numbers, the same on
+/// every process; spreads shared entities evenly over their candidate owners.
+pub(crate) fn pick_owner(key: &[GlobalIndex], n: usize) -> usize {
+    let mut h = 0x9e37_79b9_7f4a_7c15_u64;
+    for &k in key {
+        // splitmix64 step
+        h = (h ^ k as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+    }
+    (h % n as u64) as usize
+}
+
 /// The Hilbert curve index of a point with `N` coordinates of `bits` bits each (Skilling's
 /// transpose algorithm, AIP Conf. Proc. 707, 2004).
 pub(crate) fn hilbert_index<const N: usize>(mut x: [u32; N], bits: u32) -> u64 {
@@ -237,8 +251,8 @@ impl Mesh {
     /// with its ghost cells. Collective.
     ///
     /// Cells are ordered along a Hilbert curve through their centers and cut into pieces whose
-    /// sizes differ by at most one. A vertex belongs to the lowest process among the cells that
-    /// contain it, and each process also gets the other cells that touch its vertices, so it can
+    /// sizes differ by at most one. A vertex belongs to one of the processes of the cells that
+    /// contain it, picked by a hash of its number so that shared vertices spread evenly, and each process also gets the other cells that touch its vertices, so it can
     /// compute complete rows for what it owns. Groups keep the members each process has. On one
     /// process the mesh is returned unchanged.
     ///
@@ -256,7 +270,7 @@ impl Mesh {
     /// faces of its cells, their neighbors, and so on. Finite volumes take 2 rings, so that each
     /// process can reconstruct gradients on both sides of its cells' faces. Collective.
     ///
-    /// Vertices belong to the lowest process among their cells as in [`Mesh::distribute`], but
+    /// Vertices belong to a process among their cells as in [`Mesh::distribute`], but
     /// a process need not have all the cells of the vertices it owns.
     ///
     /// # Errors
@@ -310,11 +324,16 @@ impl Mesh {
             // Owners, then numbers by owner in mesh order; vertices no cell uses are dropped.
             let owner: Vec<u32> = (0..nvert)
                 .map(|v| {
-                    vcells[vptr[v]..vptr[v + 1]]
+                    let mut parts: Vec<u32> = vcells[vptr[v]..vptr[v + 1]]
                         .iter()
                         .map(|&c| part[c])
-                        .min()
-                        .unwrap_or(u32::MAX)
+                        .collect();
+                    parts.sort_unstable();
+                    parts.dedup();
+                    match parts.len() {
+                        0 => u32::MAX,
+                        n => parts[pick_owner(&[v as GlobalIndex], n)],
+                    }
                 })
                 .collect();
             let mut start = vec![0 as GlobalIndex; size + 1];
@@ -424,6 +443,8 @@ impl Mesh {
             ghost_cells,
             vertices,
             ghost_vertices: numbers[owned_verts..].to_vec(),
+            coarse: None,
+            parents: Vec::new(),
         })
     }
 }

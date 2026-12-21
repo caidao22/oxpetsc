@@ -260,6 +260,7 @@ fn main() -> Result<()> {
         bail!(Options, "give a mesh with -dm_plex_filename");
     }
     let mesh = Mesh::read_gmsh(env.world(), &file)?.distribute()?;
+    let mesh = mesh.refine_from_options(env.options())?;
     match mesh.dim() {
         2 => run::<2>(&env, &mesh, degree, &model, checks)?,
         3 if sol != Solution::AxialDisp => run::<3>(&env, &mesh, degree, &model, checks)?,

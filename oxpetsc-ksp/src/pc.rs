@@ -274,7 +274,10 @@ impl PcConfig {
             PcType::FieldSplit => {
                 let (config, options, prefix) = self.split.clone().unwrap_or_default();
                 return Ok(Built::Other(Box::new(crate::FieldSplit::new(
-                    config, options, &prefix,
+                    config,
+                    options,
+                    &prefix,
+                    hierarchy.cloned(),
                 ))));
             }
             #[cfg(feature = "hypre")]

@@ -194,7 +194,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
 | M3 | time integrators with discrete adjoints (decision 10); models for SNES and TS (decision 11) | `ex20adj`, then `ex5adj`, match C PETSc's gradients |
 | M4 | sparse direct solvers through faer (done); unstructured simplicial meshes from Gmsh, P1 and P2 Lagrange, models at quadrature points (decision 12) | `-pc_type lu` and `cholesky` match C PETSc; SNES ex12, ex17, and TS ex45 match C PETSc on DMPlex |
-| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid (done, decision 21), null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals and hexahedra (done, section 16, choices 16 to 18), finite volumes (done, decision 22), and field split with mixed spaces (done, decision 23) | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); ex12, ex17, and ex45 match on quadrilaterals and hexahedra (done); TS ex11 matches on Gmsh meshes (done); SNES ex62 (Stokes) matches (done); the rest to be planned |
+| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid (done, decision 21), null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals and hexahedra (done, section 16, choices 16 to 18), finite volumes (done, decision 22), field split with mixed spaces (done, decision 23), and uniform refinement of Gmsh meshes with geometric multigrid on its levels (done, decision 24) | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); ex12, ex17, and ex45 match on quadrilaterals and hexahedra (done); TS ex11 matches on Gmsh meshes (done); SNES ex62 (Stokes) matches (done); ex12, ex17, and ex62 match PCMG on refined DMPlex meshes (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
 | G3 | step 3 of section 15: multigrid in CUDA memory (decision 19), GPU-aware MPI, residuals, AD Jacobians and products on the device (decision 20; done); assembly on the device (done); fused smoother steps (done; CUDA Graphs not done) | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device (done) |
@@ -455,11 +455,12 @@ G1 and G2 come before M3.
   DMPlex's (CG with Jacobi, LU); long CG runs drift apart by roundoff after about 60 iterations.
 - Step 3 of the unstructured meshes: `Mesh::distribute` orders the cells of a mesh held by
   process 0 along a Hilbert curve through their centers (Skilling's algorithm, 31 bits per axis
-  in 2-D and 21 in 3-D) and cuts the curve into equal pieces. A vertex belongs to the lowest
-  process among its cells; the owners' vertices are numbered contiguously. Each process gets its
+  in 2-D and 21 in 3-D) and cuts the curve into equal pieces. A vertex belongs to one of the
+  processes of its cells, picked by a hash of its number; the owners' vertices are numbered contiguously. Each process gets its
   cells, then ghost cells, the other cells that touch a vertex it owns, so it has every cell
   around what it owns (choice 10). A space gives each node the owner of its vertex, or for an
-  edge, of its vertex with the lower global number; the owner decides constraints, and other
+  edge, face, or cell, of one of its vertices, picked by a hash of their global numbers (the
+  lowest process or number gave the lower processes more rows); the owner decides constraints, and other
   processes ask it for the global number or the constraint of each node they hold. `FeResidual`
   exchanges ghost values once through a star forest, then computes its owned rows from all its
   cells: no reverse sum, and Jacobian rows built locally in both blocks. The coloring for
@@ -598,7 +599,8 @@ G1 and G2 come before M3.
 - Smoothed aggregation (decision 17, `-pc_type sa`). Nodes are runs of rows with the same
   columns; strength is `|A_IJ| / sqrt(|A_II| |A_JJ|)` on node blocks, symmetrized. Roots form a
   distance-2 maximal independent set by a hash of the global node number (distance 4 on a
-  finest level whose nodes average more than 8 neighbors: 3-D or higher order), each takes its
+  problem's finest level whose nodes average more than 8 neighbors: 3-D or higher order; not
+  below a multigrid hierarchy), each takes its
   strong neighbors, and the rest join their strongest aggregated neighbor round by round
   (strengths within 1e-8 tie, so roundoff from summation order does not move nodes); nodes
   with only weak couplings join last, so only uncoupled rows stay out. The near-null space (the null space's vectors first,
@@ -633,14 +635,15 @@ G1 and G2 come before M3.
   one (ex19, ex17), and SA's second setup on ex17's P2 cube 8.6 seconds instead of 17.6.
 - p-multigrid (decision 21, `-pc_type mg` on P2): P2, then P1, then smoothed aggregation from
   the Galerkin P1 operator, 4 to 5 levels with operator complexity 1.06 to 1.21. On ex12 and
-  ex17 P2 (`scripts/bench.py ex12|ex17`, `CONFIGS=cg+pmg|elas+pmg`, `arch-leapfrog-cuda-opt`,
-  CG to 1e-8, 1, 2, and 4 processes) it takes 12 to 14 iterations against GAMG's 20 to 24;
-  setup takes 0.07 to 0.43 of GAMG's time, solves 0.52 to 0.74, and whole runs 0.19 to 0.46.
-  Against our SA on the same problems, setup takes 0.27 to 0.54 and solves 0.66 to 0.81.
-  Against PCHYPRE (`HYPRE=1`, `pmg/amg`), BoomerAMG takes 8 to 14 iterations against 12 to 14;
-  setup takes 0.10 to 0.33 of C's time; solves 0.42 to 0.80, except ex12's square, where
-  BoomerAMG's 8 iterations make p-multigrid 1.05 to 1.45; whole runs 0.16 to 0.36. The solution
-  matches the default solver's on 1 to 4 processes (fe-check). In TS stage solves, ex45's P2
+  ex17 P2 (`scripts/bench.py ex12|ex17`, `CONFIGS=cg+pmg|elas+pmg`, `arch-leapfrog-double-opt`
+  on one process, `arch-leapfrog-cuda-opt` on 2 and 4, CG to 1e-8) it takes 9 to 14
+  iterations against GAMG's 20 to 24; setup takes 0.06 to 0.44 of GAMG's time, solves 0.41 to
+  0.67, and whole runs 0.17 to 0.45 (before aggregation below a hierarchy kept to distance 2:
+  12 to 14 iterations, solves 0.52 to 0.74).
+  Against our SA on the same problems, setup takes 0.30 to 0.54 and solves 0.55 to 0.75.
+  Against PCHYPRE (`HYPRE=1`, `pmg/amg`), BoomerAMG takes 8 to 14 iterations against 9 to 13;
+  setup takes 0.19 to 0.40 of C's time and solves 0.61 to 1.45, above 1 only on the squares,
+  where BoomerAMG takes 8 to 10 iterations; whole runs 0.22 to 0.46. The solution matches the default solver's on 1 to 4 processes (fe-check). In TS stage solves, ex45's P2
   heat equation takes 10 CG iterations per step instead of 1205 with Jacobi.
 - Quadrilaterals and hexahedra (section 16, choices 16 to 18): Gmsh's types 3 and 5, with
   vertices in Gmsh's order; full tensor Q1 and Q2 spaces, Gauss rules of degree + 1 points per
@@ -659,8 +662,8 @@ G1 and G2 come before M3.
   `arch-leapfrog-cuda-opt`, 183,000 Q1 rows on the square and 32,000 on the cube, 1, 2, and 4
   processes). Residuals take 0.08 to 0.30 of C's time and AD Jacobians 0.19 to 0.69; CG with
   Jacobi solves take 0.71 to 1.14, explicit heat steps 0.35 to 0.43. p-multigrid against GAMG
-  takes 12 to 18 iterations against 22 to 37; whole runs take 0.12 to 0.46 of C's time, setup
-  0.03 to 0.39 (GAMG sets up hexahedral Q2 in 6 to 22 seconds), and solves 0.39 to 0.62.
+  takes 12 to 18 iterations against 22 to 37; whole runs take 0.13 to 0.45 of C's time, setup
+  0.04 to 0.39 (GAMG sets up hexahedral Q2 in 6 to 22 seconds), and solves 0.41 to 0.62.
   Smoothed aggregation against GAMG: whole runs 0.18 to 0.66, setup 0.08 to 1.21, solves 0.48
   to 1.53 (1.24 and 1.53 only on hexahedral Q1 solves of 20 to 24 milliseconds). Newton took
   a second step on either side by roundoff, since one solve to `-ksp_rtol 1e-8` leaves the
@@ -703,6 +706,29 @@ G1 and G2 come before M3.
   only on the triangle square), PCSetUp 0.59 to 1.10. Each split takes the near-null space
   restricted to its field; without the velocity component constants, aggregation took 27 to
   43 iterations per velocity solve against GAMG's 12 to 14 (now 11 to 13).
+- Refinement and multigrid on its levels (decision 24): `-dm_refine` and `-dm_refine_hierarchy`
+  refine the distributed Gmsh mesh in place, and `-pc_type mg` takes the refined levels with
+  Galerkin coarse operators, the field's levels in a field split. ex12, ex17, and ex62 match
+  PCMG on refined DMPlex meshes in 138, 92, and 40 more configurations (450, 332, and 255) on 1,
+  2, and 4 processes. The compare lets ours take fewer linear iterations than C (11 ex17 P2
+  cases, where Chebyshev's noise differs) and stops ours at the coarsest mesh as PCMG does
+  (`-mg_aggregate_coarse false`). C's nested interpolation fails on the refined P1 tetrahedral
+  cube on 4 processes, and C's velocity multigrid in ex62 fails, so ex62's C side uses GAMG.
+- Timing (`CONFIGS=cg+gmg|elas+gmg|full+gmg scripts/bench.py ex12|ex17|ex62`, the bench
+  meshes coarsened 8 times and refined 3 times, ex62's 2 times from its bench meshes,
+  `arch-leapfrog-double-opt` on one process, `arch-leapfrog-cuda-opt` on 2 and 4). Ours
+  continues below the coarsest mesh by aggregation, C does LU there. ex12: 8 to 16
+  iterations, against C's 7 to 16 (2-D P2 and Q2: 11 against
+  8); whole runs 0.11 to 0.30 of C's time, setup 0.06 to 0.22, solves 0.12 to 0.79 (above 0.7
+  only on 3-D degree 1 solves of 23 to 290 milliseconds). ex17: 9 to 21 iterations against
+  8 to 22; whole runs 0.15 to 0.29, setup 0.04 to 0.20, solves 0.10 to 0.84 (C's parallel
+  2-D P2 and Q2 solves take 10 to 18 seconds). C ran out of memory on hexahedral Q2
+  elasticity, so the elasticity bench leaves hexahedra out. ex62 with the velocity by
+  multigrid against GAMG: whole runs 0.34 to 0.64, KSPSolve 0.35 to 0.71, PCSetUp 0.48 to
+  0.97. On 2 and 4 processes these are one run each without hexahedra; hexahedra there, timed
+  on a loaded machine, fall inside the ranges. Before shared entities were owned by a hash
+  (choice 22), rank 0 of 4 held 4.2 times rank 3's rows: totals up to 0.44 (ex12) and 0.38
+  (ex17), ex62's PCSetUp up to 1.73.
 
 ## 14. Decisions
 
@@ -959,6 +985,11 @@ G1 and G2 come before M3.
     comparable option path, so GAMG and PCHYPRE on the same P2 problems are the references.
     The alternatives were a degree hierarchy ending in LU on P1 (too large on fine meshes),
     BoomerAMG below P1 (needs the `hypre` feature), and a separate `-pc_type pmg`.
+    Aggregation below a hierarchy works at distance 2 even on wide stencils (decided
+    2026-12-20): distance 4 there coarsened about 30 times and cost up to a third more
+    iterations (ex12 square P2 on refined meshes: 14 against 11; cube P2: 13 against 9), at no
+    gain in time. Ending refined-mesh hierarchies in LU, as PCMG does, was the alternative; it
+    gets expensive on large 3-D coarse meshes.
 22. **Decided: finite volumes as a model of fluxes, bound for TS** (2026-12-18). A crate
     `oxpetsc-fv` has `FvModel<C, D>`: a numerical flux through a face and a state outside each
     boundary face (PETSc's `PetscRiemannFunc` and `DM_BC_NATURAL_RIEMANN`), written once over
@@ -991,6 +1022,20 @@ G1 and G2 come before M3.
     preconditioner term for time models is not done. The alternatives were
     a space per field with a model per pair of fields, which multiplies per discretization,
     and index sets from the user only. FETI-DP, BDDC, and Vanka splits are left out.
+24. **Decided: geometric multigrid on refined meshes** (2026-12-20). `Mesh::refine` splits
+    each cell regularly (section 16, choice 22) and the refined mesh keeps the mesh it came
+    from with each cell's parent (`Mesh::coarser`, `Mesh::parent`); `-dm_refine` and
+    `-dm_refine_hierarchy` (`Mesh::refine_from_options`) drop or keep the coarser meshes, as
+    DMPlex's options do. A space on a mesh that keeps its coarser meshes gives multigrid a level
+    per mesh with the same degree and fields (`MeshLevels`): each fine node takes the coarse
+    basis of its parent cell at its position there, so the interpolation is exact for the
+    coarse space, and smoothed aggregation continues below the coarsest mesh as in decision 21.
+    The space builds the coarse spaces again from its own settings, so `FeResidual` and
+    `FeOde` need no new API. Coarse operators are Galerkin products; rediscretized ones, as on
+    `Da`, are left for later. The alternatives were a separate hierarchy object the user
+    builds from the meshes, which every discretization would need its own of, and P1 on the
+    coarser meshes below P2, which C's PCMG on DMPlex does not do, so it could not be checked
+    against C.
 
 ## 15. GPUs
 
@@ -1363,7 +1408,7 @@ kernels halved them on any number of processes (chosen 2026-12-17).
 ## 16. Unstructured meshes
 
 The direction was chosen on 2026-12-11 and the choices below on 2026-12-12, choices 14 and 15
-on 2026-12-13, 16 to 18 on 2026-12-18, and 21 on 2026-12-19 (decision 12).
+on 2026-12-13, 16 to 18 on 2026-12-18, 21 on 2026-12-19, and 22 on 2026-12-20 (decision 12).
 
 **Direction.** Meshes come from outside: Gmsh files, or plain arrays of cell types,
 connectivity, coordinates, and boundary labels. oxpetsc owns everything after that:
@@ -1483,3 +1528,17 @@ differences, as the Hessian products are.
     Values are numbered field by field on each process, so a split is a contiguous range.
     Separate node sets per field were the alternative; they need a second numbering path for
     each pair of degrees.
+22. *Refinement.* A distributed mesh refines in place: each process splits its owned cells
+    and the ghost cells that touch its own vertices, so the refined mesh has the same
+    ghost rule (choice 10) without a second distribution. New vertices are keyed by their
+    parent vertices and owned by the owner of one of them, picked by a hash of their global
+    numbers (the lowest number sent every shared vertex to the lower process, 4.2 times the
+    rows on rank 0 of 4 after 3 refinements); ghost
+    copies get their numbers from the owners in one exchange. Triangles and tetrahedra split
+    into 4 and 8 (the tetrahedron's interior diagonal joins the midpoints of edges 01 and 23,
+    as DMPlex's), quadrilaterals and hexahedra into 4 and 8 at edge, face, and cell centers.
+    Groups refine with their entities. A mesh distributed with face rings (choice 20) is not
+    refined; such a mesh is refined before it is distributed. Refining before distributing and
+    distributing again was the alternative; it moves the whole fine mesh. `-dm_refine` and
+    `-dm_refine_hierarchy` add up (C's second count replaces the first), so a mesh can be
+    refined before its levels are kept.
