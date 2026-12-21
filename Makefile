@@ -6,14 +6,16 @@
 #   Lints and tests the hypre feature. $HYPRE_DIR/lib must be on LD_LIBRARY_PATH.
 # Usage: make compare PETSC_DIR=... PETSC_ARCH=...
 #   Compares the examples ex2, ex19, ex14, ex78, ex12, ex17, ex62, ex20adj, ex5adj, ex9adj, ex45,
-#   ex11, and ex29 with their PETSc originals over solver configurations and process counts.
+#   ex11, and ex29 with their PETSc originals over solver configurations and process counts. A
+#   quick tier covers each configuration once; compare-full runs them all. JOBS caps the
+#   processes at once (default: the cores).
 # Usage: make compare-cuda PETSC_DIR=... PETSC_ARCH=...
 #   Compares ex2, ex29 (multigrid), and ex19 (residual and AD Jacobian on the device) on the
 #   GPU with PETSc's CUDA build (-vec_type cuda -mat_type aijcusparse).
 # Usage: make compare-hypre PETSC_DIR=... PETSC_ARCH=...
 #   Compares ex2 with BoomerAMG against PETSc's PCHYPRE; PETSC_ARCH must have hypre.
 
-.PHONY: check check-cuda check-hypre compare compare-cuda compare-hypre
+.PHONY: check check-cuda check-hypre compare compare-full compare-cuda compare-hypre
 
 check:
 	cargo fmt --check
@@ -46,6 +48,21 @@ compare:
 	scripts/compare-ts.py ex45
 	scripts/compare-ts.py ex11
 	scripts/compare-ksp.py ex29
+
+compare-full:
+	FULL=1 scripts/compare-ex2.sh
+	FULL=1 scripts/compare-snes.py ex19
+	FULL=1 scripts/compare-snes.py ex14
+	FULL=1 scripts/compare-snes.py ex78
+	FULL=1 scripts/compare-snes.py ex12
+	FULL=1 scripts/compare-snes.py ex17
+	FULL=1 scripts/compare-snes.py ex62
+	FULL=1 scripts/compare-ts.py ex20adj
+	FULL=1 scripts/compare-ts.py ex5adj
+	FULL=1 scripts/compare-ts.py ex9adj
+	FULL=1 scripts/compare-ts.py ex45
+	FULL=1 scripts/compare-ts.py ex11
+	FULL=1 scripts/compare-ksp.py ex29
 
 compare-cuda:
 	GPU=1 scripts/compare-ex2.sh

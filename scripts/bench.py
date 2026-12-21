@@ -32,6 +32,8 @@ import subprocess
 import sys
 import time
 
+import compare_util
+
 REPEAT = int(os.environ.get("REPEAT", "3"))
 SLOW = 30.0  # seconds; a run this long is not repeated
 C_OPTS = os.environ.get("C_OPTS", "").split()
@@ -313,7 +315,7 @@ def fe_grids(root, degree_option, opts, coarsen=1):
     return grids
 
 
-ENV = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
+ENV = compare_util.mpi_env()  # one thread, and no CUDA in CPU launches
 ALIASES = {}  # oxpetsc's event names for C's
 
 

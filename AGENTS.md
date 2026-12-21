@@ -32,7 +32,11 @@ These names are specific to this machine. Remove this section before the reposit
 published.
 
 - PETSc checkout: `PETSC_DIR=/nfs/gce/projects/TSAdjoint/petsc`.
-- Correctness comparisons: `PETSC_ARCH=arch-leapfrog-double-debug`.
+- Correctness comparisons: `PETSC_ARCH=arch-leapfrog-double-opt`, with oxpetsc in release.
+  Never use a debug build of PETSc or oxpetsc for compares or timing.
+- MPICH 5.0 here is built with CUDA and UCX: each launch spends 0.3 s on CUDA and InfiniBand
+  unless `MPIR_CVAR_ENABLE_GPU=0 UCX_MODULES=^cuda,ib,rdmacm`. The compare scripts set both
+  for CPU runs; set them by hand for CPU runs outside the scripts.
 - Timing: `PETSC_ARCH=arch-leapfrog-double-opt`, built with `-O3` and the system OpenBLAS.
 - GPU comparisons and timing: `PETSC_ARCH=arch-leapfrog-cuda-opt`.
 - Parallel FE timing needs ParMETIS: `PETSC_ARCH=arch-leapfrog-cuda-opt` (the double archs
@@ -45,7 +49,8 @@ published.
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
-make compare PETSC_DIR=... PETSC_ARCH=...                      # ex2 (162), ex19 (261), ex14 (90), ex78 (30), ex12 (450), ex17 (332), ex62 (255), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
+make compare PETSC_DIR=... PETSC_ARCH=...                      # quick tier: each configuration once, about 3 minutes
+make compare-full PETSC_DIR=... PETSC_ARCH=...                 # every configuration, in parallel (JOBS, default the cores): ex2 (162), ex19 (261), ex14 (90), ex78 (30), ex12 (450), ex17 (332), ex62 (255), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (108), ex29 (207), and ex19 (126) on the GPU against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch

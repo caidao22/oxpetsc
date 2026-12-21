@@ -4,7 +4,8 @@
 Usage: readme_figures.py
 
 The timing figures read the logs of scripts/bench.py: target/bench-ex2.log, target/bench-ex19.log,
-target/bench-gpu-ex2.log, and target/bench-ex5adj.log. The other figures are drawings. Animations
+target/bench-gpu-ex2.log, and target/bench-ex5adj.log. The highlights figure draws the ranges in
+HIGHLIGHTS, and the other figures are drawings. Animations
 stop under prefers-reduced-motion and leave the final picture.
 """
 
@@ -384,6 +385,80 @@ C PETSc's CUDA build.</text>
     write("speed.svg", svg(960, height, body, css))
 
 
+# The headline speedups: C's time / oxpetsc's, the range over every timed configuration (solver,
+# mesh, 1, 2, and 4 processes), as reported in README.md and docs/design.md.
+HIGHLIGHTS = [
+    ("Jacobians on the GPU", "ex19: AD on the device vs C's finite differences", 14, 50, AMBER),
+    ("Finite element residuals", "ex12, ex17, ex45; simplices, quads, hexes, P1 to Q2", 3.3, 25,
+     VIOLET),
+    ("Finite element Jacobians", "AD vs C's hand-written pointwise Jacobians", 1.4, 12, VIOLET),
+    ("Multigrid on refined meshes", "ex12, ex17 whole runs vs PCMG on DMPlex", 3.3, 9.1, PINK),
+    ("Finite volumes", "ex11 shallow water, whole runs", 3.6, 7.7, ORANGE),
+    ("p-multigrid", "P2 and Q2 whole runs vs GAMG", 2.2, 7.7, PINK),
+    ("Nonlinear solves on the GPU", "ex19 whole runs vs C's CUDA build", 1.8, 4.0, TEAL),
+    ("Smoothed aggregation on the GPU", "ex2 whole runs vs GAMG", 2.2, 3.2, TEAL),
+    ("Stokes", "ex62 whole runs, velocity on multigrid vs GAMG", 1.6, 2.9, BLUE),
+    ("Jacobians on the CPU", "ex19: AD vs C's finite differences", 2.0, 2.9, AMBER),
+    ("Geometric multigrid on the GPU", "ex29 whole runs vs PCMG", 1.7, 2.2, TEAL),
+    ("Krylov solves on the CPU", "ex2: the same algorithms, on par", 0.96, 1.08, MUTED),
+]
+
+
+def highlights():
+    """Each area as a band from its smallest to its largest speedup, on a log axis."""
+    lo, hi = math.log2(0.75), math.log2(64)
+    x0, x1 = 420, 880
+
+    def px(r):
+        return x0 + (math.log2(r) - lo) / (hi - lo) * (x1 - x0)
+
+    top, rowh = 112, 44
+    base = top + rowh * len(HIGHLIGHTS) - 10
+    height = base + 70
+    parts = []
+    for t in [1, 2, 4, 8, 16, 32, 64]:
+        x = px(t)
+        dash = "" if t == 1 else ' stroke-dasharray="3 5"'
+        color = TEXT if t == 1 else LINE
+        parts.append(f'<line x1="{x:.1f}" y1="{top - 16}" x2="{x:.1f}" y2="{base}" '
+                     f'stroke="{color}" stroke-width="{2 if t == 1 else 1}"{dash}/>')
+        parts.append(f'<text x="{x:.1f}" y="{base + 20}" font-size="13" text-anchor="middle" '
+                     f'class="muted">{t}×</text>')
+    parts.append(f'<text x="{px(1) + 8:.1f}" y="{top - 24}" font-size="13" '
+                 f'style="fill:{GREEN}">oxpetsc faster →</text>')
+    css = ("@keyframes grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }\n"
+           ".g { transform-box: fill-box; transform-origin: left; "
+           "animation: grow 1s cubic-bezier(.2,.8,.2,1) both; }\n")
+    for i, (label, detail, a, b, color) in enumerate(HIGHLIGHTS):
+        y = top + i * rowh + 10
+        parts.append(f'<text x="40" y="{y}" font-size="15" font-weight="600">{escape(label)}'
+                     f'</text><text x="40" y="{y + 17}" font-size="12" class="muted">'
+                     f'{escape(detail)}</text>')
+        # A faint track from 1x, and the band from the smallest to the largest speedup.
+        if a > 1:
+            parts.append(f'<rect x="{px(1):.1f}" y="{y - 6}" width="{px(a) - px(1):.1f}" '
+                         f'height="16" rx="8" fill="{color}" fill-opacity=".14"/>')
+        parts.append(f'<rect class="g" x="{px(a):.1f}" y="{y - 6}" width="{px(b) - px(a):.1f}" '
+                     f'height="16" rx="8" fill="{color}" fill-opacity=".9" '
+                     f'style="animation-delay:{0.15 + i * 0.08:.2f}s"/>')
+
+        def fmt(v):
+            return f"{v:.0f}" if v >= 10 else f"{v:.2f}" if v < 1.1 else f"{v:.1f}"
+
+        span = f"{fmt(a)}–{fmt(b)}×"
+        parts.append(f'<text x="{px(b) + 10:.1f}" y="{y + 7}" font-size="13" '
+                     f'font-weight="700" style="fill:{color}">{span}</text>')
+    body = f"""
+<text class="title" x="40" y="44">Speedup over C PETSc</text>
+<text class="sub" x="40" y="68">C PETSc time ÷ oxpetsc time; each band spans every timed \
+configuration (solver, mesh, 1, 2, and 4 processes).</text>
+{''.join(parts)}
+<text x="40" y="{height - 22}" font-size="12" class="muted">CPU: Intel i7-11700KF, C PETSc \
+built with -O3 and OpenBLAS. GPU: NVIDIA RTX 3090, C PETSc's CUDA build. Best of 3 runs.</text>
+"""
+    write("highlights.svg", svg(960, height, body, css))
+
+
 def jacobian(ex19):
     """Jacobian time on the finer ex19 grid: C's finite differences, oxpetsc's, and AD."""
     grid = max(r["grid"] for r in ex19)
@@ -436,6 +511,7 @@ def main():
     hero()
     stack()
     ad()
+    highlights()
     logs = [os.path.join(ROOT, "target", n) for n in
             ("bench-ex2.log", "bench-ex19.log", "bench-gpu-ex2.log", "bench-ex5adj.log")]
     if all(os.path.exists(p) for p in logs):

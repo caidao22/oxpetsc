@@ -24,7 +24,8 @@ overrides. On meshes, oxpetsc stops at the coarsest mesh (-mg_aggregate_coarse f
 With GPU=1, ex19 runs on the GPU (C with -dm_vec_type cuda -dm_mat_type aijcusparse, oxpetsc with
 -device cuda) with preconditioners that run there; oxpetsc's residual and AD Jacobian run on the
 device against C's finite differences, so every configuration allows JAC_RTOL. PETSC_ARCH must
-have CUDA. The oxpetsc example is then built in target/gpu.
+have CUDA. The oxpetsc example is then built in target/gpu. FULL=1 runs every configuration
+and JOBS caps the processes at once (compare_util.py).
 """
 
 import os
@@ -32,6 +33,8 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+import compare_util
 
 RTOL = float(os.environ.get("RTOL", "1e-5"))
 SNES_RTOL = 1e-8
@@ -339,68 +342,75 @@ def main():
         check=True)
     target = root / "target" / ("gpu" if gpu else "")
     features = ["--features", "oxpetsc/cuda"] if gpu else []
-    subprocess.run(["cargo", "build", "-q", "--example", example, "--target-dir", str(target),
-                    *features], cwd=root, check=True)
-    ox = target / "debug" / "examples" / example
+    subprocess.run(["cargo", "build", "-q", "--release", "--example", example, "--target-dir",
+                    str(target), *features], cwd=root, check=True)
+    ox = target / "release" / "examples" / example
     c_gpu, ox_gpu = ("-dm_vec_type cuda -dm_mat_type aijcusparse", "-device cuda") if gpu else ("", "")
 
     def run(program, np, options):
         cmd = [mpiexec, "-n", str(np), str(program)] + options.split()
-        return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+        return subprocess.run(cmd, check=True, capture_output=True, text=True,
+                              env=compare_util.mpi_env()).stdout
 
-    failures = 0
+    def check(case):
+        np, grid, cfg = case
+        common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
+        if "|" not in cfg:
+            ox_only = ox_default
+        if "-pc_type mg" in common:
+            c_only = MG_C + " " + c_only
+            if gpu:
+                # C's point-block Jacobi with aijcusparse takes point Jacobi's iterations
+                # (and fails on 2 processes), so both use point Jacobi.
+                c_only += " -mg_levels_pc_type jacobi"
+                ox_only += " -mg_point_blocks false"
+            if "plex" in grid:
+                # C's PCMG does not continue below the coarsest mesh by aggregation.
+                ox_only += " -mg_aggregate_coarse false"
+        options = f"{grid} {common} {MONITOR}"
+        c_norms, c_initial, c_lines = parse(run(out / example, np,
+                                                f"{options} {c_only} {c_default} {c_gpu}"))
+        o_norms, _, o_lines = parse(run(ox, np, f"{options} {ox_only} {ox_gpu}"))
+        mg_mesh = "-pc_type mg" in common and "plex" in grid
+        fewer = mg_mesh and fewer_iterations(c_lines, o_lines)
+        its = len(c_norms) - 1
+        if fewer and len(c_lines) != len(o_lines):
+            # Fewer Newton steps: compare the initial norm and the errors after the steps.
+            steps = lambda lines: int(lines[-1].split()[-1]) + 1
+            c_norms = c_norms[:1] + c_norms[steps(c_lines):]
+            o_norms = o_norms[:1] + o_norms[steps(o_lines):]
+        ok = (c_lines == o_lines or fewer) and len(c_norms) == len(o_norms) and bool(c_norms)
+        worst = 0.0
+        if ok:
+            previous = [0.0] + c_norms[:-1]
+            for a, b, p in zip(c_norms, o_norms, previous):
+                d = abs(a - b)
+                worst = max(worst, d / max(abs(a), 1e-300))
+                tol = RTOL * abs(a) + SNES_RTOL * c_initial
+                loose = "|" in cfg or gpu or mg_mesh
+                ok = ok and d <= tol + (JAC_RTOL * p if loose else 0.0)
+        label = re.sub(r"-dm_plex_filename \S*/|-4\.1-ascii|\.msh", "", grid)
+        label = re.sub(r"-vel_petscspace_degree 2 -pres_petscspace_degree 1", "TH", label)
+        label = re.sub(r"-(displacement_)?petscspace_degree ", "P", label)
+        text = (f"{np:<3} {label or '(default)':<28} {cfg or '(default)':<52} {its:>4} "
+                f"{worst:>12.2e} {('fewer' if fewer else 'ok') if ok else 'MISMATCH'}")
+        if not ok and os.environ.get("VERBOSE"):
+            text += "".join(f"\n    C:  {a}\n    ox: {b}"
+                            for a, b in zip(c_lines, o_lines) if a != b)
+        return ok, text
+
     print(example)
     print(f"{'np':<3} {'grid':<28} {'options':<52} {'its':>4} {'max rel diff':>12} result")
     # Configurations are a list, or blocks of (grids, configurations, processes).
     blocks = configs if isinstance(configs[0], tuple) else [(grids, configs, procs)]
-    for np in procs:
-        cases = [(g, c) for gs, cs, ps in blocks if np in ps for g in gs for c in cs]
-        for grid, cfg in cases:
-            common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
-            if "|" not in cfg:
-                ox_only = ox_default
-            if "-pc_type mg" in common:
-                c_only = MG_C + " " + c_only
-                if gpu:
-                    # C's point-block Jacobi with aijcusparse takes point Jacobi's iterations
-                    # (and fails on 2 processes), so both use point Jacobi.
-                    c_only += " -mg_levels_pc_type jacobi"
-                    ox_only += " -mg_point_blocks false"
-                if "plex" in grid:
-                    # C's PCMG does not continue below the coarsest mesh by aggregation.
-                    ox_only += " -mg_aggregate_coarse false"
-            options = f"{grid} {common} {MONITOR}"
-            c_norms, c_initial, c_lines = parse(run(out / example, np,
-                                                    f"{options} {c_only} {c_default} {c_gpu}"))
-            o_norms, _, o_lines = parse(run(ox, np, f"{options} {ox_only} {ox_gpu}"))
-            mg_mesh = "-pc_type mg" in common and "plex" in grid
-            fewer = mg_mesh and fewer_iterations(c_lines, o_lines)
-            its = len(c_norms) - 1
-            if fewer and len(c_lines) != len(o_lines):
-                # Fewer Newton steps: compare the initial norm and the errors after the steps.
-                steps = lambda lines: int(lines[-1].split()[-1]) + 1
-                c_norms = c_norms[:1] + c_norms[steps(c_lines):]
-                o_norms = o_norms[:1] + o_norms[steps(o_lines):]
-            ok = (c_lines == o_lines or fewer) and len(c_norms) == len(o_norms) and bool(c_norms)
-            worst = 0.0
-            if ok:
-                previous = [0.0] + c_norms[:-1]
-                for a, b, p in zip(c_norms, o_norms, previous):
-                    d = abs(a - b)
-                    worst = max(worst, d / max(abs(a), 1e-300))
-                    tol = RTOL * abs(a) + SNES_RTOL * c_initial
-                    loose = "|" in cfg or gpu or mg_mesh
-                    ok = ok and d <= tol + (JAC_RTOL * p if loose else 0.0)
-            failures += not ok
-            label = re.sub(r"-dm_plex_filename \S*/|-4\.1-ascii|\.msh", "", grid)
-            label = re.sub(r"-vel_petscspace_degree 2 -pres_petscspace_degree 1", "TH", label)
-            label = re.sub(r"-(displacement_)?petscspace_degree ", "P", label)
-            print(f"{np:<3} {label or '(default)':<28} {cfg or '(default)':<52} {its:>4} "
-                  f"{worst:>12.2e} {('fewer' if fewer else 'ok') if ok else 'MISMATCH'}")
-            if not ok and os.environ.get("VERBOSE"):
-                for a, b in zip(c_lines, o_lines):
-                    if a != b:
-                        print(f"    C:  {a}\n    ox: {b}")
+    cases = [(np, g, c) for np in procs for gs, cs, ps in blocks if np in ps
+             for g in gs for c in cs]
+    cases = compare_util.select(cases, lambda c: (c[2], (c[0], c[1])))
+    failures = 0
+    for ok, text in compare_util.run_all(cases, lambda c: c[0], check):
+        failures += not ok
+        print(text, flush=True)
+    print(f"{failures} mismatches in {len(cases)} configurations")
     sys.exit(1 if failures else 0)
 
 

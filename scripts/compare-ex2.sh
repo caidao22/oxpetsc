@@ -27,6 +27,11 @@ mpiexec=${MPIEXEC:-$(sed -n 's/^MPIEXEC = //p' "$vars")}
 c_opts=()
 ox_opts=()
 features=()
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+if [[ $GPU != 1 ]]; then
+  # MPICH's CUDA support and UCX's CUDA and InfiniBand modules cost 0.3 s per launch.
+  export MPIR_CVAR_ENABLE_GPU=${MPIR_CVAR_ENABLE_GPU:-0} UCX_MODULES=${UCX_MODULES:-^cuda,ib,rdmacm}
+fi
 if [[ $GPU == 1 ]]; then
   c_opts=(-vec_type cuda -mat_type aijcusparse)
   ox_opts=(-device cuda)
@@ -37,8 +42,8 @@ if [[ $HYPRE == 1 ]]; then
   export LD_LIBRARY_PATH=$HYPRE_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
   features=(--features oxpetsc/hypre)
 fi
-(cd "$root" && cargo build -q --example ex2 "${features[@]}")
-ox=$root/target/debug/examples/ex2
+(cd "$root" && cargo build -q --release --example ex2 "${features[@]}")
+ox=$root/target/release/examples/ex2
 
 configs=(
   ""

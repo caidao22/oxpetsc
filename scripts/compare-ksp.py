@@ -24,6 +24,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import compare_util
+
 RTOL = float(os.environ.get("RTOL", "1e-6"))
 GPU = os.environ.get("GPU") == "1"
 KSP_RTOL = 1e-10
@@ -111,45 +113,50 @@ def main():
         check=True)
     target = root / "target" / ("gpu" if GPU else "")
     features = ["--features", "oxpetsc/cuda"] if GPU else []
-    subprocess.run(["cargo", "build", "-q", "--example", example, "--target-dir", str(target),
-                    *features], cwd=root, check=True)
+    subprocess.run(["cargo", "build", "-q", "--release", "--example", example, "--target-dir",
+                    str(target), *features], cwd=root, check=True)
     if GPU:
         configs = [c for c in configs if "gauss-seidel" not in c]
     c_gpu, ox_gpu = ("-dm_vec_type cuda -dm_mat_type aijcusparse", "-device cuda") if GPU else ("", "")
-    ox = target / "debug" / "examples" / example
+    ox = target / "release" / "examples" / example
 
     def run(program, np, options):
         cmd = [mpiexec, "-n", str(np), str(program)] + options.split()
         return subprocess.run(cmd, check=True, capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL).stdout
+                              stdin=subprocess.DEVNULL, env=compare_util.mpi_env()).stdout
 
-    failures = 0
+    def check(case):
+        np, grid, cfg = case
+        common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
+        if "-pc_type mg" in common:
+            c_only = MG_C + " " + c_only
+        options = f"{grid} {common} {MONITOR}"
+        c_norms, c_lines = parse(run(out / example, np, f"{options} {c_only} {c_gpu}"))
+        o_norms, o_lines = parse(run(ox, np, f"{options} {ox_only} {ox_gpu}"))
+        ok = c_lines == o_lines and len(c_norms) == len(o_norms) and bool(c_norms)
+        worst = 0.0
+        if ok:
+            for a, b in zip(c_norms, o_norms):
+                d = abs(a - b)
+                worst = max(worst, d / max(abs(a), 1e-300))
+                ok = ok and d <= RTOL * abs(a) + KSP_RTOL * c_norms[0]
+        label = " ".join(cfg.replace("|", " ").split())
+        text = (f"{np:<3} {grid:<36} {label:<56} {len(c_norms) - 1:>4} "
+                f"{worst:>12.2e} {'ok' if ok else 'MISMATCH'}")
+        if not ok and os.environ.get("VERBOSE"):
+            text += "".join(f"\n    C:  {a}\n    ox: {b}"
+                            for a, b in zip(c_lines, o_lines) if a != b)
+        return ok, text
+
     print(example)
     print(f"{'np':<3} {'grid':<36} {'options':<56} {'its':>4} {'max rel diff':>12} result")
-    for np in procs:
-        for grid in grids:
-            for cfg in configs:
-                common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
-                if "-pc_type mg" in common:
-                    c_only = MG_C + " " + c_only
-                options = f"{grid} {common} {MONITOR}"
-                c_norms, c_lines = parse(run(out / example, np, f"{options} {c_only} {c_gpu}"))
-                o_norms, o_lines = parse(run(ox, np, f"{options} {ox_only} {ox_gpu}"))
-                ok = c_lines == o_lines and len(c_norms) == len(o_norms) and bool(c_norms)
-                worst = 0.0
-                if ok:
-                    for a, b in zip(c_norms, o_norms):
-                        d = abs(a - b)
-                        worst = max(worst, d / max(abs(a), 1e-300))
-                        ok = ok and d <= RTOL * abs(a) + KSP_RTOL * c_norms[0]
-                failures += not ok
-                label = " ".join(cfg.replace("|", " ").split())
-                print(f"{np:<3} {grid:<36} {label:<56} {len(c_norms) - 1:>4} "
-                      f"{worst:>12.2e} {'ok' if ok else 'MISMATCH'}")
-                if not ok and os.environ.get("VERBOSE"):
-                    for a, b in zip(c_lines, o_lines):
-                        if a != b:
-                            print(f"    C:  {a}\n    ox: {b}")
+    cases = compare_util.select([(np, g, c) for np in procs for g in grids for c in configs],
+                                lambda c: (c[2], (c[0], c[1])))
+    failures = 0
+    for ok, text in compare_util.run_all(cases, lambda c: c[0], check):
+        failures += not ok
+        print(text, flush=True)
+    print(f"{failures} mismatches in {len(cases)} configurations")
     sys.exit(1 if failures else 0)
 
 

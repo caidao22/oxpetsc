@@ -24,6 +24,28 @@ configuration.
 > volumes, with geometric multigrid, p-multigrid, smoothed aggregation, and field split; the
 > API will change.
 
+## Faster than C PETSc
+
+<p align="center"><img src="docs/img/highlights.svg" width="100%" alt="Speedup over C PETSc by area: Jacobians on the GPU 14 to 50 times, finite element residuals 3.3 to 25, finite element Jacobians 1.4 to 12, multigrid on refined meshes 3.3 to 9.1, finite volumes 3.6 to 7.7, p-multigrid 2.2 to 7.7, nonlinear solves on the GPU 1.8 to 4.0, smoothed aggregation on the GPU 2.2 to 3.2, Stokes 1.6 to 2.9, Jacobians on the CPU 2.0 to 2.9, geometric multigrid on the GPU 1.7 to 2.2, Krylov solves on the CPU on par"></p>
+
+Every number is measured against an optimized C PETSc running PETSc's own tutorials on the
+same machine, with the same answers: `make compare-full` checks iteration counts and norms in
+more than 3,000 configurations, on the CPU and the GPU. The speed comes from the design, not
+from tuning:
+
+- **Exact derivatives are cheaper than approximate ones.** Jacobians by automatic
+  differentiation of the residual beat C's finite differences, and C's hand-written finite
+  element Jacobians, without the user writing a derivative.
+- **Kernels the compiler can see through.** Finite element and finite volume residuals are
+  generic Rust functions inlined into the assembly loop, not callbacks through function
+  pointers.
+- **Whole solvers on the GPU.** Residuals, AD Jacobians, matrix assembly, multigrid setup, and
+  smoothers run on the device; in ex19, C PETSc computes the Jacobian on the host and copies it.
+- **Better multigrid.** p-multigrid takes 9 to 14 iterations where GAMG takes 20 to 24, and
+  smoothed aggregation sets up in a fraction of GAMG's time with no settings to tune.
+
+Where oxpetsc is not faster, the [details](#against-c-petsc-in-detail) say so.
+
 ## What you get over C PETSc
 
 | | C PETSc | oxpetsc |
@@ -95,7 +117,7 @@ the method, preconditioner, tolerances, monitors, and where the data lives. `-he
 option the program reads, with its value and description, and `-log_view` reports time, flops,
 and host-device copies per event.
 
-## As fast as C PETSc
+## Against C PETSc in detail
 
 <p align="center"><img src="docs/img/speed.svg" width="100%" alt="oxpetsc time divided by C PETSc time for each benchmark configuration"></p>
 
@@ -151,7 +173,9 @@ this figure from its logs.
 
 `make compare` runs PETSc's own tutorials beside their oxpetsc ports, on 1, 2, and 4 processes,
 and requires the same iteration counts and matching error or function norms. With multigrid
-on refined meshes, oxpetsc may take fewer linear iterations than C.
+on refined meshes, oxpetsc may take fewer linear iterations than C. By default it runs a quick
+tier, which covers each configuration once on some grid and process count, in about 3 minutes;
+`make compare-full` runs all of them.
 
 | Tutorial | Problem | Configurations | What matches |
 | --- | --- | ---: | --- |
@@ -291,7 +315,8 @@ User-visible changes are in [`CHANGELOG.md`](CHANGELOG.md).
 ```sh
 make check                                      # formatting, lints, docs, and tests, with and without MPI
 make check-cuda                                 # tests that need a CUDA GPU
-make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, ex62, ex45, ex11, ex29, and the TS adjoint examples against C PETSc
+make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, ex62, ex45, ex11, ex29, and the TS adjoint examples against C PETSc (quick tier)
+make compare-full PETSC_DIR=... PETSC_ARCH=...  # every configuration; JOBS caps the processes at once
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2, ex29, and ex19 on the GPU against C PETSc's CUDA build
 make compare-hypre PETSC_DIR=... PETSC_ARCH=... # ex2 with BoomerAMG against C PETSc's PCHYPRE
 python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj, ex29, ex11, ex62; GPU=1, HYPRE=1)

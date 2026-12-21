@@ -18,6 +18,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import compare_util
+
 RTOL = float(os.environ.get("RTOL", "1e-5"))
 ATOL = 1e-8
 CN15 = "-ts_type cn -mu 100000 -ts_max_steps 15"
@@ -216,8 +218,15 @@ def parse(out):
             # exactly zero, which depends on roundoff when one step solves the system.
             line = line.replace("CONVERGED_ATOL", "CONVERGED_RTOL")
             lines.append(" ".join(NUMBER.sub("#", line).split()))
-            numbers.append([float(m.group(0)) for m in NUMBER.finditer(line)])
+            numbers.append([m.group(0) for m in NUMBER.finditer(line)])
     return steps, lines, numbers
+
+
+def last_digit(text):
+    """One unit in the last printed digit of a number: printed ties may round either way."""
+    mantissa, _, exponent = text.lower().partition("e")
+    decimals = len(mantissa.partition(".")[2])
+    return 10.0 ** (int(exponent or 0) - decimals)
 
 
 def close(a, b):
@@ -247,45 +256,56 @@ def main():
          "-o", str(out / example), f"-L{prefix}/lib", f"-Wl,-rpath,{prefix}/lib", "-lpetsc",
          "-lm"],
         check=True)
-    subprocess.run(["cargo", "build", "-q", "--example", example], cwd=root, check=True)
-    ox = root / "target" / "debug" / "examples" / example
+    subprocess.run(["cargo", "build", "-q", "--release", "--example", example], cwd=root, check=True)
+    ox = root / "target" / "release" / "examples" / example
 
     def run(program, np, options):
         cmd = [mpiexec, "-n", str(np), str(program)] + options.split()
-        return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+        return subprocess.run(cmd, check=True, capture_output=True, text=True,
+                              env=compare_util.mpi_env()).stdout
 
-    failures = 0
+    c_default = C_DEFAULTS.get(example, "")
+
+    def check(case):
+        np, cfg = case
+        common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
+        options = f"{common_default} {common} -ts_monitor"
+        c_steps, c_lines, c_nums = parse(run(out / example, np,
+                                             f"{options} {c_only} {c_default}"))
+        o_steps, o_lines, o_nums = parse(run(ox, np, f"{options} {ox_only}"))
+        ok = c_lines == o_lines and len(c_steps) == len(o_steps)
+        ok = ok and all(a == b or close(a, b) for a, b in zip(c_steps, o_steps))
+        worst = 0.0
+        if ok:
+            scale = max((abs(float(x)) for row in c_nums for x in row), default=1.0)
+            for ra, rb in zip(c_nums, o_nums):
+                for ta, tb in zip(ra, rb):
+                    a, b = float(ta), float(tb)
+                    d = abs(a - b)
+                    if d > last_digit(ta):
+                        worst = max(worst, d / max(abs(a), 1e-300))
+                    ok = ok and d <= RTOL * abs(a) + ATOL * scale + last_digit(ta)
+        label = re.sub(r"-dm_plex_filename \S*/|-4\.1-ascii|\.msh", "", " ".join(cfg.split()))
+        label = re.sub(r"-petscfv_type \S+|-petsclimiter_type \S+|\|", "", label)
+        label = " ".join(label.split())
+        label = re.sub(r"-temp_petscspace_degree ", "P", label)
+        return ok, (f"{np:<3} {label:<100} {len(c_steps) - 1:>5} {worst:>12.2e} "
+                    f"{'ok' if ok else 'MISMATCH'}")
+
     print(example)
     print(f"{'np':<3} {'options':<100} {'steps':>5} {'max rel diff':>12} result")
-    # Configurations are a list, or blocks of (meshes, configurations, processes).
+    # Configurations are a list, or blocks of (meshes, configurations, processes); the quick
+    # tier covers each configuration and each mesh on each process count.
     blocks = [([""], configs, procs)] if procs else configs
-    c_default = C_DEFAULTS.get(example, "")
-    for np in sorted({n for _, _, ps in blocks for n in ps}):
-        cases = [f"{g} {c}".strip() for gs, cs, ps in blocks if np in ps for g in gs for c in cs]
-        for cfg in cases:
-            common, ox_only, c_only = (cfg.split("|") + ["", ""])[:3]
-            options = f"{common_default} {common} -ts_monitor"
-            c_steps, c_lines, c_nums = parse(run(out / example, np,
-                                                 f"{options} {c_only} {c_default}"))
-            o_steps, o_lines, o_nums = parse(run(ox, np, f"{options} {ox_only}"))
-            ok = c_lines == o_lines and len(c_steps) == len(o_steps)
-            ok = ok and all(a == b or close(a, b) for a, b in zip(c_steps, o_steps))
-            worst = 0.0
-            if ok:
-                scale = max((abs(x) for row in c_nums for x in row), default=1.0)
-                for ra, rb in zip(c_nums, o_nums):
-                    for a, b in zip(ra, rb):
-                        d = abs(a - b)
-                        worst = max(worst, d / max(abs(a), 1e-300))
-                        ok = ok and d <= RTOL * abs(a) + ATOL * scale
-            failures += not ok
-            label = re.sub(r"-dm_plex_filename \S*/|-4\.1-ascii|\.msh", "", " ".join(cfg.split()))
-            label = re.sub(r"-petscfv_type \S+|-petsclimiter_type \S+|\|", "", label)
-            label = " ".join(label.split())
-            label = re.sub(r"-temp_petscspace_degree ", "P", label)
-            print(f"{np:<3} {label:<100} {len(c_steps) - 1:>5} {worst:>12.2e} "
-                  f"{'ok' if ok else 'MISMATCH'}")
-    print(f"{failures} mismatches")
+    cases = [(np, g, c) for np in sorted({n for _, _, ps in blocks for n in ps})
+             for gs, cs, ps in blocks if np in ps for g in gs for c in cs]
+    cases = [(np, f"{g} {c}".strip())
+             for np, g, c in compare_util.select(cases, lambda c: (c[2], (c[0], c[1])))]
+    failures = 0
+    for ok, text in compare_util.run_all(cases, lambda c: c[0], check):
+        failures += not ok
+        print(text, flush=True)
+    print(f"{failures} mismatches in {len(cases)} configurations")
     sys.exit(1 if failures else 0)
 
 
