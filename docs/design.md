@@ -404,7 +404,8 @@ G1 and G2 come before M3.
 ### M4 results
 
 - `Direct` (`-pc_type (lu|cholesky)`) wraps faer's sparse LU, with partial pivoting and a COLAMD
-  column ordering, and its supernodal Cholesky with AMD. faer reads the CSR arrays as a column
+  column ordering, and its supernodal Cholesky in a nested dissection order of our own
+  (decision 26). faer reads the CSR arrays as a column
   matrix, so it factors `A^T`, and the solves undo the transpose (for Cholesky, conjugation).
   The symbolic analysis is kept per `Csr::pattern_id`, two patterns at a time, as in ILU(0).
   faer runs on `f32`, `f64`, and their complex types, converted from `T`; dual numbers give
@@ -413,11 +414,10 @@ G1 and G2 come before M3.
   ex9adj's implicit methods with LU on both sides: 544 configurations. Exact solves leave
   errors of about 1e-12 that differ from C's by the ordering, so ex2's rounding floor is now
   1e-11.
-- Timing on ex2, one process, against `arch-leapfrog-double-opt`: LU setup takes 0.80 of C's
-  time on 300x300 and 0.49 on 1000x1000, Cholesky setup 0.25 and 0.12. Solves take 1.7 to 1.9
-  times C's. On 1000x1000, faer's Cholesky factor has 1.7 times the entries of C's, since AMD
-  fills more than C's nested dissection on grids, so the solve gap is the ordering. A native
-  nested dissection, from the graph partitioner that unstructured meshes need, would close it.
+- Timing on ex2, one process, against `arch-leapfrog-double-opt`: LU setup takes 0.84 of C's
+  time on 300x300 and 0.52 on 1000x1000, and its solves 1.7 to 1.8 times C's. With nested
+  dissection (decision 26), Cholesky setup takes 0.28 and 0.13 of C's time and its solves 1.3
+  to 1.5 times C's (1.7 to 1.9 with AMD).
 - Step 1 of the unstructured meshes: `Mesh` in `oxpetsc-dm` holds triangles or tetrahedra,
   coordinates, and `Group`s (Gmsh physical groups: cell indices for regions, vertex lists for
   boundary entities). `Mesh::read_gmsh` reads MSH 2.2 and 4.1, ASCII and binary, with a native
@@ -1051,6 +1051,22 @@ G1 and G2 come before M3.
     order, and the compares pass unchanged. The alternatives were reordering the assembled
     matrix, which every discretization would need, and tuning the product kernel, which the
     measurements above ruled out.
+26. **Decided: sparse Cholesky in a nested dissection order of our own** (2026-12-22). faer
+    orders by AMD, which fills more than C's nested dissection: on ex2's 1000x1000 grid, 1.7
+    times the entries. `order::nested_dissection` follows SPARSEPACK's `gennd`, as C does:
+    each connected part is split by the middle level of a breadth-first search from a
+    pseudo-peripheral vertex, with the separator numbered last. It runs in place over ranges
+    of one array, with search stamps in place of masks, and takes 0.3 s on 1000x1000 (C's
+    ordering 0.26 s). The factor's entries fall to within 0.5 percent of C's. On the Gmsh
+    meshes of ex12 (P1 and P2 triangles, P1 tetrahedra), they fall to 0.70 to 0.80 of AMD's, with setup
+    0.61 to 0.65 of its time. faer's supernodal solve was replaced by one with a right-hand
+    side of one column, which gathers the rows below each supernode (0.82 to 0.86 of faer's
+    time). LU keeps COLAMD: faer pivots rows, so its column order bounds the fill through
+    `A^T A`, and the nested dissection order made setup 1.12 to 1.16 times slower and solves
+    1.13 to 1.22. Matching C's LU solves needs an LU without pivoting in a symmetric order, as
+    C's native LU is, which is left for later. The alternatives were a partitioner-based
+    dissection (METIS-like multilevel bisection), which fills less on irregular meshes but is
+    far more code, and leaving AMD.
 
 ## 15. GPUs
 
@@ -1475,7 +1491,8 @@ differences, as the Hessian products are.
    `W(u, ∇u)`, turned into `f0`/`f1` by AD, can be added later. In TS, the time term `m(u) u'`
    becomes a mass matrix that couples neighbors.
 5. *Partitioner.* A native Hilbert curve of cell centers, cut into equal pieces: no dependency.
-   A native graph partitioner can follow, which also gives faer a nested-dissection ordering.
+   A native graph partitioner can follow. (Nested dissection for Cholesky came separately, from
+   level structures: decision 26.)
    ParMETIS (non-commercial license) and PT-Scotch were the alternatives.
 6. *Matrix-free products.* From the start: the cell loop runs on `Dual<T, 1>` for exact
    products without a matrix, which keeps the GPU path of section 15 open. Preconditioners use

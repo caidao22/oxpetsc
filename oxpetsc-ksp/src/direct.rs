@@ -64,7 +64,8 @@ enum Symbolic {
 
 enum Numeric<F> {
     Lu(Box<lu::NumericLu<usize, F>>),
-    Cholesky(Vec<F>),
+    // The factor's values and the inverses of its diagonal (supernodal only).
+    Cholesky(Vec<F>, Vec<F>),
 }
 
 /// The factors of one pattern. The rows of the matrix are read as columns, so faer factors
@@ -110,10 +111,20 @@ impl<F: Scalar + ComplexField> Factors<F> {
                 (Symbolic::Lu(s), Numeric::Lu(Box::default()), factor, solve)
             }
             Factorization::Cholesky => {
+                // Nested dissection, as C PETSc's default: it fills less than faer's AMD on
+                // grids and meshes.
+                let fwd = crate::order::nested_dissection(n, &rowptr, &cols);
+                let mut inv = vec![0; n];
+                for (new, &old) in fwd.iter().enumerate() {
+                    inv[old] = new;
+                }
+                let ordering = cholesky::SymmetricOrdering::Custom(
+                    faer::perm::PermRef::new_checked(&fwd, &inv, n),
+                );
                 let s = cholesky::factorize_symbolic_cholesky(
                     pattern,
                     Side::Lower,
-                    Default::default(),
+                    ordering,
                     Default::default(),
                 )
                 .map_err(faer_error)?;
@@ -122,7 +133,7 @@ impl<F: Scalar + ComplexField> Factors<F> {
                 let values = vec![F::zero(); s.len_val()];
                 (
                     Symbolic::Cholesky(s),
-                    Numeric::Cholesky(values),
+                    Numeric::Cholesky(values, Vec::new()),
                     factor,
                     solve,
                 )
@@ -160,7 +171,7 @@ impl<F: Scalar + ComplexField> Factors<F> {
                     Err(LuError::Generic(e)) => return Err(faer_error(e)),
                 }
             }
-            (Symbolic::Cholesky(s), Numeric::Cholesky(values)) => {
+            (Symbolic::Cholesky(s), Numeric::Cholesky(values, inv_diag)) => {
                 // A^T = conj(A) for a Hermitian A, so factoring A^T factors conj(A).
                 match s.factorize_numeric_llt(
                     values,
@@ -177,6 +188,15 @@ impl<F: Scalar + ComplexField> Factors<F> {
                         "the matrix is not positive definite ({e:?}); use pc_type lu"
                     ),
                 }
+                if let cholesky::SymbolicCholeskyRaw::Supernodal(sn) = s.raw() {
+                    inv_diag.clear();
+                    for k in 0..sn.n_supernodes() {
+                        let ncols = sn.supernode_end()[k] - sn.supernode_begin()[k];
+                        let block = &values[sn.col_ptr_for_val()[k]..sn.col_ptr_for_val()[k + 1]];
+                        let nrows = block.len() / ncols;
+                        inv_diag.extend((0..ncols).map(|j| F::one() / block[j * nrows + j]));
+                    }
+                }
             }
             _ => unreachable!("the numeric factors match the symbolic ones"),
         }
@@ -187,6 +207,15 @@ impl<F: Scalar + ComplexField> Factors<F> {
     fn solve<T: Scalar>(&self, x: &[T], y: &mut [T], transpose: bool) {
         let mut scratch = self.solve.lock().expect("a solve does not panic");
         let (rhs, buffer) = &mut *scratch;
+        if let (Symbolic::Cholesky(s), Numeric::Cholesky(values, inv_diag)) =
+            (&self.symbolic, &self.numeric)
+        {
+            if let cholesky::SymbolicCholeskyRaw::Supernodal(_) = s.raw() {
+                // faer holds the factors of conj(A), which is A^T.
+                supernodal_solve(s, values, inv_diag, !transpose, x, y, rhs);
+                return;
+            }
+        }
         for (r, &xi) in rhs.iter_mut().zip(x) {
             *r = xi.cast();
         }
@@ -204,7 +233,7 @@ impl<F: Scalar + ComplexField> Factors<F> {
                 }
             }
             // faer holds the factors of conj(A), which is A^T.
-            (Symbolic::Cholesky(s), Numeric::Cholesky(values)) => {
+            (Symbolic::Cholesky(s), Numeric::Cholesky(values, _)) => {
                 let conj = if transpose { Conj::No } else { Conj::Yes };
                 cholesky::LltRef::new(s, values).solve_in_place_with_conj(conj, b, Par::Seq, stack);
             }
@@ -220,7 +249,106 @@ impl<F: Scalar + ComplexField> Factors<F> {
     fn flops(&self) -> f64 {
         match &self.numeric {
             Numeric::Lu(_) => 0.0,
-            Numeric::Cholesky(values) => 4.0 * values.len() as f64,
+            Numeric::Cholesky(values, _) => 4.0 * values.len() as f64,
+        }
+    }
+}
+
+/// Solves `L L^H y = x` (`conj(L) L^T` with `conj`) on faer's supernodal factor in the
+/// order of `symbolic`: column sweeps forward, row sweeps back, one right-hand side.
+fn supernodal_solve<F: Scalar, T: Scalar>(
+    symbolic: &cholesky::SymbolicCholesky<usize>,
+    values: &[F],
+    inv_diag: &[F],
+    conj: bool,
+    x: &[T],
+    y: &mut [T],
+    w: &mut [F],
+) {
+    let cholesky::SymbolicCholeskyRaw::Supernodal(s) = symbolic.raw() else {
+        unreachable!("the factor is supernodal")
+    };
+    let perm = symbolic.perm();
+    let c = |v: F| if conj { Scalar::conj(v) } else { v };
+    match perm {
+        Some(p) => {
+            for (wi, &old) in w.iter_mut().zip(p.arrays().0) {
+                *wi = x[old].cast();
+            }
+        }
+        None => {
+            for (wi, &xi) in w.iter_mut().zip(x) {
+                *wi = xi.cast();
+            }
+        }
+    }
+    let (begin, end, rowp, valp, rows) = (
+        s.supernode_begin(),
+        s.supernode_end(),
+        s.col_ptr_for_row_idx(),
+        s.col_ptr_for_val(),
+        s.row_idx(),
+    );
+    // Supernode `k`: its first column, pattern below the diagonal block, and values.
+    let node = |k: usize| {
+        let (start, ncols) = (begin[k], end[k] - begin[k]);
+        let block = &values[valp[k]..valp[k + 1]];
+        let nrows = block.len() / ncols;
+        (
+            start,
+            ncols,
+            nrows,
+            &rows[rowp[k]..][..nrows - ncols],
+            block,
+        )
+    };
+    // The rows of a supernode below its diagonal block, gathered.
+    let mut t: Vec<F> = Vec::new();
+    for k in 0..s.n_supernodes() {
+        let (start, ncols, nrows, pattern, block) = node(k);
+        t.clear();
+        t.resize(pattern.len(), F::zero());
+        for j in 0..ncols {
+            let col = &block[j * nrows..][..nrows];
+            let xj = w[start + j] * c(inv_diag[start + j]);
+            w[start + j] = xj;
+            for (i, &lij) in col.iter().enumerate().take(ncols).skip(j + 1) {
+                w[start + i] -= c(lij) * xj;
+            }
+            for (ti, &lij) in t.iter_mut().zip(&col[ncols..]) {
+                *ti += c(lij) * xj;
+            }
+        }
+        for (&row, &ti) in pattern.iter().zip(&t) {
+            w[row] -= ti;
+        }
+    }
+    for k in (0..s.n_supernodes()).rev() {
+        let (start, ncols, nrows, pattern, block) = node(k);
+        t.clear();
+        t.extend(pattern.iter().map(|&row| w[row]));
+        for j in (0..ncols).rev() {
+            let col = &block[j * nrows..][..nrows];
+            let mut sum = w[start + j];
+            for (i, &lij) in col.iter().enumerate().take(ncols).skip(j + 1) {
+                sum -= Scalar::conj(c(lij)) * w[start + i];
+            }
+            for (&ti, &lij) in t.iter().zip(&col[ncols..]) {
+                sum -= Scalar::conj(c(lij)) * ti;
+            }
+            w[start + j] = sum * Scalar::conj(c(inv_diag[start + j]));
+        }
+    }
+    match perm {
+        Some(p) => {
+            for (&new, yi) in p.arrays().1.iter().zip(y.iter_mut()) {
+                *yi = w[new].cast();
+            }
+        }
+        None => {
+            for (yi, &wi) in y.iter_mut().zip(w.iter()) {
+                *yi = wi.cast();
+            }
         }
     }
 }

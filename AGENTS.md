@@ -115,8 +115,9 @@ selects the launcher.
   users see.
 - M4 started: sparse LU and Cholesky from the pure-Rust faer crate (`-pc_type lu|cholesky`,
   feature `faer`, on by default), alone on one process or as block Jacobi blocks. Setup takes
-  0.12 to 0.80 of C's time; solves take 1.7 to 1.9 times C's, since faer's AMD and COLAMD
-  orderings fill more than C's nested dissection on grids.
+  0.13 to 0.84 of C's time. Cholesky orders by a native nested dissection (decision 26) and
+  solves in 1.3 to 1.5 times C's time. LU keeps faer's COLAMD (row pivoting) and solves in
+  1.7 to 1.8.
 - M4 step 1 is done: `Mesh` in `oxpetsc-dm` (triangles and tetrahedra, Gmsh MSH 2.2 and 4.1
   reader, VTU writer); test meshes are in `oxpetsc-dm/meshes`.
 - Solvers take problems through traits (decision 13): `Snes::solve(&mut problem, &mut x)` with

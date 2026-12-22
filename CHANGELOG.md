@@ -43,6 +43,8 @@ Changes that users see. oxpetsc has not had a release yet.
 - Sparse LU and Cholesky from the pure-Rust faer crate (`-pc_type (lu|cholesky)`, feature `faer`,
   on by default), on one process or as block Jacobi blocks (`-sub_pc_type lu`), for `f32`,
   `f64`, and their complex types. The analysis of a pattern is reused.
+- Cholesky orders by nested dissection, as C PETSc does, in place of faer's AMD: its factors
+  have 0.6 to 0.8 of the entries, and setups and solves are faster.
 
 ### Multigrid (M5)
 

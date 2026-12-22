@@ -14,6 +14,8 @@ mod gmres;
 mod ksp;
 pub mod mg;
 mod null_space;
+#[cfg(feature = "faer")]
+mod order;
 mod pc;
 
 #[cfg(feature = "hypre")]
