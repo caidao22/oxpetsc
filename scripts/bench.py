@@ -23,7 +23,8 @@ asynchronously, so only the totals are meaningful; GPU_TIME=1 adds -log_view_gpu
 event times meaningful at some cost.
 
 With HYPRE=1, ex2 runs with hypre's BoomerAMG; PETSC_ARCH must have hypre, which oxpetsc links
-from HYPRE_DIR (default $PETSC_DIR/$PETSC_ARCH).
+from HYPRE_DIR (default $PETSC_DIR/$PETSC_ARCH). With GPU=1 as well, hypre runs on the GPU with
+its GPU defaults (PMIS, l1-Jacobi), which PCHYPRE takes but for the interpolation's entries.
 """
 
 import os
@@ -43,6 +44,8 @@ PROCS = [int(p) for p in os.environ.get("PROCS", "1" if GPU else "1 2 4").split(
 CONFIGS = os.environ.get("CONFIGS", "").split()  # only these configurations, if given
 GRIDS = os.environ.get("GRIDS", "").split()  # only these grids, if given
 GPU_TIME = ["-log_view_gpu_time"] if os.environ.get("GPU_TIME") == "1" else []
+# PCHYPRE on the GPU takes hypre's GPU defaults but for these.
+HYPRE_GPU = "-pc_type hypre -pc_hypre_boomeramg_P_max 4 -pc_hypre_boomeramg_min_coarse_size 0"
 # hypre's BoomerAMG defaults, which oxpetsc keeps, in PCHYPRE's options.
 HYPRE_DEFAULTS = ("-pc_type hypre -pc_hypre_boomeramg_coarsen_type HMIS "
                   "-pc_hypre_boomeramg_interp_type ext+i -pc_hypre_boomeramg_P_max 4 "
@@ -97,6 +100,10 @@ EXAMPLES = {
              "-ksp_type cg -pc_type hypre -pc_hypre_boomeramg_min_coarse_size 0"),
         ],
         "hypre_grids": [("1000x1000", "-m 1000 -n 1000"), ("2000x2000", "-m 2000 -n 2000")],
+        "gpu_hypre_configs": [
+            ("cg+amg", "-ksp_type cg -pc_type boomeramg", f"-ksp_type cg {HYPRE_GPU}"),
+            ("gmres+amg", "-pc_type boomeramg", HYPRE_GPU),
+        ],
     },
     # Geometric multigrid; C forms the matrix inside KSPSolve (KSPSetComputeOperators), so
     # PCSetUp and PCApply are the comparable events.
@@ -408,14 +415,14 @@ def main():
          f"-Wl,-rpath,{prefix}/lib", "-lpetsc", "-lm"])
     features = ["--features", "oxpetsc/cuda"] if GPU else []
     if HYPRE:
-        features = ["--features", "oxpetsc/hypre"]
+        features = ["--features", "oxpetsc/hypre,oxpetsc/cuda" if GPU else "oxpetsc/hypre"]
     subprocess.run(["cargo", "build", "-q", "--release", "--example", name, *features], cwd=root,
                    check=True, env=ENV)
     if GPU and "gpu_configs" not in ex:
         sys.exit(f"{name} has no GPU configurations")
     configs, grids = (ex["gpu_configs"], ex["gpu_grids"]) if GPU else (ex["configs"], ex["grids"])
     if HYPRE:
-        configs, grids = ex["hypre_configs"], ex["hypre_grids"]
+        configs, grids = ex["gpu_hypre_configs" if GPU else "hypre_configs"], ex["hypre_grids"]
     if CONFIGS:
         configs = [c for c in configs if c[0] in CONFIGS]
     if GRIDS and isinstance(grids, list):

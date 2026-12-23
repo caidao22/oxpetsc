@@ -28,7 +28,9 @@ pub(crate) type HYPRE_ParVector = *mut Opaque;
 
 pub(crate) const HYPRE_PARCSR: HYPRE_Int = 5555;
 pub(crate) const HYPRE_MEMORY_HOST: i32 = 0;
+pub(crate) const HYPRE_MEMORY_DEVICE: i32 = 1;
 pub(crate) const HYPRE_EXEC_HOST: i32 = 0;
+pub(crate) const HYPRE_EXEC_DEVICE: i32 = 1;
 pub(crate) const HYPRE_ERROR_CONV: HYPRE_Int = 256;
 
 unsafe extern "C" {
@@ -36,6 +38,10 @@ unsafe extern "C" {
     pub(crate) fn HYPRE_Initialized() -> HYPRE_Int;
     pub(crate) fn HYPRE_SetMemoryLocation(location: i32) -> HYPRE_Int;
     pub(crate) fn HYPRE_SetExecutionPolicy(policy: i32) -> HYPRE_Int;
+    #[cfg(all(feature = "cuda", hypre_gpu))]
+    pub(crate) fn HYPRE_SetGpuAwareMPI(use_gpu_aware_mpi: HYPRE_Int) -> HYPRE_Int;
+    #[cfg(all(feature = "cuda", hypre_gpu))]
+    pub(crate) fn HYPRE_SetSpGemmUseVendor(use_vendor: HYPRE_Int) -> HYPRE_Int;
     pub(crate) fn HYPRE_DescribeError(code: HYPRE_Int, descr: *mut c_char);
     pub(crate) fn HYPRE_ClearAllErrors() -> HYPRE_Int;
 
@@ -129,4 +135,7 @@ unsafe extern "C" {
     pub(crate) fn HYPRE_BoomerAMGSetRelaxWt(s: HYPRE_Solver, v: HYPRE_Real) -> HYPRE_Int;
     pub(crate) fn HYPRE_BoomerAMGSetOuterWt(s: HYPRE_Solver, v: HYPRE_Real) -> HYPRE_Int;
     pub(crate) fn HYPRE_BoomerAMGSetPrintLevel(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
+    pub(crate) fn HYPRE_BoomerAMGSetKeepTranspose(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
+    pub(crate) fn HYPRE_BoomerAMGSetModuleRAP2(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
+    pub(crate) fn HYPRE_BoomerAMGSetAggInterpType(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
 }

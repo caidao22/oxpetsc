@@ -135,7 +135,8 @@ this figure from its logs.
   solve 0.69 to 0.72 with V-cycles and 0.36 to 0.38 with W-cycles. Smoothed aggregation against
   GAMG on ex2: whole runs 0.31 to 0.45, setup 0.17 to 0.29, solve 0.59 to 0.63. ILU(0) and
   additive Schwarz on ex2: whole runs 0.27 to 0.53, preconditioner 0.20 to 0.46. LU by
-  cuDSS: setup 0.15 of C's time, solves 0.47 to 0.73. ex19 with its
+  cuDSS: setup 0.15 of C's time, solves 0.47 to 0.73. hypre's BoomerAMG on the GPU: whole runs
+  0.73 to 0.80, setup 0.68 to 0.85. ex19 with its
   residual, AD Jacobian, and matrix assembly on the GPU: whole runs 0.25 to 0.55 of C's time,
   Newton solves 0.27 to 0.43, Jacobians 0.02 to 0.07 of C's finite-difference ones; with ILU(0),
   whole runs 0.17 to 0.24.
@@ -182,7 +183,7 @@ tier, which covers each configuration once on some grid and process count, in ab
 
 | Tutorial | Problem | Configurations | What matches |
 | --- | --- | ---: | --- |
-| [`ex2`](oxpetsc/examples/ex2.rs) | Poisson, linear solve | 225 on the CPU, 189 on the GPU, 126 with hypre's BoomerAMG | iterations; error norms; residual histories to about 1e-11 |
+| [`ex2`](oxpetsc/examples/ex2.rs) | Poisson, linear solve | 225 on the CPU, 189 on the GPU, 126 with hypre's BoomerAMG, 108 with BoomerAMG on the GPU | iterations; error norms; residual histories to about 1e-11 |
 | [`ex19`](oxpetsc/examples/ex19/main.rs) | driven cavity, Newton | 279 on the CPU, 162 on the GPU | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians, and with multigrid (Galerkin or rediscretized coarse Jacobians) |
 | [`ex14`](oxpetsc/examples/ex14.rs) | Bratu problem in 3-D | 90 | all steps, with exact, finite-difference, AD, and matrix-free Jacobians |
 | [`ex78`](oxpetsc/examples/ex78.rs) | `u'' = f` on a periodic 1-D grid | 30 | all steps; periodic coupling and colorings |
@@ -279,6 +280,7 @@ the CUDA `lib64` directory on `LD_LIBRARY_PATH`.
 - Block Jacobi and additive Schwarz run on the device with ILU(0), LU, or Cholesky blocks.
   ILU(0) factors and solves there, the rows of a point together. LU and Cholesky factor and
   solve there by NVIDIA's cuDSS when it loads (`CUDSS_DIR`), or factor on the host with faer. Schwarz keeps its subdomain matrices on the device.
+- With a hypre built with CUDA, BoomerAMG sets up and solves on the device.
 - Pointwise residuals run on the device with their AD Jacobians and products, bit for bit as
   on the CPU. The residual lives in a file of its own, which the program includes as a module
   and the build script also compiles for the GPU (`oxpetsc_build::point_functions`; see
@@ -324,6 +326,7 @@ make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, e
 make compare-full PETSC_DIR=... PETSC_ARCH=...  # every configuration; JOBS caps the processes at once
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2, ex29, and ex19 on the GPU against C PETSc's CUDA build
 make compare-hypre PETSC_DIR=... PETSC_ARCH=... # ex2 with BoomerAMG against C PETSc's PCHYPRE
+make compare-cuda-hypre PETSC_DIR=... PETSC_ARCH=...  # the same with hypre on the GPU
 python3 scripts/bench.py ex2                    # timing against C PETSc (also ex19, ex5adj, ex29, ex11, ex62; GPU=1, HYPRE=1)
 python3 scripts/readme_figures.py               # the figures in this README, from the bench logs
 ```

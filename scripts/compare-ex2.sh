@@ -8,7 +8,9 @@
 # With HYPRE=1, both use hypre's BoomerAMG; PETSC_ARCH must have hypre, which oxpetsc links from
 # HYPRE_DIR (default $PETSC_DIR/$PETSC_ARCH). A configuration "ox|C" gives oxpetsc's options and
 # PCHYPRE's equivalent; PCHYPRE's differ from hypre's defaults, which oxpetsc keeps, so C gets
-# hypre's defaults spelled out.
+# hypre's defaults spelled out. With both, BoomerAMG runs on the GPU with hypre's GPU defaults
+# (PMIS, l1 Jacobi) on both sides, over the settings hypre supports there; oxpetsc builds in
+# target/hypre.
 set -euo pipefail
 : "${PETSC_DIR:?set PETSC_DIR}" "${PETSC_ARCH:?set PETSC_ARCH}"
 RTOL=${RTOL:-1e-3}
@@ -37,13 +39,16 @@ if [[ $GPU == 1 ]]; then
   ox_opts=(-device cuda)
   features=(--features oxpetsc/cuda)
 fi
+target=$root/target
 if [[ $HYPRE == 1 ]]; then
   export HYPRE_DIR=${HYPRE_DIR:-$prefix}
   export LD_LIBRARY_PATH=$HYPRE_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
   features=(--features oxpetsc/hypre)
+  [[ $GPU == 1 ]] && features=(--features oxpetsc/hypre,oxpetsc/cuda)
+  target=$root/target/hypre
 fi
-(cd "$root" && cargo build -q --release --example ex2 "${features[@]}")
-ox=$root/target/release/examples/ex2
+(cd "$root" && CARGO_TARGET_DIR=$target cargo build -q --release --example ex2 "${features[@]}")
+ox=$target/release/examples/ex2
 
 configs=(
   ""
@@ -120,6 +125,24 @@ if [[ $HYPRE == 1 ]]; then
     "-pc_type boomeramg ${a}_max_levels 2 ${a}_coarse_solver hybrid-ssor|$h ${p}_max_levels 2 ${p}_relax_type_coarse symmetric-SOR/Jacobi"
     "-pc_type boomeramg ${a}_interp_trunc 0.3 ${a}_coarse_size 20|$h ${p}_truncfactor 0.3 ${p}_max_coarse_size 20"
   )
+  if [[ $GPU == 1 ]]; then
+    # PCHYPRE's GPU defaults are hypre's but for the interpolation's entries.
+    g="-pc_type hypre ${p}_P_max 4 ${p}_min_coarse_size 0"
+    configs=(
+      "-pc_type boomeramg|$g"
+      "-ksp_type cg -pc_type boomeramg|-ksp_type cg $g"
+      "-pc_type boomeramg ${a}_cycle w|$g ${p}_cycle_type W"
+      "-pc_type boomeramg ${a}_aggressive_levels 1|$g ${p}_agg_nl 1"
+      "-pc_type boomeramg ${a}_cycles 2 ${a}_sweeps 2|$g ${p}_max_iter 2 ${p}_grid_sweeps_down 2 ${p}_grid_sweeps_up 2"
+      "-pc_type boomeramg ${a}_strong_threshold 0.5|$g ${p}_strong_threshold 0.5"
+      "-pc_type boomeramg ${a}_interp_trunc 0.3 ${a}_coarse_size 20|$g ${p}_truncfactor 0.3 ${p}_max_coarse_size 20"
+      "-pc_type boomeramg ${a}_interpolation ext+i-mm|$g ${p}_interp_type ext+i-mm"
+      "-pc_type boomeramg ${a}_interpolation direct|$g ${p}_interp_type direct"
+      "-ksp_type cg -pc_type boomeramg ${a}_smoother chebyshev|-ksp_type cg $g ${p}_relax_type_all Chebyshev"
+      "-pc_type boomeramg ${a}_smoother hybrid-gs|$g ${p}_relax_type_down SOR/Jacobi ${p}_relax_type_up backward-SOR/Jacobi"
+      "-pc_type boomeramg ${a}_coarsening hmis|$g ${p}_coarsen_type HMIS"
+    )
+  fi
 fi
 grids=("8 7" "32 32" "100 50")
 procs=(1 2 4)

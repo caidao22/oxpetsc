@@ -3,7 +3,8 @@
 //! [`Config`] holds the settings; the defaults are hypre's: HMIS coarsening, extended+i
 //! interpolation with at most four entries per row, and l1-Gauss-Seidel smoothing, forward
 //! before the coarse correction and backward after, so the cycle is symmetric and suits CG.
-//! The preconditioner, `BoomerAmg`, needs the `hypre` feature.
+//! In CUDA memory (hypre built for GPUs) they are hypre's for GPUs: PMIS coarsening and l1
+//! Jacobi smoothing. The preconditioner, `BoomerAmg`, needs the `hypre` feature.
 
 #[cfg(feature = "hypre")]
 mod amg;
@@ -194,8 +195,9 @@ pub struct Config {
     pub max_levels: u32,
     /// The largest coarsest level.
     pub coarse_size: u32,
-    /// The coarsening.
-    pub coarsening: Coarsening,
+    /// The coarsening; `None` for HMIS in host memory and PMIS in CUDA memory, hypre's
+    /// defaults there.
+    pub coarsening: Option<Coarsening>,
     /// Couplings at least this fraction of the row's largest are strong.
     pub strong_threshold: f64,
     /// Rows whose sum exceeds this fraction of their diagonal are treated as weakly coupled;
@@ -211,8 +213,9 @@ pub struct Config {
     pub interp_max_entries: u32,
     /// Interpolation entries below this fraction of their row's largest are dropped.
     pub interp_trunc: f64,
-    /// The smoother before the coarse correction.
-    pub smoother: Smoother,
+    /// The smoother before the coarse correction; `None` for l1 Gauss-Seidel in host memory
+    /// and l1 Jacobi in CUDA memory, hypre's defaults there.
+    pub smoother: Option<Smoother>,
     /// The smoother after the coarse correction; `None` for the adjoint of `smoother`.
     pub post_smoother: Option<Smoother>,
     /// The solver on the coarsest level.
@@ -240,7 +243,7 @@ impl Default for Config {
             cycles: 1,
             max_levels: 25,
             coarse_size: 9,
-            coarsening: Coarsening::Hmis,
+            coarsening: None,
             strong_threshold: 0.25,
             max_row_sum: 0.9,
             aggressive_levels: 0,
@@ -248,7 +251,7 @@ impl Default for Config {
             interpolation: Interpolation::ExtI,
             interp_max_entries: 4,
             interp_trunc: 0.0,
-            smoother: Smoother::L1Gs,
+            smoother: None,
             post_smoother: None,
             coarse_solver: Smoother::GaussianElimination,
             sweeps: 1,
@@ -278,7 +281,10 @@ impl Config {
         self.max_levels = o.read("max_levels", self.max_levels, "most levels")?;
         let coarse = "largest coarsest level";
         self.coarse_size = o.read("coarse_size", self.coarse_size, coarse)?;
-        self.coarsening = o.read("coarsening", self.coarsening, "coarsening")?;
+        let coarsening = "hmis in host memory, pmis in CUDA memory";
+        if let Some(c) = o.read_optional("coarsening", coarsening, "coarsening")? {
+            self.coarsening = Some(c);
+        }
         let strong = "fraction of the row's largest coupling that is strong";
         self.strong_threshold = o.read("strong_threshold", self.strong_threshold, strong)?;
         let row_sum = "row sum, relative to the diagonal, above which a row is weakly coupled";
@@ -294,7 +300,10 @@ impl Config {
         let trunc = "fraction of the row's largest below which interpolation entries are dropped";
         self.interp_trunc = o.read("interp_trunc", self.interp_trunc, trunc)?;
         let pre = "smoother before the coarse correction";
-        self.smoother = o.read("smoother", self.smoother, pre)?;
+        let smoother = "l1-gs in host memory, l1-jacobi in CUDA memory";
+        if let Some(sm) = o.read_optional("smoother", smoother, pre)? {
+            self.smoother = Some(sm);
+        }
         let post = "smoother after the coarse correction";
         if let Some(s) = o.read_optional("post_smoother", "the adjoint of the smoother", post)? {
             self.post_smoother = Some(s);

@@ -248,6 +248,10 @@ Changes that users see. oxpetsc has not had a release yet.
 - Additive Schwarz keeps its subdomain matrix in CUDA memory (`Overlap::update_device`,
   `Overlap::device_matrix`).
 - With faer, LU in CUDA memory orders columns by nested dissection.
+- BoomerAMG runs in CUDA memory when hypre is built with CUDA: setup and solves on the device,
+  with hypre's GPU defaults (PMIS coarsening, l1-Jacobi). `boomeramg::Config::coarsening` and
+  `smoother` are now `Option`s, `None` for the default of the memory. Settings hypre does not
+  run on the GPU are refused with `Unsupported`.
 - CUDA kernels contract multiplies and adds (`--fmad=true`): faster, and results differ from
   the CPU's in rounding. `-device_mat_mult cpu_order` keeps the CPU's order of summation, no
   longer its bits.

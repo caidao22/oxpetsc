@@ -147,6 +147,16 @@ impl Cuda {
         dir.join("control").exists()
     }
 
+    /// Waits for all work on the device, on every stream, including libraries' own (hypre's).
+    ///
+    /// # Errors
+    ///
+    /// `Device` if the device reports an error.
+    #[track_caller]
+    pub fn synchronize(&self) -> Result<()> {
+        self.ctx.synchronize().map_err(device_error)
+    }
+
     /// The stream that all work on the device goes through.
     pub fn stream(&self) -> &Arc<CudaStream> {
         &self.stream

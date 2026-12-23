@@ -1155,6 +1155,26 @@ G1 and G2 come before M3.
     and maturity. The faer path stays: past about 1300 solves per factorization its solves
     win back the setup.
 
+30. **Decided: BoomerAMG on the GPU through hypre's own CUDA path** (2026-12-22). With
+    `-device cuda` and a hypre built with CUDA (`HYPRE_USING_GPU` in its configuration),
+    BoomerAMG sets up and solves in CUDA memory, as PCHYPRE does for `aijcusparse`.
+    - The IJ matrix is built from device arrays: a kernel gathers the values into hypre's
+      order, the pattern kept while the matrix's patterns stay. The vectors are lent as on the
+      host.
+    - Memory location and execution policy are set before each setup and solve, so host and
+      device solvers coexist. hypre runs on its own streams; the device is synchronized before
+      and after each call.
+    - Defaults in CUDA memory are hypre's GPU ones, PMIS coarsening and l1-Jacobi, as PCHYPRE's;
+      the host keeps HMIS and l1-Gauss-Seidel. Settings that hypre does not run on the GPU
+      (Falgout, CLJP, and Ruge-Stüben coarsening; classical, standard, and ext+i-cc
+      interpolation; Jacobi and CG smoothing) are refused with `Unsupported` instead of the
+      crashes they caused. Double precision only.
+    - ex2 matches PCHYPRE on C's CUDA build in 108 configurations on 1, 2, and 4 processes
+      (`make compare-cuda-hypre`).
+
+    The alternative was hypre on the host with copies at each application, or AmgX, which
+    C does not use and which adds another dependency.
+
 ## 15. GPUs
 
 NVIDIA GPUs come first, through CUDA. The design keeps the parts of PETSc and other libraries
@@ -1544,6 +1564,14 @@ with `-device cuda`, with ILU(0), LU, or Cholesky on the blocks. C factors ILU(0
   0.26.
 - ex19 with Newton and ILU(0) on 193x193 to 769x769 grids (`CONFIGS="newton+ilu newton+mg"`):
   totals 0.17 to 0.24 of C's time; with multigrid 0.24 to 0.54.
+
+**BoomerAMG in CUDA memory** (2026-12-22, decision 30). `make compare-cuda-hypre` matches
+PCHYPRE on C's CUDA build in 108 configurations. Timing (`HYPRE=1 GPU=1 GPU_TIME=1
+scripts/bench.py ex2`, CG and GMRES, 1000x1000 and 2000x2000, one process): totals 0.73 to 0.80
+of C's time, PCSetUp 0.68 to 0.85, KSPSolve 0.90 to 1.01. hypre's kernels are the same on both
+sides; the IJ assembly adds a sort of the entries that PETSc's direct conversion avoids. The
+PCApply event reads 1.5 to 1.7 times C's because its synchronization charges it the queued
+products before it.
 
 ## 16. Unstructured meshes
 

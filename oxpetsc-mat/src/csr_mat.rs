@@ -356,6 +356,53 @@ impl<T: Scalar> CsrMat<T> {
         r
     }
 
+    /// Copies values of the blocks in CUDA memory into `out` at device address `out`: entry
+    /// `k` is the diagonal block's value `src[k]`, or the off-diagonal block's value
+    /// `src[k] - n`, with `n` the diagonal block's entries.
+    ///
+    /// # Safety
+    ///
+    /// `out` must address `src.len()` entries of `T` in live memory of the matrix's device, and
+    /// each source must be below the blocks' entries.
+    ///
+    /// # Errors
+    ///
+    /// As [`CsrMat::with_device_blocks`], and `Device` if the kernel fails.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    pub unsafe fn gather_device_values(
+        &self,
+        src: &oxpetsc_vec::cuda::DeviceArray<u64>,
+        out: u64,
+    ) -> Result<()> {
+        let Some(cuda) = self.comm().device().cuda().cloned() else {
+            oxpetsc_core::bail!(Incompatible, "the matrix's communicator has no CUDA device");
+        };
+        self.with_device_blocks(|d, o| {
+            use oxpetsc_vec::cuda::KernelArg;
+            // SAFETY: ovl_fill_S reads the sources, each below the blocks' entries by the
+            // caller's contract (so never the null fetched values), and writes src.len()
+            // entries at out.
+            unsafe {
+                crate::cuda::overlap_kernel::<T>(
+                    &cuda,
+                    "ovl_fill",
+                    src.len(),
+                    &[
+                        KernelArg::U64(src.ptr()),
+                        KernelArg::U64(d.nnz as u64),
+                        KernelArg::U64(o.nnz as u64),
+                        KernelArg::U64(d.values),
+                        KernelArg::U64(o.values),
+                        KernelArg::U64(0),
+                        KernelArg::U64(src.len() as u64),
+                        KernelArg::U64(out),
+                    ],
+                )
+            }
+        })
+    }
+
     /// The star forest from owned columns to the off-diagonal block's columns
     /// ([`CsrMat::garray`]), which a product uses to fetch the entries of `x` it needs.
     pub fn column_sf(&self) -> &Sf {

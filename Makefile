@@ -15,8 +15,10 @@
 #   GPU with PETSc's CUDA build (-vec_type cuda -mat_type aijcusparse).
 # Usage: make compare-hypre PETSC_DIR=... PETSC_ARCH=...
 #   Compares ex2 with BoomerAMG against PETSc's PCHYPRE; PETSC_ARCH must have hypre.
+# Usage: make compare-cuda-hypre PETSC_DIR=... PETSC_ARCH=...
+#   The same on the GPU; PETSC_ARCH must have CUDA and hypre built for it.
 
-.PHONY: check check-cuda check-hypre compare compare-full compare-cuda compare-hypre
+.PHONY: check check-cuda check-hypre compare compare-full compare-cuda compare-hypre compare-cuda-hypre
 
 check:
 	cargo fmt --check
@@ -72,3 +74,6 @@ compare-cuda:
 
 compare-hypre:
 	HYPRE=1 scripts/compare-ex2.sh
+
+compare-cuda-hypre:
+	GPU=1 HYPRE=1 scripts/compare-ex2.sh

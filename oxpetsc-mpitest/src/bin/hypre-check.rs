@@ -76,7 +76,7 @@ fn main() -> Result<()> {
     // A W-cycle with hybrid Gauss-Seidel, backward after the coarse correction.
     let mut config = Config::default();
     config.cycle = Cycle::W;
-    config.smoother = Smoother::HybridGs;
+    config.smoother = Some(Smoother::HybridGs);
     let mut ksp = Ksp::<f32>::new(comm);
     ksp.set_rtol(1e-5)?.set_pc(Box::new(BoomerAmg::new(config)));
     let (its32, err) = solve(&mut ksp, &laplacian::<f32>(&layout, n, 0.0)?)?;

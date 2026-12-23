@@ -58,9 +58,10 @@ make compare-full PETSC_DIR=... PETSC_ARCH=...                 # every configura
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (189), ex29 (207), and ex19 (162) on the GPU against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
+make compare-cuda-hypre PETSC_DIR=... PETSC_ARCH=...           # ex2 with BoomerAMG on the GPU (108) against PCHYPRE on C's CUDA build
 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19|ex5adj|ex12|ex17|ex62|ex45|ex29|ex11; GMSH names gmsh); C_OPTS adds options to the C runs only; CONFIGS, GRIDS, and PROCS select runs
 GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing (ex2|ex19|ex29); GPU_TIME=1 adds -log_view_gpu_time
-HYPRE=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # BoomerAMG timing
+HYPRE=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # BoomerAMG timing; with GPU=1, on the GPU
 python3 scripts/readme_figures.py                              # README figures from the bench logs
 cargo test -p oxpetsc-ksp                                      # one crate
 ```
@@ -133,7 +134,9 @@ selects the launcher.
   Schwarz: totals 0.27 to 0.53 of C's CUDA build, PCApply 0.20 to 0.46; ex19 with ILU 0.17 to
   0.24. LU and Cholesky factor and solve on the device by NVIDIA's cuDSS (decision 29,
   `CUDSS_DIR`): LU setup 0.15 of C's time, solves 0.47 to 0.73.
-- Multigrid's Gauss-Seidel, BoomerAMG, FE, FV, TS, and field split stay on the host.
+- BoomerAMG runs on the GPU too, through hypre's CUDA path (decision 30; ex2 matches
+  PCHYPRE's GPU runs in 108 configurations, totals 0.73 to 0.80, setup 0.68 to 0.85).
+  Multigrid's Gauss-Seidel, FE, FV, TS, and field split stay on the host.
 - M4 step 1 is done: `Mesh` in `oxpetsc-dm` (triangles and tetrahedra, Gmsh MSH 2.2 and 4.1
   reader, VTU writer); test meshes are in `oxpetsc-dm/meshes`.
 - Solvers take problems through traits (decision 13): `Snes::solve(&mut problem, &mut x)` with

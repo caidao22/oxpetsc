@@ -32,7 +32,7 @@ BoomerAMG:
 | `-boomeramg_cycles` | `int` | `1` | cycles in each application |
 | `-boomeramg_max_levels` | `int` | `25` | most levels |
 | `-boomeramg_coarse_size` | `int` | `9` | largest coarsest level |
-| `-boomeramg_coarsening` | `(cljp\|ruge-stueben\|falgout\|pmis\|hmis)` | `hmis` | coarsening |
+| `-boomeramg_coarsening` | `(cljp\|ruge-stueben\|falgout\|pmis\|hmis)` | `hmis in host memory, pmis in CUDA memory` | coarsening |
 | `-boomeramg_strong_threshold` | `real` | `0.25` | fraction of the row's largest coupling that is strong |
 | `-boomeramg_max_row_sum` | `real` | `0.9` | row sum, relative to the diagonal, above which a row is weakly coupled |
 | `-boomeramg_aggressive_levels` | `int` | `0` | levels of aggressive coarsening |
@@ -40,7 +40,7 @@ BoomerAMG:
 | `-boomeramg_interpolation` | `(classical\|direct\|multipass\|ext+i\|ext+i-cc\|standard\|ext\|ext+i-mm\|ext+e-mm)` | `ext+i` | interpolation |
 | `-boomeramg_interp_max_entries` | `int` | `4` | most entries in a row of the interpolation (0 for no limit) |
 | `-boomeramg_interp_trunc` | `real` | `0` | fraction of the row's largest below which interpolation entries are dropped |
-| `-boomeramg_smoother` | `(jacobi\|l1-jacobi\|hybrid-gs\|hybrid-gs-backward\|hybrid-ssor\|l1-hybrid-ssor\|l1-gs\|l1-gs-backward\|chebyshev\|cg\|gaussian-elimination)` | `l1-gs` | smoother before the coarse correction |
+| `-boomeramg_smoother` | `(jacobi\|l1-jacobi\|hybrid-gs\|hybrid-gs-backward\|hybrid-ssor\|l1-hybrid-ssor\|l1-gs\|l1-gs-backward\|chebyshev\|cg\|gaussian-elimination)` | `l1-gs in host memory, l1-jacobi in CUDA memory` | smoother before the coarse correction |
 | `-boomeramg_post_smoother` | `(jacobi\|l1-jacobi\|hybrid-gs\|hybrid-gs-backward\|hybrid-ssor\|l1-hybrid-ssor\|l1-gs\|l1-gs-backward\|chebyshev\|cg\|gaussian-elimination)` | `the adjoint of the smoother` | smoother after the coarse correction |
 | `-boomeramg_coarse_solver` | `(jacobi\|l1-jacobi\|hybrid-gs\|hybrid-gs-backward\|hybrid-ssor\|l1-hybrid-ssor\|l1-gs\|l1-gs-backward\|chebyshev\|cg\|gaussian-elimination)` | `gaussian-elimination` | solver on the coarsest level |
 | `-boomeramg_sweeps` | `int` | `1` | sweeps of each smoother |

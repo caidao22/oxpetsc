@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 fn main() {
-    println!("cargo::rustc-check-cfg=cfg(hypre_bigint, hypre_mixedint)");
+    println!("cargo::rustc-check-cfg=cfg(hypre_bigint, hypre_mixedint, hypre_gpu)");
     println!("cargo::rerun-if-env-changed=HYPRE_DIR");
     if std::env::var_os("CARGO_FEATURE_HYPRE").is_none() {
         return;
@@ -46,6 +46,10 @@ fn main() {
         "oxpetsc needs hypre 2.33 or later, but {} gives HYPRE_RELEASE_NUMBER {release:?}",
         config.display()
     );
+    // hypre built for GPUs runs BoomerAMG on matrices in CUDA memory.
+    if defined("HYPRE_USING_GPU") {
+        println!("cargo::rustc-cfg=hypre_gpu");
+    }
     if defined("HYPRE_BIGINT") {
         println!("cargo::rustc-cfg=hypre_bigint");
     } else if defined("HYPRE_MIXEDINT") {
