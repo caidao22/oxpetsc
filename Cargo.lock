@@ -617,6 +617,7 @@ name = "oxpetsc-core"
 version = "0.1.0"
 dependencies = [
  "cudarc",
+ "libloading 0.9.1",
  "mpi-sys",
  "oxpetsc-kernel",
 ]

@@ -43,6 +43,8 @@ published.
 - GPU comparisons and timing: `PETSC_ARCH=arch-leapfrog-cuda-opt`.
 - Parallel FE timing needs ParMETIS: `PETSC_ARCH=arch-leapfrog-cuda-opt` (the double archs
   have no partitioner).
+- cuDSS (LU and Cholesky in CUDA memory): `CUDSS_DIR=$HOME/soft/cudss-1.0.0.35/nvidia/cu12`,
+  from the `nvidia-cudss-cu12` wheel; it needs the CUDA lib64 on `LD_LIBRARY_PATH`.
 - hypre comparisons and timing: `PETSC_ARCH=arch-leapfrog-cuda-opt` (hypre 3.2.1 built with
   CUDA; oxpetsc runs it on the host). `HYPRE_DIR` is the same directory.
 
@@ -50,7 +52,7 @@ published.
 
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
-make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
+make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH; CUDSS_DIR adds cuDSS
 make compare PETSC_DIR=... PETSC_ARCH=...                      # quick tier: each configuration once, about 3 minutes
 make compare-full PETSC_DIR=... PETSC_ARCH=...                 # every configuration, in parallel (JOBS, default the cores): ex2 (225), ex19 (279), ex14 (90), ex78 (30), ex12 (450), ex17 (332), ex62 (255), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (189), ex29 (207), and ex19 (162) on the GPU against C PETSc's CUDA build
@@ -129,7 +131,8 @@ selects the launcher.
   level-scheduled kernels of our own (`factor_cuda.rs`), rows of a point together, refactoring
   from the device block; Schwarz builds its subdomain matrix on the device. ex2 with ILU or
   Schwarz: totals 0.27 to 0.53 of C's CUDA build, PCApply 0.20 to 0.46; ex19 with ILU 0.17 to
-  0.24. LU and Cholesky factor on the host with faer and solve on the device.
+  0.24. LU and Cholesky factor and solve on the device by NVIDIA's cuDSS (decision 29,
+  `CUDSS_DIR`): LU setup 0.15 of C's time, solves 0.47 to 0.73.
 - Multigrid's Gauss-Seidel, BoomerAMG, FE, FV, TS, and field split stay on the host.
 - M4 step 1 is done: `Mesh` in `oxpetsc-dm` (triangles and tetrahedra, Gmsh MSH 2.2 and 4.1
   reader, VTU writer); test meshes are in `oxpetsc-dm/meshes`.

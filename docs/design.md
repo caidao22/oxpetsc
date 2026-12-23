@@ -1097,9 +1097,9 @@ G1 and G2 come before M3.
     overlap private to the preconditioner, which multigrid Schwarz smoothers could not reuse.
 28. **Decided: ILU(0) and triangular solves in CUDA memory by kernels of our own** (2026-12-22).
     Block Jacobi and additive Schwarz run with `-device cuda`, their subdomain solvers on the
-    device (`LocalPc::setup_device`). ILU(0) factors and solves there. LU and Cholesky factor on
-    the host with faer and solve on the device, the factors copied as rows. The kernels
-    (`factor_cuda.rs`):
+    device (`LocalPc::setup_device`). ILU(0) factors and solves there. LU and Cholesky use
+    cuDSS (decision 29), or factor on the host with faer and solve on the device, the factors
+    copied as rows. The kernels (`factor_cuda.rs`):
     - Rows are sorted by level (computed on the host), each level padded to whole warps. Warps
       claim 32 rows at a time from a counter, so a row waits only on rows claimed before it,
       by warps that run: no barrier between levels, which overlap. The threads launched, four
@@ -1130,6 +1130,30 @@ G1 and G2 come before M3.
     Results agree with the host's to rounding: matching its bits (the first version) made
     multi-unknown solves row by row. The alternatives were cuSPARSE's `csrilu02` and `SpSV`, as
     C uses, which are slower, and host solves, with two copies per application.
+
+29. **Decided: LU and Cholesky in CUDA memory by NVIDIA's cuDSS** (2026-12-22). With
+    `-device cuda`, cuDSS analyzes, factors, and solves on the device
+    (`-pc_factor_mat_solver_type cudss`, PETSc's name) when `libcudss.so.1` loads at run time
+    (`CUDSS_DIR` or the loader's path). oxpetsc does not link it, so builds need nothing. It
+    is the default when it loads.
+    - A new pattern is analyzed (the reordering on host threads, `-pc_factor_threads`,
+      by default the cores over the processes on the node); new values on the same pattern
+      refactor. The values come from the matrix's device block, without host copies.
+    - Deterministic mode is on (`-pc_factor_cudss_deterministic`): without it, solves on the
+      same matrix differ from run to run in the last places. It doubles the solve's time.
+    - General matrices use cuDSS's pivoting, which perturbs tiny pivots instead of failing;
+      Cholesky reports a pivot that is not positive as `ZeroPivot`.
+    - On ex2's 1000x1000 matrix (LU): analysis 1.0 s on 16 threads (3.3 s on one),
+      factorization 0.13 s, refactorization 0.11 s, solve 13.6 ms (6.7 ms without determinism).
+      faer's path took 17 to 18 s to set up and solves in 3 ms; C sets up in 8 s.
+    - Our nested dissection given as cuDSS's permutation made 1.7 times the fill and 37 times
+      the factorization time: cuDSS takes its parallelism from its own dissection tree.
+
+    The alternatives were a numeric factorization of our own on the device over a host
+    analysis, without pivoting as C's native LU, or with the pivots of a first host
+    factorization. Both keep our faster triangular solves; cuDSS was chosen for its pivoting
+    and maturity. The faer path stays: past about 1300 solves per factorization its solves
+    win back the setup.
 
 ## 15. GPUs
 
@@ -1514,8 +1538,10 @@ with `-device cuda`, with ILU(0), LU, or Cholesky on the blocks. C factors ILU(0
   PCApply 0.20 to 0.46, PCSetUp 0.28 to 0.57 (0.29 to 0.55, 0.27 to 0.56, 0.24 to 0.51, and
   0.24 to 0.41 before the grouped units, contracted multiply-adds, and setups from device
   blocks).
-- Direct solves, one process, 1000x1000 (C factors on the host and solves with `SpSV`): LU
-  solves take 0.73 of C's time and setup 2.3 times, Cholesky solves 1.17 times and setup 0.26.
+- Direct solves, one process, 1000x1000 (C factors on the host and solves with `SpSV`): with
+  cuDSS (decision 29), LU sets up in 0.15 of C's time and solves in 0.47 to 0.73; with faer,
+  LU solves took 0.73 of C's time and setup 2.3 times, Cholesky solves 1.17 times and setup
+  0.26.
 - ex19 with Newton and ILU(0) on 193x193 to 769x769 grids (`CONFIGS="newton+ilu newton+mg"`):
   totals 0.17 to 0.24 of C's time; with multigrid 0.24 to 0.54.
 

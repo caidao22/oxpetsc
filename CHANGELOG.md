@@ -241,6 +241,10 @@ Changes that users see. oxpetsc has not had a release yet.
   refactors from its values in CUDA memory without a host copy.
 - `Sf::reduce_add_device` adds leaves into roots in CUDA memory, in the host's order.
   `Overlap::restrict_device` and `prolong_device` move vectors in CUDA memory.
+- LU and Cholesky in CUDA memory use NVIDIA's cuDSS when `libcudss.so.1` loads at run time
+  (`CUDSS_DIR`): analysis, factorization, and solves on the device. Options
+  `-pc_factor_mat_solver_type cudss|faer`, `-pc_factor_cudss_deterministic`, and
+  `-pc_factor_threads`; `DirectConfig` and `Direct::with_config` in code.
 - Additive Schwarz keeps its subdomain matrix in CUDA memory (`Overlap::update_device`,
   `Overlap::device_matrix`).
 - With faer, LU in CUDA memory orders columns by nested dissection.

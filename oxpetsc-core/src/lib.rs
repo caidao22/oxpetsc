@@ -15,6 +15,8 @@ pub mod cfmt;
 pub mod comm;
 #[cfg(feature = "cuda")]
 pub mod cuda;
+#[cfg(feature = "cuda")]
+pub mod cudss;
 mod device;
 pub mod env;
 pub mod error;

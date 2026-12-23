@@ -17,6 +17,7 @@ pub struct Cuda {
     // destroyed before the stream and context they use.
     cusparse: Mutex<Option<Cusparse>>,
     cusolver: Mutex<Option<Cusolver>>,
+    cudss: Mutex<Option<crate::cudss::CudssHandle>>,
     ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
     arch: String,
@@ -105,6 +106,7 @@ impl Cuda {
         let cuda = Cuda {
             cusparse: Mutex::default(),
             cusolver: Mutex::default(),
+            cudss: Mutex::default(),
             ctx,
             stream,
             arch: format!("sm_{major}{minor}"),
@@ -251,6 +253,28 @@ impl Cuda {
             *slot = Some(Cusolver::new(&self.stream)?);
         }
         f(slot.as_ref().expect("made above").0)
+    }
+
+    /// Runs `f` with cuDSS, the device's cuDSS handle (made on first use, bound to the stream),
+    /// and whether the handle can use host threads, as [`Cuda::with_cusparse`].
+    ///
+    /// # Errors
+    ///
+    /// - `Device` if cuDSS cannot be loaded or fails to start.
+    /// - The error of `f`.
+    #[track_caller]
+    pub fn with_cudss<R>(
+        &self,
+        f: impl FnOnce(&'static crate::cudss::Api, crate::cudss::Handle, bool) -> Result<R>,
+    ) -> Result<R> {
+        self.ctx.bind_to_thread().map_err(device_error)?;
+        let mut slot = self.cudss.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            let stream = self.stream.cu_stream() as *mut std::ffi::c_void;
+            *slot = Some(crate::cudss::CudssHandle::new(stream)?);
+        }
+        let h = slot.as_ref().expect("made above");
+        f(crate::cudss::api()?, h.0, h.1)
     }
 
     /// Runs `launch`, which queues work on the stream. With [`log::gpu_timing`](crate::log::gpu_timing)

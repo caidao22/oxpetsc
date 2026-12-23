@@ -134,7 +134,8 @@ this figure from its logs.
   multigrid (ex29), whole runs take 0.46 to 0.59 of C's time, the setup 0.39 to 0.54, and the
   solve 0.69 to 0.72 with V-cycles and 0.36 to 0.38 with W-cycles. Smoothed aggregation against
   GAMG on ex2: whole runs 0.31 to 0.45, setup 0.17 to 0.29, solve 0.59 to 0.63. ILU(0) and
-  additive Schwarz on ex2: whole runs 0.27 to 0.53, preconditioner 0.20 to 0.46. ex19 with its
+  additive Schwarz on ex2: whole runs 0.27 to 0.53, preconditioner 0.20 to 0.46. LU by
+  cuDSS: setup 0.15 of C's time, solves 0.47 to 0.73. ex19 with its
   residual, AD Jacobian, and matrix assembly on the GPU: whole runs 0.25 to 0.55 of C's time,
   Newton solves 0.27 to 0.43, Jacobians 0.02 to 0.07 of C's finite-difference ones; with ILU(0),
   whole runs 0.17 to 0.24.
@@ -276,8 +277,8 @@ the CUDA `lib64` directory on `LD_LIBRARY_PATH`.
   products, transposes, interpolations, and the aggregation run there, and the cycle applies
   Chebyshev smoothing and the coarse inverse in one kernel.
 - Block Jacobi and additive Schwarz run on the device with ILU(0), LU, or Cholesky blocks.
-  ILU(0) factors and solves there, the rows of a point together. LU and Cholesky factor on
-  the host with faer and solve there. Schwarz keeps its subdomain matrices on the device.
+  ILU(0) factors and solves there, the rows of a point together. LU and Cholesky factor and
+  solve there by NVIDIA's cuDSS when it loads (`CUDSS_DIR`), or factor on the host with faer. Schwarz keeps its subdomain matrices on the device.
 - Pointwise residuals run on the device with their AD Jacobians and products, bit for bit as
   on the CPU. The residual lives in a file of its own, which the program includes as a module
   and the build script also compiles for the GPU (`oxpetsc_build::point_functions`; see

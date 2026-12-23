@@ -5,16 +5,35 @@ use num_complex::Complex;
 use oxpetsc::cuda::DeviceArray;
 use oxpetsc::mg::{CoarseSolver, Config};
 use oxpetsc::{
-    Asm, AsmConfig, AsmType, BlockPc, Boundary, Comm, CsrMat, Da, DaBuilder, Device, Direct, Env,
-    Factorization, GlobalIndex, GridResidual, Ilu0, Jacobi, Ksp, KspType, Layout, MatBuilder,
-    MatMultKernel, MemSpace, Mg, NodeBlocks, NonlinearProblem, NullSpace, Pc, PointFunction,
-    Product, RealScalar, Result, Scalar, Sf, SfDeviceBuffers, Stencil, Vector,
+    Asm, AsmConfig, AsmType, BlockPc, Boundary, Comm, CsrMat, Da, DaBuilder, Device, Direct,
+    DirectConfig, Env, FactorSolver, Factorization, GlobalIndex, GridResidual, Ilu0, Jacobi, Ksp,
+    KspType, Layout, MatBuilder, MatMultKernel, MemSpace, Mg, NodeBlocks, NonlinearProblem,
+    NullSpace, Pc, PointFunction, Product, RealScalar, Result, Scalar, Sf, SfDeviceBuffers,
+    Stencil, Vector,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
-/// A direct solve of `kind`.
+// The library of direct solves in CUDA memory: faer or cuDSS.
+static LIBRARY: AtomicU8 = AtomicU8::new(0);
+
+/// A direct solve by the library that `LIBRARY` selects.
 fn direct<T: Scalar>(kind: Factorization) -> Box<Direct<T>> {
-    Box::new(Direct::new(kind))
+    let mut config = DirectConfig::default();
+    config.solver = Some(match LIBRARY.load(Ordering::Relaxed) {
+        1 => FactorSolver::Cudss,
+        _ => FactorSolver::Faer,
+    });
+    Box::new(Direct::with_config(kind, config))
+}
+
+/// The libraries to check direct solves with: faer, and cuDSS when it loads.
+fn libraries() -> Vec<u8> {
+    let mut v = vec![0];
+    if oxpetsc::cudss::api().is_ok() {
+        v.push(1);
+    }
+    v
 }
 
 #[path = "../kernels/coupled.rs"]
@@ -806,11 +825,15 @@ fn main() -> Result<()> {
     grid_matrices(world, &gpu)?;
     point_functions(world, &gpu)?;
     let its = solve(world, &gpu)?;
-    local_solvers(world, &gpu)?;
-    typed_solvers::<f32>(world, &gpu)?;
-    typed_solvers::<f64>(world, &gpu)?;
-    typed_solvers::<Complex<f32>>(world, &gpu)?;
-    typed_solvers::<Complex<f64>>(world, &gpu)?;
+    let libraries = libraries();
+    for &library in &libraries {
+        LIBRARY.store(library, Ordering::Relaxed);
+        local_solvers(world, &gpu)?;
+        typed_solvers::<f32>(world, &gpu)?;
+        typed_solvers::<f64>(world, &gpu)?;
+        typed_solvers::<Complex<f32>>(world, &gpu)?;
+        typed_solvers::<Complex<f64>>(world, &gpu)?;
+    }
     let mg = multigrid(world, &gpu)?;
     let neumann = singular(world, &gpu)?;
     // Device buffers straight through MPI, when it reads and writes CUDA memory.
@@ -827,8 +850,9 @@ fn main() -> Result<()> {
     if world.rank() == 0 {
         println!(
             "gpu-check: ok on {} processes, cg iterations {its}, with aggregation {mg:?}, \
-             singular {neumann}, gpu-aware MPI {aware}",
-            world.size()
+             singular {neumann}, gpu-aware MPI {aware}, cuDSS {}",
+            world.size(),
+            libraries.len() > 1
         );
     }
     env.finalize()

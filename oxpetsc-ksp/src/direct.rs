@@ -6,7 +6,7 @@ use faer::sparse::linalg::{LuError, cholesky, lu};
 use faer::sparse::{FaerError, SparseColMatRef, SymbolicSparseColMatRef};
 use faer::traits::ComplexField;
 use faer::{Conj, MatMut, Par, Side};
-use oxpetsc_core::{Complex, Result, Scalar, bail, ensure, log};
+use oxpetsc_core::{Complex, Prefixed, Result, Scalar, bail, ensure, log, option_choices};
 use oxpetsc_mat::Csr;
 use std::sync::Mutex;
 
@@ -20,6 +20,76 @@ pub enum Factorization {
     Cholesky,
 }
 
+/// The library that factors for vectors in CUDA memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactorSolver {
+    /// faer on the host; the solves run on the device.
+    Faer,
+    /// NVIDIA's cuDSS, loaded at run time: analysis, factorization, and solves on the device.
+    Cudss,
+}
+
+option_choices!(FactorSolver {
+    "faer" => FactorSolver::Faer,
+    "cudss" => FactorSolver::Cudss,
+});
+
+/// The settings of direct solves. Start from [`DirectConfig::default`] and change fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DirectConfig {
+    /// The library for vectors in CUDA memory: by default cuDSS when it loads, else faer. Host
+    /// memory always uses faer.
+    pub solver: Option<FactorSolver>,
+    /// cuDSS: factors and solves that repeat bit for bit, whose solves take up to twice as long.
+    pub deterministic: bool,
+    /// The host threads of cuDSS's reordering; by default the cores over the processes on the
+    /// node.
+    pub threads: Option<usize>,
+}
+
+impl Default for DirectConfig {
+    fn default() -> Self {
+        DirectConfig {
+            solver: None,
+            deterministic: true,
+            threads: None,
+        }
+    }
+}
+
+impl DirectConfig {
+    /// Reads the `-pc_factor_*` options, starting from `self`.
+    ///
+    /// # Errors
+    ///
+    /// `Options` if an option has an invalid value.
+    pub fn read(mut self, opts: &Prefixed) -> Result<DirectConfig> {
+        opts.section("Direct solves (LU, Cholesky)");
+        let o = opts.with_prefix("pc_factor_");
+        self.solver = o
+            .read_optional(
+                "mat_solver_type",
+                "cudss in CUDA memory when it loads, else faer",
+                "library that factors",
+            )?
+            .or(self.solver);
+        self.deterministic = o.read(
+            "cudss_deterministic",
+            self.deterministic,
+            "cuDSS factors and solves that repeat bit for bit",
+        )?;
+        self.threads = o
+            .read_optional(
+                "threads",
+                "the cores over the processes on the node",
+                "host threads of the reordering in CUDA memory",
+            )?
+            .or(self.threads);
+        Ok(self)
+    }
+}
+
 /// A sparse direct solve, `B = A^-1`, by the faer crate (PETSc's `-pc_type lu` and
 /// `-pc_type cholesky`).
 ///
@@ -28,11 +98,16 @@ pub enum Factorization {
 /// [`Ilu0`](crate::Ilu0), the analyses of two patterns are kept. faer supports `f32`, `f64`, and
 /// their complex types; other scalar types give `Unsupported`.
 ///
-/// For vectors in CUDA memory ([`LocalPc::setup_device`]), the factors are computed on the host
-/// and the solves run on the device; LU then uses faer's simplicial factorization with columns
-/// in nested dissection order, since faer keeps its supernodal LU factors private.
+/// For vectors in CUDA memory ([`LocalPc::setup_device`]), LU and Cholesky factor and solve on
+/// the device by cuDSS when it loads ([`DirectConfig::solver`]). With faer there, the factors are computed on the host and the solves run on the device; LU then
+/// uses faer's simplicial factorization with columns in nested dissection order, since faer
+/// keeps its supernodal LU factors private.
 pub struct Direct<T> {
     kind: Factorization,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    config: DirectConfig,
+    #[cfg(feature = "cuda")]
+    cudss: Option<crate::cudss::CudssFactors<T>>,
     typed: Option<Typed>,
     flops: f64,
     // Whether the factors are for solves in CUDA memory, and their copy there.
@@ -605,8 +680,16 @@ impl<F: Scalar + ComplexField> Slots<F> {
 impl<T: Scalar> Direct<T> {
     /// Creates a direct solve to set up.
     pub fn new(kind: Factorization) -> Self {
+        Direct::with_config(kind, DirectConfig::default())
+    }
+
+    /// Creates a direct solve with `config`.
+    pub fn with_config(kind: Factorization, config: DirectConfig) -> Self {
         Direct {
             kind,
+            config,
+            #[cfg(feature = "cuda")]
+            cudss: None,
             typed: None,
             flops: 0.0,
             device: false,
@@ -623,6 +706,48 @@ impl<T: Scalar> Direct<T> {
     /// If the solve is not set up.
     pub fn apply_transpose(&self, x: &[T], y: &mut [T]) {
         self.solve(x, y, true);
+    }
+
+    /// The library that factors for vectors in CUDA memory.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    fn device_solver(&self) -> Result<FactorSolver> {
+        Ok(match self.config.solver {
+            Some(FactorSolver::Cudss) => {
+                oxpetsc_core::cudss::api()?;
+                FactorSolver::Cudss
+            }
+            Some(FactorSolver::Faer) => FactorSolver::Faer,
+            None if oxpetsc_core::cudss::api().is_ok() => FactorSolver::Cudss,
+            None => FactorSolver::Faer,
+        })
+    }
+
+    /// Factors `src` with cuDSS, analyzing its pattern first if it is new.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    fn setup_cudss(
+        &mut self,
+        cuda: &std::sync::Arc<oxpetsc_core::cuda::Cuda>,
+        pattern: u64,
+        src: &crate::cudss::Source<'_, T>,
+    ) -> Result<()> {
+        self.on_device = None;
+        self.typed = None;
+        if self.cudss.as_ref().map(|f| f.pattern()) != Some(pattern) {
+            self.cudss = None;
+            self.cudss = Some(crate::cudss::CudssFactors::new(
+                cuda,
+                self.kind,
+                &self.config,
+                pattern,
+                src,
+            )?);
+        }
+        let f = self.cudss.as_mut().expect("made above");
+        f.factor(src)?;
+        self.flops = f.flops();
+        Ok(())
     }
 
     fn solve(&self, x: &[T], y: &mut [T], transpose: bool) {
@@ -689,6 +814,10 @@ impl<T: Scalar> LocalPc<T> for Direct<T> {
         let Some(cuda) = layout.comm().device().cuda() else {
             bail!(Unsupported, "the layout's communicator has no CUDA device");
         };
+        if self.device_solver()? == FactorSolver::Cudss {
+            return self.setup_cudss(cuda, a.pattern_id(), &crate::cudss::Source::Host(a));
+        }
+        self.cudss = None;
         self.on_device = None;
         self.device = true;
         let result = self.setup(a);
@@ -708,11 +837,36 @@ impl<T: Scalar> LocalPc<T> for Direct<T> {
 
     #[cfg(feature = "cuda")]
     #[track_caller]
+    fn setup_device_block(&mut self, pmat: &oxpetsc_mat::CsrMat<T>) -> Result<()> {
+        let Some(cuda) = pmat.comm().device().cuda().cloned() else {
+            bail!(Unsupported, "the matrix's communicator has no CUDA device");
+        };
+        let solver = self.device_solver()?;
+        if solver == FactorSolver::Faer {
+            return self.setup_device(pmat.diag_block(), pmat.rows());
+        }
+        let pattern = pmat.pattern_ids().0;
+        pmat.with_device_blocks(|diag, _| {
+            self.setup_cudss(&cuda, pattern, &crate::cudss::Source::Device(diag))
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    #[track_caller]
     fn apply_vectors(
         &self,
         x: &oxpetsc_vec::Vector<T>,
         y: &mut oxpetsc_vec::Vector<T>,
     ) -> Result<()> {
+        if let Some(f) = &self.cudss {
+            let (Some(src), Some(dst)) = (x.device_ptr(), y.device_ptr_mut()) else {
+                bail!(Unsupported, "the vectors are not in CUDA memory");
+            };
+            // SAFETY: both vectors hold the n entries of the factored matrix in CUDA memory.
+            unsafe { f.apply(src, dst)? };
+            log::add_flops(self.flops);
+            return Ok(());
+        }
         let Some(d) = &self.on_device else {
             bail!(
                 ArgWrong,

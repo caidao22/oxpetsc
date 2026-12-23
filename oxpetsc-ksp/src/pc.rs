@@ -222,9 +222,17 @@ pub(crate) fn default_type(comm: &Comm) -> PcType {
 }
 
 /// The preconditioner options: types left out take the defaults when the preconditioner is built.
+/// The settings of direct solves, which exist with faer.
+#[cfg(feature = "faer")]
+type FactorConfig = crate::DirectConfig;
+#[cfg(not(feature = "faer"))]
+type FactorConfig = ();
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PcConfig {
     ty: Option<PcType>,
+    factor: FactorConfig,
+    sub_factor: FactorConfig,
     precision: Option<Precision>,
     sub_ty: Option<PcType>,
     sub_precision: Option<Precision>,
@@ -249,6 +257,8 @@ impl PcConfig {
         )?;
         let mut config = PcConfig {
             ty,
+            factor: FactorConfig::default(),
+            sub_factor: FactorConfig::default(),
             amg: None,
             asm: None,
             mg: None,
@@ -265,6 +275,16 @@ impl PcConfig {
                 "precision of the block preconditioner",
             )?,
         };
+        #[cfg(feature = "faer")]
+        {
+            let direct = |t: Option<PcType>| matches!(t, Some(PcType::Lu | PcType::Cholesky));
+            if direct(ty) {
+                config.factor = config.factor.read(opts)?;
+            }
+            if direct(config.sub_ty) {
+                config.sub_factor = config.sub_factor.read(&sub)?;
+            }
+        }
         match ty {
             Some(PcType::BoomerAmg) => {
                 config.amg = Some(crate::boomeramg::Config::default().read(opts)?);
@@ -337,7 +357,11 @@ impl PcConfig {
                     Options,
                     "sub_pc_type cannot be bjacobi or asm"
                 );
-                let local = local_in(ty, self.sub_precision.unwrap_or(precision))?;
+                let local = local_in(
+                    ty,
+                    self.sub_precision.unwrap_or(precision),
+                    &self.sub_factor,
+                )?;
                 return Ok(Built::Other(Box::new(crate::Asm::new(
                     self.asm.unwrap_or_default(),
                     local,
@@ -350,9 +374,13 @@ impl PcConfig {
                     Options,
                     "sub_pc_type cannot be bjacobi"
                 );
-                local_in(ty, self.sub_precision.unwrap_or(precision))?
+                local_in(
+                    ty,
+                    self.sub_precision.unwrap_or(precision),
+                    &self.sub_factor,
+                )?
             }
-            ty => local_in(ty, precision)?,
+            ty => local_in(ty, precision, &self.factor)?,
         };
         Ok(Built::Other(Box::new(BlockPc::new(local))))
     }
@@ -386,23 +414,34 @@ impl<T: Scalar> std::ops::DerefMut for Built<T> {
 }
 
 #[track_caller]
-fn local_in<T: Scalar>(ty: PcType, precision: Precision) -> Result<Box<dyn LocalPc<T>>> {
+fn local_in<T: Scalar>(
+    ty: PcType,
+    precision: Precision,
+    factor: &FactorConfig,
+) -> Result<Box<dyn LocalPc<T>>> {
     Ok(match precision {
-        Precision::Same => local(ty)?,
-        Precision::Single => Box::new(SinglePrecision::<T>::new(local(ty)?)),
+        Precision::Same => local(ty, factor)?,
+        Precision::Single => Box::new(SinglePrecision::<T>::new(local(ty, factor)?)),
     })
 }
 
 #[track_caller]
-fn local<T: Scalar>(ty: PcType) -> Result<Box<dyn LocalPc<T>>> {
+#[cfg_attr(not(feature = "faer"), allow(unused_variables))]
+fn local<T: Scalar>(ty: PcType, factor: &FactorConfig) -> Result<Box<dyn LocalPc<T>>> {
     Ok(match ty {
         PcType::None => Box::new(PcNone),
         PcType::Jacobi => Box::new(Jacobi::new()),
         PcType::Ilu | PcType::BJacobi => Box::new(Ilu0::new()),
         #[cfg(feature = "faer")]
-        PcType::Lu => Box::new(crate::Direct::new(crate::Factorization::Lu)),
+        PcType::Lu => Box::new(crate::Direct::with_config(
+            crate::Factorization::Lu,
+            *factor,
+        )),
         #[cfg(feature = "faer")]
-        PcType::Cholesky => Box::new(crate::Direct::new(crate::Factorization::Cholesky)),
+        PcType::Cholesky => Box::new(crate::Direct::with_config(
+            crate::Factorization::Cholesky,
+            *factor,
+        )),
         #[cfg(not(feature = "faer"))]
         PcType::Lu | PcType::Cholesky => {
             bail!(

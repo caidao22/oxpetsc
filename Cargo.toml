@@ -39,6 +39,7 @@ oxpetsc-fv = { path = "oxpetsc-fv", default-features = false }
 mpi-sys = "0.2.4"
 num-complex = "0.4"
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
+libloading = "0.9.1"
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cusparse", "cusolver", "dynamic-loading", "cuda-12080"] }
 
 [workspace.lints.rust]

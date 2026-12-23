@@ -8,6 +8,8 @@
 mod asm;
 pub mod boomeramg;
 mod cg;
+#[cfg(all(feature = "cuda", feature = "faer"))]
+mod cudss;
 #[cfg(feature = "faer")]
 mod direct;
 #[cfg(feature = "cuda")]
@@ -25,7 +27,7 @@ pub use asm::{Asm, AsmConfig, AsmType};
 #[cfg(feature = "hypre")]
 pub use boomeramg::BoomerAmg;
 #[cfg(feature = "faer")]
-pub use direct::{Direct, Factorization};
+pub use direct::{Direct, DirectConfig, FactorSolver, Factorization};
 pub use fieldsplit::{FieldSplit, SchurFactType, SchurPre, Split, SplitType};
 pub use ksp::{ConvergedReason, Ksp, KspType, SolveInfo};
 pub use mg::{Hierarchy, Mg};
@@ -36,6 +38,8 @@ pub use pc::{BlockPc, Ilu0, Jacobi, LocalPc, Pc, PcNone, PcType, Precision, Sing
 mod tests {
     /// The options table in the crate documentation matches the options the objects read. Run
     /// with `OXPETSC_BLESS=1` to rewrite it.
+    // The table lists the direct solvers' options, which need faer.
+    #[cfg(feature = "faer")]
     #[test]
     fn options_table_is_current() {
         let options = oxpetsc_core::Options::new();
@@ -52,6 +56,13 @@ mod tests {
         crate::pc::PcConfig::read(&asm.with_prefix("")).unwrap();
         table.push_str(
             asm.table(&["Additive Schwarz (ASM)"])
+                .trim_start_matches("# Options\n"),
+        );
+        let lu = oxpetsc_core::Options::new();
+        lu.parse_str("-pc_type lu");
+        crate::pc::PcConfig::read(&lu.with_prefix("")).unwrap();
+        table.push_str(
+            lu.table(&["Direct solves (LU, Cholesky)"])
                 .trim_start_matches("# Options\n"),
         );
         let mg = oxpetsc_core::Options::new();

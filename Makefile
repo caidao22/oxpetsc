@@ -1,7 +1,8 @@
 # Usage: make check
 #   Checks formatting, lints, documentation, and tests, with MPI and without (--no-default-features).
 # Usage: make check-cuda
-#   Runs the tests that need a CUDA GPU. NVRTC must be on LD_LIBRARY_PATH.
+#   Runs the tests that need a CUDA GPU. NVRTC must be on LD_LIBRARY_PATH. With CUDSS_DIR (or
+#   libcudss.so.1 on LD_LIBRARY_PATH), direct solves are checked with cuDSS too.
 # Usage: make check-hypre HYPRE_DIR=...
 #   Lints and tests the hypre feature. $HYPRE_DIR/lib must be on LD_LIBRARY_PATH.
 # Usage: make compare PETSC_DIR=... PETSC_ARCH=...
