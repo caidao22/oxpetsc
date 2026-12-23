@@ -17,6 +17,7 @@ mod factor_cuda;
 mod fieldsplit;
 mod gmres;
 mod ksp;
+mod matched;
 pub mod mg;
 mod null_space;
 #[cfg(feature = "faer")]
@@ -32,6 +33,7 @@ pub use boomeramg::BoomerAmg;
 pub use direct::{Direct, DirectConfig, FactorSolver, Factorization};
 pub use fieldsplit::{FieldSplit, SchurFactType, SchurPre, Split, SplitType};
 pub use ksp::{ConvergedReason, Ksp, KspType, SolveInfo};
+pub use matched::{Matched, MatchingMode};
 pub use mg::{Hierarchy, Mg};
 pub use null_space::NullSpace;
 pub use pc::{BlockPc, Ilu0, Jacobi, LocalPc, Pc, PcNone, PcType, Precision, SinglePrecision};

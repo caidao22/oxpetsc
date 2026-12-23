@@ -137,6 +137,9 @@ selects the launcher.
   (decision 32; the default, `-pc_factor_mat_solver_type oxpetsc`; LU pivots
   statically): whole runs 0.04 to 0.10 of C's time, solves 0.07 to 0.34, setup 0.53 to 0.56
   and solves 0.40 to 0.56 of cuDSS's (decision 29, `CUDSS_DIR`, on request).
+- Matchings are done (decision 33): MC64's maximum product matching (`Matching`, oxpetsc-mat)
+  under ILU(0), Jacobi, and our GPU LU (`Matched`, `-pc_matching auto`), kept across setups
+  while the pattern stays; on zero diagonals our LU then solves to 1.2e-12 in one iteration.
 - The rest of the solvers run on the GPU too: BoomerAMG through hypre's CUDA path (decision
   30; ex2 matches PCHYPRE's GPU runs in 108 configurations, totals 0.73 to 0.80, setup 0.68 to
   0.85) and multigrid's Gauss-Seidel as multicolor sweeps (decision 31; ex29 within one

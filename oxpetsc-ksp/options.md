@@ -23,6 +23,8 @@ Preconditioner (PC):
 | `-pc_precision` | `(same\|single)` | `same` | precision of the preconditioner inside the solve |
 | `-sub_pc_type` | `(none\|jacobi\|ilu\|bjacobi\|asm\|lu\|cholesky\|boomeramg\|mg\|sa\|fieldsplit)` | `ilu` | block preconditioner of bjacobi and asm |
 | `-sub_pc_precision` | `(same\|single)` | `the -pc_precision value` | precision of the block preconditioner |
+| `-pc_matching` | `(none\|auto\|always)` | `auto` | row permutation to a large diagonal for ilu, jacobi, and lu without pivoting |
+| `-sub_pc_matching` | `(none\|auto\|always)` | `the -pc_matching value` | row permutation of the block preconditioner |
 
 BoomerAMG:
 

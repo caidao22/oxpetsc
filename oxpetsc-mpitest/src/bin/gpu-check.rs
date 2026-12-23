@@ -7,9 +7,9 @@ use oxpetsc::mg::{CoarseSolver, Config, Smoother};
 use oxpetsc::{
     Asm, AsmConfig, AsmType, BlockPc, Boundary, Comm, CsrMat, Da, DaBuilder, Device, Direct,
     DirectConfig, Env, FactorSolver, Factorization, GaussSeidel, GlobalIndex, GridResidual, Ilu0,
-    Jacobi, Ksp, KspType, Layout, MatBuilder, MatMultKernel, MemSpace, Mg, NodeBlocks,
-    NonlinearProblem, NullSpace, Pc, PointFunction, Product, RealScalar, Result, Scalar, Sf,
-    SfDeviceBuffers, Stencil, Vector,
+    Jacobi, Ksp, KspType, Layout, MatBuilder, MatMultKernel, Matched, MatchingMode, MemSpace, Mg,
+    NodeBlocks, NonlinearProblem, NullSpace, Pc, PointFunction, Product, RealScalar, Result,
+    Scalar, Sf, SfDeviceBuffers, Stencil, Vector,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -550,6 +550,69 @@ fn big_cholesky(host: &Comm, gpu: &Comm) -> Result<()> {
     Ok(())
 }
 
+/// A grid on each process whose even rows have zero diagonals.
+fn zero_diagonals(comm: &Comm) -> Result<CsrMat<f64>> {
+    let (m, n) = (40_i64, 30_i64);
+    let layout = Layout::from_local(comm, (m * n) as usize)?;
+    let mut b = MatBuilder::<f64>::square(&layout);
+    let first = layout.start();
+    for row in layout.start()..layout.end() {
+        let (i, j) = ((row - first) / n, (row - first) % n);
+        b.add(row, row, if row % 2 == 0 { 0.0 } else { 4.0 })?;
+        for (r, c) in [(i - 1, j), (i + 1, j), (i, j - 1), (i, j + 1)] {
+            if (0..m).contains(&r) && (0..n).contains(&c) {
+                b.add(row, first + r * n + c, -1.0 - 0.1 * f64::from(c > j))?;
+            }
+        }
+    }
+    b.assemble()
+}
+
+/// On zero diagonals, our LU in CUDA memory with a matching solves to rounding, and without
+/// one raises pivots and still converges; ILU(0) with a matching agrees with the host's.
+fn zero_pivots(host: &Comm, gpu: &Comm) -> Result<()> {
+    let a = zero_diagonals(gpu)?;
+    let layout = a.rows().clone();
+    let rhs = Vector::from_vec(&layout, local_values(&layout, 2.0))?;
+    for (mode, tol) in [(MatchingMode::Auto, 1e-10), (MatchingMode::None, 1e-6)] {
+        let mut config = DirectConfig::default();
+        config.solver = Some(FactorSolver::Oxpetsc);
+        let lu = Box::new(Direct::<f64>::with_config(Factorization::Lu, config));
+        let mut ksp = Ksp::new(gpu);
+        ksp.set_type(KspType::Gmres)
+            .set_max_it(50)
+            .set_rtol(1e-12)?;
+        ksp.set_pc(Box::new(BlockPc::new(Box::new(Matched::new(lu, mode)))));
+        let mut x = Vector::new(&layout);
+        let info = ksp.solve(&a, &rhs, &mut x)?;
+        assert!(info.reason.converged(), "{mode:?}: {:?}", info.reason);
+        let mut r = Vector::new(&layout);
+        a.mult(&x, &mut r)?;
+        r.axpy(-1.0, &rhs)?;
+        // Raised pivots make the factors ill-conditioned, which limits the true residual.
+        let rel = r.norm(oxpetsc::NormType::Two)? / rhs.norm(oxpetsc::NormType::Two)?;
+        assert!(rel < tol, "{mode:?}: relative residual {rel}");
+    }
+    let mut outs = Vec::new();
+    for comm in [host, gpu] {
+        let a = zero_diagonals(comm)?;
+        let layout = a.rows().clone();
+        let x = Vector::from_vec(&layout, local_values(&layout, 1.0))?;
+        let mut y = Vector::new(&layout);
+        let mut pc = BlockPc::new(Box::new(Matched::new(
+            Box::new(Ilu0::new()),
+            MatchingMode::Auto,
+        )));
+        pc.setup(&a)?;
+        pc.apply(&x, &mut y)?;
+        outs.push(y.host_view().to_vec());
+    }
+    for (a, b) in outs[0].iter().zip(&outs[1]) {
+        assert!((a - b).abs() <= 1e-10 * (1.0 + a.abs()), "{a} {b}");
+    }
+    Ok(())
+}
+
 /// ILU(0), Cholesky, and LU in CUDA memory agree with the host's to rounding, for scalar type
 /// `T`, on a Hermitian grid matrix (Hermitian for complex `T`).
 fn typed_solvers<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
@@ -934,6 +997,7 @@ fn main() -> Result<()> {
     let its = solve(world, &gpu)?;
     let libraries = libraries();
     big_cholesky(world, &gpu)?;
+    zero_pivots(world, &gpu)?;
     for &library in &libraries {
         LIBRARY.store(library, Ordering::Relaxed);
         local_solvers(world, &gpu)?;

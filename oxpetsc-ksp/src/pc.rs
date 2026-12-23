@@ -92,6 +92,13 @@ pub trait LocalPc<T: Scalar>: Send + Sync {
     fn needs_matrix(&self) -> bool {
         true
     }
+    /// Whether the preconditioner needs no [`Matched`](crate::Matched) row permutation for
+    /// vectors in host memory or, with `device`, in CUDA memory: it exchanges rows itself
+    /// (partial pivoting), or it needs the matrix's symmetry (Cholesky).
+    fn pivots(&self, device: bool) -> bool {
+        let _ = device;
+        false
+    }
     /// Prepares [`LocalPc::apply_vectors`] for vectors of `layout`, after `setup`. Used for
     /// vectors in CUDA memory, which [`LocalPc::apply`] cannot read.
     ///
@@ -236,6 +243,8 @@ pub(crate) struct PcConfig {
     precision: Option<Precision>,
     sub_ty: Option<PcType>,
     sub_precision: Option<Precision>,
+    matching: Option<crate::MatchingMode>,
+    sub_matching: Option<crate::MatchingMode>,
     amg: Option<crate::boomeramg::Config>,
     asm: Option<crate::AsmConfig>,
     mg: Option<crate::mg::Config>,
@@ -274,7 +283,18 @@ impl PcConfig {
                 "the -pc_precision value",
                 "precision of the block preconditioner",
             )?,
+            matching: opts.read_optional(
+                "pc_matching",
+                "auto",
+                "row permutation to a large diagonal for ilu, jacobi, and lu without pivoting",
+            )?,
+            sub_matching: None,
         };
+        config.sub_matching = sub.read_optional(
+            "pc_matching",
+            "the -pc_matching value",
+            "row permutation of the block preconditioner",
+        )?;
         #[cfg(feature = "faer")]
         {
             let direct = |t: Option<PcType>| matches!(t, Some(PcType::Lu | PcType::Cholesky));
@@ -361,6 +381,7 @@ impl PcConfig {
                     ty,
                     self.sub_precision.unwrap_or(precision),
                     &self.sub_factor,
+                    self.sub_matching.or(self.matching).unwrap_or_default(),
                 )?;
                 return Ok(Built::Other(Box::new(crate::Asm::new(
                     self.asm.unwrap_or_default(),
@@ -378,9 +399,15 @@ impl PcConfig {
                     ty,
                     self.sub_precision.unwrap_or(precision),
                     &self.sub_factor,
+                    self.sub_matching.or(self.matching).unwrap_or_default(),
                 )?
             }
-            ty => local_in(ty, precision, &self.factor)?,
+            ty => local_in(
+                ty,
+                precision,
+                &self.factor,
+                self.matching.unwrap_or_default(),
+            )?,
         };
         Ok(Built::Other(Box::new(BlockPc::new(local))))
     }
@@ -418,11 +445,28 @@ fn local_in<T: Scalar>(
     ty: PcType,
     precision: Precision,
     factor: &FactorConfig,
+    matching: crate::MatchingMode,
 ) -> Result<Box<dyn LocalPc<T>>> {
     Ok(match precision {
-        Precision::Same => local(ty, factor)?,
-        Precision::Single => Box::new(SinglePrecision::<T>::new(local(ty, factor)?)),
+        Precision::Same => matched(local(ty, factor)?, ty, matching),
+        Precision::Single => Box::new(SinglePrecision::<T>::new(matched(
+            local(ty, factor)?,
+            ty,
+            matching,
+        ))),
     })
+}
+
+/// Wraps `local` in [`Matched`](crate::Matched) for the types without pivoting.
+fn matched<T: Scalar>(
+    local: Box<dyn LocalPc<T>>,
+    ty: PcType,
+    mode: crate::MatchingMode,
+) -> Box<dyn LocalPc<T>> {
+    match (ty, mode) {
+        (_, crate::MatchingMode::None) | (PcType::None | PcType::Cholesky, _) => local,
+        _ => Box::new(crate::Matched::new(local, mode)),
+    }
 }
 
 #[track_caller]

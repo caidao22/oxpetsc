@@ -1219,6 +1219,7 @@ G1 and G2 come before M3.
       from its matching, a row permutation that puts large entries on the diagonal before it
       factors; without matching it stops at 1.5e-2 in 6, with or without its pivoting within
       blocks. A threshold of 1e-4 times the largest entry gave us 4e-12 in 6 iterations.
+      With our matching (decision 33), 1.2e-12 in one, no pivot raised.
     - Solves go by levels of the supernode tree: a warp per narrow supernode, a block with a
       shared diagonal tile per wide one, and the updates from rows outside a supernode as row
       products over copies of the panel rows.
@@ -1235,6 +1236,38 @@ G1 and G2 come before M3.
     time): each tile of a large supernode scans the whole descendant list of its piece. Lists
     per tile, and multi-block solves of the root supernodes (2 ms per application), are left
     for later.
+
+33. **Decided: matchings for the solvers that do not exchange rows** (2026-12-23).
+    `Matching` (oxpetsc-mat) computes MC64's maximum product matching of a process's matrix: a
+    row permutation `P` and scalings with `B = Dr P A Dc` of unit diagonal and no larger
+    entry. `Matched` (oxpetsc-ksp) runs ILU(0), Jacobi, or our LU in CUDA memory on `B` and
+    applies `A^-1 = Dc B^-1 Dr P`, on the host or the device; block Jacobi and Schwarz blocks
+    take it too. `-pc_matching none|auto|always`, `auto` by default: only when a diagonal
+    entry is missing or under a hundredth of its row's largest, decided once per pattern, and
+    not for faer's LU and cuDSS, which exchange rows, or Cholesky, which needs symmetry. C
+    PETSc has none of its own (only through MUMPS or SuperLU_DIST).
+    - The matching is kept while the pattern stays and its diagonal entries are not weak
+      (6 to 8 ms per check at a million rows), so the inner solver keeps its analysis of
+      `B`; recomputing it each setup would redo our LU's ordering, symbolic factorization,
+      and plan (0.47 of its 0.63 s at 1000x1000) whenever the permutation moved. Those of two
+      patterns are kept, as Direct and ILU(0) keep two analyses: adjoints with recomputed
+      steps (revolve, cams) alternate a Jacobian and its transpose.
+    - The algorithm: MC64's starting duals, tight diagonals first, augmenting paths along
+      tight edges by depth-first searches (Pothen and Fan), then Dijkstra searches from all
+      free rows at once while that matches many rows (ties in the values make large tight
+      regions, which per-row searches walk again and again: 9.8 s against 0.24 s), then one
+      per row. On a 1000x1000 grid with a quarter of the diagonals zero: 0.18 to 0.24 s; with
+      two thirds zero, 12 to 20 s.
+    - Our LU on a grid whose even rows have zero diagonals: 1.2e-12 in one GMRES iteration,
+      against 2.5e-8 in three with raised pivots alone.
+
+    The alternatives were the matching inside our LU only, a permutation of the whole system
+    at the Krylov level (which breaks symmetry, fields, hierarchies, and the layout, and needs
+    a parallel matching), and the matching kept on the matrix to share between solvers, which
+    saves little: reuse across setups is the gain. Gauss-Seidel smoothers do not take
+    matchings, since they serve symmetric problems. A transpose's matching is in principle the
+    inverse permutation of the matrix's, with the scalings swapped, but oxpetsc's adjoints
+    solve with explicit transposes (no `PCApplyTranspose`), so each gets its own.
 
 ## 15. GPUs
 

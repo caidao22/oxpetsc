@@ -284,7 +284,9 @@ the CUDA `lib64` directory on `LD_LIBRARY_PATH`.
 - Block Jacobi and additive Schwarz run on the device with ILU(0), LU, or Cholesky blocks.
   ILU(0) factors and solves there, the rows of a point together. LU and Cholesky factor and
   solve there by supernodal kernels of our own, or by NVIDIA's cuDSS on request
-  (`CUDSS_DIR`). Schwarz keeps its subdomain matrices on the device.
+  (`CUDSS_DIR`). ILU(0), Jacobi, and our LU, which do not exchange rows, take a matching on
+  weak diagonals (`-pc_matching`), which C PETSc has only through MUMPS or SuperLU_DIST.
+  Schwarz keeps its subdomain matrices on the device.
 - With a hypre built with CUDA, BoomerAMG sets up and solves on the device.
 - Pointwise residuals run on the device with their AD Jacobians and products, bit for bit as
   on the CPU. The residual lives in a file of its own, which the program includes as a module

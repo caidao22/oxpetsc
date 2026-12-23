@@ -903,6 +903,19 @@ impl<T: Scalar> LocalPc<T> for Direct<T> {
         })
     }
 
+    fn pivots(&self, device: bool) -> bool {
+        // Cholesky keeps the symmetry; faer's LU and cuDSS exchange rows, ours does not.
+        if self.kind == Factorization::Cholesky {
+            return true;
+        }
+        #[cfg(feature = "cuda")]
+        if device {
+            return !matches!(self.device_solver(), Ok(FactorSolver::Oxpetsc));
+        }
+        let _ = device;
+        true
+    }
+
     #[cfg(feature = "cuda")]
     #[track_caller]
     fn apply_vectors(

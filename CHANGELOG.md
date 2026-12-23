@@ -253,6 +253,11 @@ Changes that users see. oxpetsc has not had a release yet.
   The default for both, cuDSS on request; LU pivots statically (tiny pivots raised to `sqrt(eps)` times the
   largest entry).
 - Nested dissection runs on threads, with the same ordering for any thread count.
+- `Matching` (oxpetsc-mat): MC64's maximum product matching with scalings. `Matched` runs ILU(0),
+  Jacobi, or LU with static pivots on the matched matrix, on the host or in CUDA memory, and
+  keeps the matching across setups while it suits the values. `-pc_matching none|auto|always`
+  (and `-sub_pc_matching`), `auto` by default: only for weak or missing diagonal entries.
+- `LocalPc::pivots`: whether a local preconditioner exchanges rows itself.
 - BoomerAMG runs in CUDA memory when hypre is built with CUDA: setup and solves on the device,
   with hypre's GPU defaults (PMIS coarsening, l1-Jacobi). `boomeramg::Config::coarsening` and
   `smoother` are now `Option`s, `None` for the default of the memory. Settings hypre does not
