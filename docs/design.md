@@ -954,7 +954,8 @@ G1 and G2 come before M3.
     interpolations and smoothed aggregation (strength graph, aggregation, tentative
     interpolation, smoothing) have their own kernels. A matrix built on the device has no
     host copy until something reads one, which downloads it once. The cycle runs Chebyshev
-    with Jacobi or point-block Jacobi and the coarse solve; Gauss-Seidel stays on the host.
+    with Jacobi or point-block Jacobi and the coarse solve; Gauss-Seidel is multicolor there
+    (decision 31).
     The coarse solve defaults to each process's rows of the inverse, applied in one kernel
     (up to 4096 rows); cuSOLVER's dense LU and the host LU are options. The star forest passes
     device buffers to MPI when the library reports CUDA support (`-gpu_aware_mpi auto`), and
@@ -1174,6 +1175,27 @@ G1 and G2 come before M3.
 
     The alternative was hypre on the host with copies at each application, or AmgX, which
     C does not use and which adds another dependency.
+
+31. **Decided: multicolor Gauss-Seidel in CUDA memory** (2026-12-22). Gauss-Seidel is
+    sequential; on the device the nodes of each process's diagonal block are colored so that
+    nodes coupled either way differ (greedy, in node order, on the host once per pattern), and
+    each color updates at once. A symmetric sweep runs the colors forward and back, the last
+    color once: a 5-point grid takes three steps per sweep, a 9-point one seven.
+    - Rows are copied in color order, both blocks together, so each color's step reads only
+      its rows (the sweeps' GPU time on ex29 at 1025x1025 went from 21.0 to 17.3 ms); the
+      copy's values are gathered on the device at each setup, the order kept while the
+      pattern stays (`GaussSeidel::update`). One-row nodes take a kernel without the node
+      block's local array (15.0 to 12.4 ms of kernel time).
+    - Point and node-block sweeps (`-mg_point_blocks`) use the node block inverses formed on
+      the device.
+    - Iterations: on ex29, equal to C's sequential SOR in 31 of 45 runs and one more in the
+      rest (`make compare-cuda` checks this); on a coupled 2-component Laplacian with smoothed aggregation, 1.2 to 1.5 times
+      the host's.
+
+    The alternatives were the host sweeps with two copies per application, which C's CUDA
+    build does (it has no device SOR), and Jacobi-like relaxations (l1-Jacobi), which are
+    Chebyshev's job. A single-block launch for small levels, to save launches, made no
+    difference in wall time.
 
 ## 15. GPUs
 
@@ -1436,7 +1458,7 @@ kernels halved them on any number of processes (chosen 2026-12-17).
 
 - `Mg` and `-pc_type sa` set up and cycle in CUDA memory. The cycle runs Chebyshev with
   Jacobi or point-block Jacobi (`NodeBlocks::apply_vector`, one thread per row in the host's
-  order) and the coarse solve on the device. Gauss-Seidel is refused there.
+  order) and the coarse solve on the device. Gauss-Seidel was refused there until decision 31.
 - Matrices built on the device (`CsrMat::from_device_rows`, products, transposes) keep only
   the device copy; `blocks()` downloads the host blocks once on first use.
 - First products: B's remote rows are gathered on the device, A's blocks and B's rows are
@@ -1474,7 +1496,8 @@ kernels halved them on any number of processes (chosen 2026-12-17).
   row kernel; 3000 random blocks then agree with the host.
 - `make compare-cuda` also runs ex29 against PCMG on C's CUDA build (`-dm_vec_type cuda
   -dm_mat_type aijcusparse`): 207 configurations (the 252 of the host comparison without
-  Gauss-Seidel) on 1, 2, and 4 processes match.
+  Gauss-Seidel) on 1, 2, and 4 processes match; with multicolor Gauss-Seidel (decision 31),
+  all 252, its 45 by converging in at most one more iteration than C's SOR.
 - Timing on one RTX 3090 (`GPU=1 scripts/bench.py ex29`, 1025x1025 and 2049x2049): totals
   0.49 to 0.60 of C's, KSPSolve 0.80 to 0.81 with V-cycles and 0.56 to 0.57 with W-cycles
   (0.52 to 0.54 after the coarse gather on the device, below).
@@ -1572,6 +1595,13 @@ of C's time, PCSetUp 0.68 to 0.85, KSPSolve 0.90 to 1.01. hypre's kernels are th
 sides; the IJ assembly adds a sort of the entries that PETSc's direct conversion avoids. The
 PCApply event reads 1.5 to 1.7 times C's because its synchronization charges it the queued
 products before it.
+
+**Gauss-Seidel in CUDA memory** (2026-12-22, decision 31). ex29 matches PCMG with SOR on C's
+CUDA build in 45 configurations within one iteration (C's SOR runs on the host). With CG
+(`GPU=1 scripts/bench.py ex29`, 1025x1025 and 2049x2049), 4 iterations against C's 3: whole
+runs take 0.52 to 0.57 of C's time and KSPSolve 0.07 to 0.09. The sweeps take 0.17 ms of kernel time
+per call at 1025x1025 (0.29 at first), against 0.036 ms for a fused Chebyshev step: a color's
+step reads only its rows, but each sweep takes three to seven steps.
 
 ## 16. Unstructured meshes
 

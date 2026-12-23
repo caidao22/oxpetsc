@@ -121,12 +121,15 @@ EXAMPLES = {
         ],
         "grids": [("513x513", "-da_refine 8"), ("1025x1025", "-da_refine 9")],
         "iterations": r"iterations (\d+)",
-        # On the GPU, without Gauss-Seidel, which runs on the host.
+        # On the GPU; oxpetsc's Gauss-Seidel is multicolor there, C's SOR runs on the host.
         "gpu_configs": [
             ("gmres+mg", "-pc_type mg -ksp_converged_reason", MG_C),
             ("cg+mg", "-ksp_type cg -pc_type mg -ksp_converged_reason", f"-ksp_type cg {MG_C}"),
             ("cg+mg(w)", "-ksp_type cg -pc_type mg -mg_cycle w -ksp_converged_reason",
              f"-ksp_type cg -pc_mg_cycle_type w {MG_C}"),
+            ("cg+mg(gs)", "-ksp_type cg -pc_type mg -mg_smoother gauss-seidel -ksp_converged_reason",
+             f"-ksp_type cg {MG_C} -mg_levels_ksp_type richardson -mg_levels_pc_type sor "
+             "-mat_no_inode"),
         ],
         "gpu_grids": [("1025x1025", "-da_refine 9"), ("2049x2049", "-da_refine 10")],
         "c_gpu": "-dm_vec_type cuda -dm_mat_type aijcusparse",

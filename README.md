@@ -136,7 +136,8 @@ this figure from its logs.
   GAMG on ex2: whole runs 0.31 to 0.45, setup 0.17 to 0.29, solve 0.59 to 0.63. ILU(0) and
   additive Schwarz on ex2: whole runs 0.27 to 0.53, preconditioner 0.20 to 0.46. LU by
   cuDSS: setup 0.15 of C's time, solves 0.47 to 0.73. hypre's BoomerAMG on the GPU: whole runs
-  0.73 to 0.80, setup 0.68 to 0.85. ex19 with its
+  0.73 to 0.80, setup 0.68 to 0.85. Multigrid with multicolor Gauss-Seidel against C's SOR
+  (which runs on the CPU): whole runs 0.52 to 0.57, solves 0.07 to 0.09. ex19 with its
   residual, AD Jacobian, and matrix assembly on the GPU: whole runs 0.25 to 0.55 of C's time,
   Newton solves 0.27 to 0.43, Jacobians 0.02 to 0.07 of C's finite-difference ones; with ILU(0),
   whole runs 0.17 to 0.24.
@@ -171,7 +172,8 @@ this figure from its logs.
   setup 0.04 to 0.22 and solves 0.10 to 0.84. ex62 with the Stokes velocity on multigrid
   takes 0.34 to 0.64 of the time of C's with GAMG.
 - Known gaps: on the GPU, VecMDot takes 0.98 to 1.22 times C's time and MatMult 1.13 to 1.34
-  (ex2, kernel times). On the CPU, VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS.
+  (ex2, kernel times). Multicolor Gauss-Seidel can take an iteration more than C's sequential
+  SOR. On the CPU, VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS.
 
 ## Tested against PETSc
 
@@ -195,7 +197,7 @@ tier, which covers each configuration once on some grid and process count, in ab
 | [`ex62`](oxpetsc/examples/ex62.rs) | Stokes with Taylor-Hood P2-P1 and Q2-Q1, field split | 255 | Newton and linear steps with additive, multiplicative, and Schur splits, and the velocity by multigrid on refined meshes; each field's error and the residual at the exact solution |
 | [`ex45`](oxpetsc/examples/ex45.rs) | heat equation on unstructured meshes | 344 | time steps with implicit and explicit methods, lumped and consistent mass; errors at each step |
 | [`ex11`](oxpetsc/examples/ex11.rs) | finite volumes: advection and shallow water | 192 | SSP time steps with upwind and limited least-squares reconstruction; the range and integral of each functional at every step |
-| [`ex29`](oxpetsc/examples/ex29.rs) | variable-coefficient Poisson, geometric multigrid | 252 | iterations; residual histories to 12 digits, V- and W-cycles, Chebyshev and Gauss-Seidel, Galerkin and rediscretized coarse operators, Neumann conditions with a null space |
+| [`ex29`](oxpetsc/examples/ex29.rs) | variable-coefficient Poisson, geometric multigrid | 252 on the CPU and the GPU | iterations; residual histories to 12 digits, V- and W-cycles, Chebyshev and Gauss-Seidel, Galerkin and rediscretized coarse operators, Neumann conditions with a null space |
 
 ## Quick start
 
@@ -276,7 +278,8 @@ the CUDA `lib64` directory on `LD_LIBRARY_PATH`.
 - Matrix products use cuSPARSE. `-device_mat_mult cpu_order` sums each row in the CPU's order.
 - Geometric multigrid and smoothed aggregation set up and cycle on the device: Galerkin
   products, transposes, interpolations, and the aggregation run there, and the cycle applies
-  Chebyshev smoothing and the coarse inverse in one kernel.
+  Chebyshev smoothing and the coarse inverse in one kernel. Gauss-Seidel smoothing is
+  multicolor there.
 - Block Jacobi and additive Schwarz run on the device with ILU(0), LU, or Cholesky blocks.
   ILU(0) factors and solves there, the rows of a point together. LU and Cholesky factor and
   solve there by NVIDIA's cuDSS when it loads (`CUDSS_DIR`), or factor on the host with faer. Schwarz keeps its subdomain matrices on the device.

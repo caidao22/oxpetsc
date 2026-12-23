@@ -13,8 +13,10 @@ operators and Jacobi inside Chebyshev (PCMG's defaults are rediscretization and 
 for C only come after them. oxpetsc's Gauss-Seidel is PETSc's point SOR, which C uses only
 without inodes (-mat_no_inode): with them, rows that share columns get block Gauss-Seidel.
 With GPU=1, both run on the GPU (C with -dm_vec_type cuda -dm_mat_type aijcusparse, oxpetsc with
--device cuda), without Gauss-Seidel, which runs on the host; PETSC_ARCH must have CUDA. The
-oxpetsc example is then built in target/gpu, so that builds without the feature leave it alone.
+-device cuda); PETSC_ARCH must have CUDA. oxpetsc's Gauss-Seidel is multicolor there (C's SOR
+stays sequential, on the host), so those configurations pass when both converge and oxpetsc takes
+at most one more iteration. The oxpetsc example is then built in target/gpu, so that builds
+without the feature leave it alone.
 PROCS (for example "1 2") selects process counts.
 """
 
@@ -115,8 +117,6 @@ def main():
     features = ["--features", "oxpetsc/cuda"] if GPU else []
     subprocess.run(["cargo", "build", "-q", "--release", "--example", example, "--target-dir",
                     str(target), *features], cwd=root, check=True)
-    if GPU:
-        configs = [c for c in configs if "gauss-seidel" not in c]
     c_gpu, ox_gpu = ("-dm_vec_type cuda -dm_mat_type aijcusparse", "-device cuda") if GPU else ("", "")
     ox = target / "release" / "examples" / example
 
@@ -135,7 +135,12 @@ def main():
         o_norms, o_lines = parse(run(ox, np, f"{options} {ox_only} {ox_gpu}"))
         ok = c_lines == o_lines and len(c_norms) == len(o_norms) and bool(c_norms)
         worst = 0.0
-        if ok:
+        if GPU and "gauss-seidel" in cfg:
+            def converged(lines):
+                return any("converged due to CONVERGED" in line for line in lines)
+            ok = (converged(c_lines) and converged(o_lines) and bool(c_norms)
+                  and len(o_norms) <= len(c_norms) + 1)
+        elif ok:
             for a, b in zip(c_norms, o_norms):
                 d = abs(a - b)
                 worst = max(worst, d / max(abs(a), 1e-300))

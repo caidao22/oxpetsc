@@ -414,6 +414,11 @@ impl<T: Scalar> CsrMat<T> {
         self.shape.nnz[0] + self.shape.nnz[1]
     }
 
+    /// The entries of the diagonal and off-diagonal blocks on this process.
+    pub(crate) fn block_nnz(&self) -> [usize; 2] {
+        self.shape.nnz
+    }
+
     /// An identifier unique to this matrix in the process. Clones and casts get new identifiers.
     pub fn id(&self) -> u64 {
         self.id

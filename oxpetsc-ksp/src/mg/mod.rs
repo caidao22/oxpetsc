@@ -8,7 +8,7 @@
 //! and an LU factorization of the coarsest level. With Chebyshev, the cycle uses only matrix
 //! products and vector operations above the coarsest level, so it does not depend on how the
 //! levels are divided among processes. Symmetric Gauss-Seidel on each process is the other
-//! smoother.
+//! smoother, multicolor in CUDA memory.
 //!
 //! Smoothed aggregation (`-pc_type sa`, [`Mg::set_aggregation`]) builds the interpolations from
 //! the matrix instead, fitting a near-null space such as the rigid-body modes of elasticity, and
@@ -29,7 +29,7 @@ use crate::{NullSpace, Pc};
 use chebyshev::Chebyshev;
 use coarse::CoarseLu;
 use oxpetsc_core::{
-    GlobalIndex, MemSpace, Prefixed, Result, Scalar, bail, ensure, log_event, option_choices,
+    GlobalIndex, Prefixed, Result, Scalar, bail, ensure, log_event, option_choices,
 };
 use oxpetsc_mat::{CsrMat, GaussSeidel, Product};
 use oxpetsc_vec::{Layout, Vector};
@@ -52,7 +52,8 @@ option_choices!(Cycle { "v" => Cycle::V, "w" => Cycle::W });
 pub enum Smoother {
     /// Chebyshev polynomials of the first kind with a Jacobi preconditioner.
     Chebyshev,
-    /// Symmetric Gauss-Seidel on each process, a forward then a backward sweep per iteration.
+    /// Symmetric Gauss-Seidel on each process, a forward then a backward sweep per iteration;
+    /// multicolor in CUDA memory ([`GaussSeidel`]).
     GaussSeidel,
 }
 
@@ -629,14 +630,20 @@ impl<T: Scalar> Pc<T> for Mg<T> {
             "multigrid needs real scalars, not {}",
             T::NAME
         );
-        ensure!(
-            pmat.rows().space() != MemSpace::Cuda || self.config.smoother != Smoother::GaussSeidel,
-            Unsupported,
-            "Gauss-Seidel smoothing runs in host memory; use the Chebyshev smoother"
-        );
         self.config.check()?;
         let _e = log_event!("PCSetUp");
-        self.state = None;
+        // Gauss-Seidel smoothers keep their colorings in CUDA memory on the same patterns.
+        let mut previous: Vec<Option<GaussSeidel<T>>> = match self.state.take() {
+            Some(s) => s
+                .levels
+                .into_iter()
+                .map(|l| match l.smoother {
+                    LevelSmoother::GaussSeidel(g, _) => Some(g),
+                    LevelSmoother::Chebyshev(_) => None,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         let config = self.config;
         if let Some(ns) = &self.null_space {
             ensure!(
@@ -918,10 +925,13 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                     config.point_blocks,
                 )?),
                 Smoother::GaussSeidel => {
-                    let gs = if config.point_blocks {
-                        GaussSeidel::with_node_blocks(&a)?
-                    } else {
-                        GaussSeidel::new(&a)?
+                    let gs = match previous.get_mut(k).and_then(Option::take) {
+                        Some(mut g) if g.node_blocks() == config.point_blocks => {
+                            g.update(&a)?;
+                            g
+                        }
+                        _ if config.point_blocks => GaussSeidel::with_node_blocks(&a)?,
+                        _ => GaussSeidel::new(&a)?,
                     };
                     LevelSmoother::GaussSeidel(gs, config.sweeps as usize)
                 }

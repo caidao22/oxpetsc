@@ -1,14 +1,21 @@
 //! Symmetric Gauss-Seidel sweeps local to each process.
 
 use crate::node_blocks::multiply;
-use crate::{CsrMat, NodeBlocks};
+use crate::{Csr, CsrMat, NodeBlocks};
 use oxpetsc_core::{ReduceOp, Result, Scalar, ensure, log, log_event};
 use oxpetsc_vec::Vector;
+#[cfg(feature = "cuda")]
+use {oxpetsc_core::LocalIndex, oxpetsc_vec::cuda::DeviceArray, std::sync::Arc};
 
 /// Symmetric Gauss-Seidel sweeps on each process's diagonal block, a forward then a backward
 /// sweep, with the off-process values of `x` updated between sweeps (PETSc's `MatSOR` with
 /// `SOR_LOCAL_SYMMETRIC_SWEEP` and relaxation 1). Holds the inverted diagonal of the matrix it
 /// was built from, or its inverted node blocks ([`GaussSeidel::with_node_blocks`]).
+///
+/// In CUDA memory the sweeps are multicolor: nodes coupled in the diagonal block get different
+/// colors, and each color updates at once, forward through the colors and back. The order
+/// differs from the host's, so iteration counts may too. There a zero diagonal entry is
+/// replaced by one, as point Jacobi does, instead of failing.
 #[derive(Debug)]
 pub struct GaussSeidel<T: Scalar> {
     // The position of each row's diagonal entry, and its inverse.
@@ -16,8 +23,82 @@ pub struct GaussSeidel<T: Scalar> {
     idiag: Vec<T>,
     // Point-block sweeps: the inverted node blocks.
     blocks: Option<NodeBlocks<T>>,
+    // Built by `with_node_blocks`.
+    node_blocks: bool,
     id: u64,
     state: u64,
+    #[cfg(feature = "cuda")]
+    device: Option<Box<DeviceSweeps<T>>>,
+}
+
+/// The node blocks, coloring, and values in color order of multicolor sweeps in CUDA memory.
+#[cfg(feature = "cuda")]
+#[derive(Debug)]
+struct DeviceSweeps<T: Scalar> {
+    blocks: NodeBlocks<T>,
+    colors: Arc<Colors>,
+    values: DeviceArray<T>,
+}
+
+/// For the matrix pattern and nodes of `key`: the nodes of color `c` at
+/// `order[ptr[c]..ptr[c + 1]]`, increasing, and the local rows in that order (node `order[t]`'s
+/// first at `prow[t]`), both blocks' entries in each, off-diagonal columns after the `n` local
+/// ones; entry `k` is the blocks' entry `src[k]` (the off-diagonal block's after the diagonal's).
+/// Each color's sweep then reads only its own rows.
+#[cfg(feature = "cuda")]
+#[derive(Debug)]
+struct Colors {
+    key: (u64, u64, usize, bool),
+    order: DeviceArray<LocalIndex>,
+    ptr: Vec<usize>,
+    prow: DeviceArray<LocalIndex>,
+    rowptr: DeviceArray<LocalIndex>,
+    cols: DeviceArray<LocalIndex>,
+    src: DeviceArray<u64>,
+}
+
+#[cfg(feature = "cuda")]
+impl Colors {
+    /// Colors the nodes `ptr` of `a` and orders its rows by color.
+    fn new<T: Scalar>(
+        cuda: &Arc<oxpetsc_core::cuda::Cuda>,
+        a: &CsrMat<T>,
+        ptr: &[usize],
+        key: (u64, u64, usize, bool),
+    ) -> Result<Self> {
+        let (d, o) = (a.diag_block(), a.offd_block());
+        let (order, cptr) = color_nodes(d, ptr);
+        let (n, nd) = (d.nrows(), d.nnz());
+        let mut prow = Vec::with_capacity(order.len());
+        let mut rowptr = Vec::with_capacity(n + 1);
+        let mut cols = Vec::with_capacity(d.nnz() + o.nnz());
+        let mut src = Vec::with_capacity(d.nnz() + o.nnz());
+        rowptr.push(0);
+        for &u in &order {
+            prow.push((rowptr.len() - 1) as LocalIndex);
+            for i in ptr[u]..ptr[u + 1] {
+                for k in d.rowptr()[i]..d.rowptr()[i + 1] {
+                    cols.push(d.col_indices()[k]);
+                    src.push(k as u64);
+                }
+                for k in o.rowptr()[i]..o.rowptr()[i + 1] {
+                    cols.push(n as LocalIndex + o.col_indices()[k]);
+                    src.push((nd + k) as u64);
+                }
+                rowptr.push(cols.len() as LocalIndex);
+            }
+        }
+        let order: Vec<LocalIndex> = order.into_iter().map(|u| u as LocalIndex).collect();
+        Ok(Colors {
+            key,
+            order: DeviceArray::from_host(cuda, &order)?,
+            ptr: cptr,
+            prow: DeviceArray::from_host(cuda, &prow)?,
+            rowptr: DeviceArray::from_host(cuda, &rowptr)?,
+            cols: DeviceArray::from_host(cuda, &cols)?,
+            src: DeviceArray::from_host(cuda, &src)?,
+        })
+    }
 }
 
 impl<T: Scalar> GaussSeidel<T> {
@@ -34,6 +115,10 @@ impl<T: Scalar> GaussSeidel<T> {
             Incompatible,
             "Gauss-Seidel needs a square matrix with equal row and column layouts"
         );
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = a.comm().device().cuda() {
+            return Self::on_device(cuda, a, false, None);
+        }
         let d = a.diag_block();
         let mut diag = Vec::with_capacity(d.nrows());
         let mut idiag = Vec::with_capacity(d.nrows());
@@ -61,8 +146,11 @@ impl<T: Scalar> GaussSeidel<T> {
             diag,
             idiag,
             blocks: None,
+            node_blocks: false,
             id: a.id(),
             state: a.state(),
+            #[cfg(feature = "cuda")]
+            device: None,
         })
     }
 
@@ -81,18 +169,106 @@ impl<T: Scalar> GaussSeidel<T> {
             Incompatible,
             "Gauss-Seidel needs a square matrix with equal row and column layouts"
         );
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = a.comm().device().cuda() {
+            return Self::on_device(cuda, a, true, None);
+        }
         let blocks = NodeBlocks::new(a);
         let several = u64::from(!blocks.is_pointwise());
         if a.comm().all_reduce(several, ReduceOp::Max)? == 0 {
-            return Self::new(a);
+            let mut g = Self::new(a)?;
+            g.node_blocks = true;
+            return Ok(g);
         }
         Ok(GaussSeidel {
             diag: Vec::new(),
             idiag: Vec::new(),
             blocks: Some(blocks),
+            node_blocks: true,
             id: a.id(),
             state: a.state(),
+            #[cfg(feature = "cuda")]
+            device: None,
         })
+    }
+
+    /// Rebuilds for `a`, new values or a new matrix, as the constructor this was made with. In
+    /// CUDA memory, keeps the coloring if `a` has the pattern it was made for. Collective.
+    ///
+    /// # Errors
+    ///
+    /// As the constructor.
+    #[track_caller]
+    pub fn update(&mut self, a: &CsrMat<T>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = a.comm().device().cuda() {
+            let reuse = self.device.as_ref().map(|d| d.colors.clone());
+            *self = Self::on_device(cuda, a, self.node_blocks, reuse)?;
+            return Ok(());
+        }
+        *self = if self.node_blocks {
+            Self::with_node_blocks(a)?
+        } else {
+            Self::new(a)?
+        };
+        Ok(())
+    }
+
+    /// Multicolor sweeps in CUDA memory, with `reuse`'s coloring if it is for `a`'s pattern.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    fn on_device(
+        cuda: &Arc<oxpetsc_core::cuda::Cuda>,
+        a: &CsrMat<T>,
+        node_blocks: bool,
+        reuse: Option<Arc<Colors>>,
+    ) -> Result<Self> {
+        ensure!(
+            a.rows().same(a.cols()),
+            Incompatible,
+            "Gauss-Seidel needs a square matrix with equal row and column layouts"
+        );
+        let blocks = if node_blocks {
+            NodeBlocks::new(a)
+        } else {
+            NodeBlocks::pointwise(a)
+        };
+        let (dp, op) = a.pattern_ids();
+        let key = (dp, op, blocks.nodes().len(), node_blocks);
+        let colors = match reuse {
+            Some(c) if c.key == key => c,
+            _ => Arc::new(Colors::new(cuda, a, blocks.nodes(), key)?),
+        };
+        let values = DeviceArray::<T>::zeros(cuda, colors.src.len())?;
+        // SAFETY: the sources index the blocks' entries, and values holds one per source.
+        unsafe { a.gather_device_values(&colors.src, values.ptr())? };
+        Ok(GaussSeidel {
+            diag: Vec::new(),
+            idiag: Vec::new(),
+            blocks: None,
+            node_blocks,
+            id: a.id(),
+            state: a.state(),
+            device: Some(Box::new(DeviceSweeps {
+                blocks,
+                colors,
+                values,
+            })),
+        })
+    }
+
+    /// Whether this was built by [`GaussSeidel::with_node_blocks`].
+    pub fn node_blocks(&self) -> bool {
+        self.node_blocks
+    }
+
+    /// The number of colors of the sweeps in CUDA memory, or `None` in host memory.
+    pub fn colors(&self) -> Option<usize> {
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &self.device {
+            return Some(d.colors.ptr.len().saturating_sub(1));
+        }
+        None
     }
 
     /// Runs `sweeps` symmetric sweeps for `a x = b`, from `x` or from zero if `zero`. Collective.
@@ -125,6 +301,34 @@ impl<T: Scalar> GaussSeidel<T> {
             return Ok(());
         }
         let _e = log_event!("MatSOR");
+        let nnz = a.block_nnz()[0] as f64;
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &self.device {
+            let Some(cuda) = a.comm().device().cuda() else {
+                oxpetsc_core::bail!(Incompatible, "the matrix's communicator has no CUDA device");
+            };
+            if zero {
+                x.set(T::zero());
+            }
+            let (copy, parts) = a.device_parts();
+            let fetch = a.comm().size() > 1;
+            let c = &d.colors;
+            d.blocks.with_device_blocks(cuda, |p, o, i| {
+                let colored = crate::cuda::ColorSweep {
+                    order: c.order.ptr(),
+                    cptr: &c.ptr,
+                    prow: c.prow.ptr(),
+                    rowptr: c.rowptr.ptr(),
+                    cols: c.cols.ptr(),
+                    values: d.values.ptr(),
+                    blocks: (p, o, i),
+                    pointwise: d.blocks.is_pointwise(),
+                };
+                copy.gs_sweeps(cuda, parts, &colored, b, x, zero, sweeps, fetch)
+            })?;
+            log::add_flops(2.0 * nnz * sweeps as f64);
+            return Ok(());
+        }
         let n = a.rows().local_size();
         let (b, x) = (b.cpu()?, x.cpu_mut()?);
         let mut t = a.rows().buffer::<T>(n);
@@ -161,7 +365,6 @@ impl<T: Scalar> GaussSeidel<T> {
                 self.full_sweep(a, b, x, t);
             }
         }
-        let nnz = a.diag_block().nnz() as f64;
         log::add_flops(2.0 * nnz * sweeps as f64);
         Ok(())
     }
@@ -270,6 +473,82 @@ fn block_sweep<T: Scalar>(
     }
 }
 
+/// A greedy coloring of the nodes (`ptr`, rows of a node with the same columns) of the square
+/// block `d`, in node order: nodes coupled either way get different colors. Returns the nodes
+/// by color, increasing within each, and the color offsets.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn color_nodes<T: Scalar>(d: &Csr<T>, ptr: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let nn = ptr.len().saturating_sub(1);
+    let mut node = vec![0; d.nrows()];
+    for u in 0..nn {
+        node[ptr[u]..ptr[u + 1]].fill(u);
+    }
+    // The nodes each node's first row reaches, and the transpose.
+    let mut out_ptr = Vec::with_capacity(nn + 1);
+    let mut out = Vec::new();
+    out_ptr.push(0);
+    for u in 0..nn {
+        for &c in d.row(ptr[u]).0 {
+            // Columns increase, so repeated nodes are adjacent.
+            let v = node[c as usize];
+            if v != u && out[out_ptr[u]..].last() != Some(&v) {
+                out.push(v);
+            }
+        }
+        out_ptr.push(out.len());
+    }
+    let mut in_ptr = vec![0; nn + 1];
+    for &v in &out {
+        in_ptr[v + 1] += 1;
+    }
+    for u in 0..nn {
+        in_ptr[u + 1] += in_ptr[u];
+    }
+    let mut next = in_ptr.clone();
+    let mut inn = vec![0; out.len()];
+    for u in 0..nn {
+        for &v in &out[out_ptr[u]..out_ptr[u + 1]] {
+            inn[next[v]] = u;
+            next[v] += 1;
+        }
+    }
+    let mut color = vec![usize::MAX; nn];
+    // seen[c] == u: color c is taken by a neighbor of u.
+    let mut seen: Vec<usize> = Vec::new();
+    for u in 0..nn {
+        let around = out[out_ptr[u]..out_ptr[u + 1]]
+            .iter()
+            .chain(&inn[in_ptr[u]..in_ptr[u + 1]]);
+        for &v in around {
+            let c = color[v];
+            if c != usize::MAX {
+                if c >= seen.len() {
+                    seen.resize(c + 1, usize::MAX);
+                }
+                seen[c] = u;
+            }
+        }
+        color[u] = (0..)
+            .find(|&c| seen.get(c) != Some(&u))
+            .expect("a free color");
+    }
+    let colors = color.iter().max().map_or(0, |&m| m + 1);
+    let mut cptr = vec![0; colors + 1];
+    for &c in &color {
+        cptr[c + 1] += 1;
+    }
+    for c in 0..colors {
+        cptr[c + 1] += cptr[c];
+    }
+    let mut next = cptr.clone();
+    let mut order = vec![0; nn];
+    for (u, &c) in color.iter().enumerate() {
+        order[next[c]] = u;
+        next[c] += 1;
+    }
+    (order, cptr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +595,43 @@ mod tests {
         m.add(0, 1, 1.0)?;
         let r = GaussSeidel::new(&m.assemble()?);
         assert_eq!(r.unwrap_err().kind(), ErrorKind::ZeroPivot);
+        Ok(())
+    }
+
+    #[test]
+    fn colorings_separate_coupled_nodes() -> Result<()> {
+        // A 5-point grid colors red-black; a one-sided coupling still separates the nodes.
+        let (m, n) = (4_i64, 5_i64);
+        let l = Layout::from_global(&Comm::serial(), m * n)?;
+        let mut b = MatBuilder::square(&l);
+        for i in 0..m {
+            for j in 0..n {
+                let r = i * n + j;
+                b.add(r, r, 4.0)?;
+                for (p, q) in [(i - 1, j), (i + 1, j), (i, j - 1), (i, j + 1)] {
+                    if (0..m).contains(&p) && (0..n).contains(&q) {
+                        b.add(r, p * n + q, -1.0)?;
+                    }
+                }
+            }
+        }
+        b.add(0, 2, 1.0)?;
+        let a = b.assemble()?;
+        let d = a.diag_block();
+        let ptr: Vec<usize> = (0..=(m * n) as usize).collect();
+        let (order, cptr) = color_nodes(d, &ptr);
+        let mut color = vec![0; order.len()];
+        for c in 0..cptr.len() - 1 {
+            for &u in &order[cptr[c]..cptr[c + 1]] {
+                color[u] = c;
+            }
+        }
+        assert_eq!(cptr.len() - 1, 3);
+        for i in 0..d.nrows() {
+            for &c in d.row(i).0 {
+                assert!(c as usize == i || color[c as usize] != color[i]);
+            }
+        }
         Ok(())
     }
 

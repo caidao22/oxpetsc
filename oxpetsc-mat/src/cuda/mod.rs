@@ -191,6 +191,57 @@ extern "C" __global__ void invert_blocks_##S(u64 nn, const idx* ptr, const u64* 
 INVERT(s, float)
 INVERT(d, double)
 
+// Multicolor Gauss-Seidel: node order[t] gets x on its rows = its block inverse times b minus
+// the rest of its rows' products. The rows are in color order (node order[t]'s first at
+// prow[t]); off-diagonal columns, after the n local ones, read the ghost values g, skipped when
+// g is null. One-row nodes (point) have their inverse at their index.
+template <class T> __device__ __forceinline__ void gs_node(int point, u64 t, const idx* order,
+    const idx* prow, const idx* ptr, const u64* offset, const T* inv, const idx* rp,
+    const idx* rc, const T* rv, u64 n, const T* g, const T* b, T* x) {
+  if (point) {
+    idx i = order[t], pr = prow[t];
+    T v = b[i];
+    for (idx p = rp[pr]; p < rp[pr + 1]; p++) {
+      idx c = rc[p];
+      if ((u64)c >= n) { if (g) v = v - rv[p] * g[c - n]; }
+      else if (c != i) v = v - rv[p] * x[c];
+    }
+    x[i] = inv[i] * v;
+    return;
+  }
+  idx u = order[t], lo = ptr[u], k = ptr[u + 1] - lo, pr = prow[t];
+  T s[32];
+  for (idx r = 0; r < k; r++) {
+    T v = b[lo + r];
+    for (idx p = rp[pr + r]; p < rp[pr + r + 1]; p++) {
+      idx c = rc[p];
+      if ((u64)c >= n) { if (g) v = v - rv[p] * g[c - n]; }
+      else if (c < lo || c >= lo + k) v = v - rv[p] * x[c];
+    }
+    s[r] = v;
+  }
+  const T* a = inv + offset[u];
+  for (idx r = 0; r < k; r++) {
+    T v = mk<T>(0, 0);
+    for (idx j = 0; j < k; j++) v = v + a[r * k + j] * s[j];
+    x[lo + r] = v;
+  }
+}
+// One color's cnt nodes, one thread per node: gs_point for one-row nodes, gs_color else.
+#define GS(S, T) \
+extern "C" __global__ void gs_point_##S(u64 cnt, const idx* order, const idx* prow, \
+    const idx* ptr, const u64* offset, const T* inv, const idx* rp, const idx* rc, const T* rv, \
+    u64 n, const T* g, const T* b, T* x) { \
+  LOOP(t, cnt) gs_node<T>(1, t, order, prow, ptr, offset, inv, rp, rc, rv, n, g, b, x); } \
+extern "C" __global__ void gs_color_##S(u64 cnt, const idx* order, const idx* prow, \
+    const idx* ptr, const u64* offset, const T* inv, const idx* rp, const idx* rc, const T* rv, \
+    u64 n, const T* g, const T* b, T* x) { \
+  LOOP(t, cnt) gs_node<T>(0, t, order, prow, ptr, offset, inv, rp, rc, rv, n, g, b, x); }
+GS(s, float)
+GS(d, double)
+GS(c, cx<float>)
+GS(z, cx<double>)
+
 // The diagonal of the diagonal block (zero where it stores none), or with invert its inverse
 // (one for zero), one thread per row.
 #define DIAGONAL(S, T) \
@@ -337,6 +388,22 @@ fn data_type<T: 'static>() -> sys::cudaDataType {
         Some('c') => sys::cudaDataType::CUDA_C_32F,
         _ => sys::cudaDataType::CUDA_C_64F,
     }
+}
+
+/// Multicolor Gauss-Seidel data in CUDA memory, by address: the nodes by color (color `c` at
+/// `cptr[c]..cptr[c + 1]` of `order` and `prow`), the first row of each in color order, the rows
+/// in that order (offsets, columns with the off-diagonal block's after the local ones, values),
+/// and the node blocks (node offsets, inverse offsets, inverses).
+pub(crate) struct ColorSweep<'a> {
+    pub(crate) order: u64,
+    pub(crate) cptr: &'a [usize],
+    pub(crate) prow: u64,
+    pub(crate) rowptr: u64,
+    pub(crate) cols: u64,
+    pub(crate) values: u64,
+    pub(crate) blocks: (u64, u64, u64),
+    // Every node has one row.
+    pub(crate) pointwise: bool,
 }
 
 /// The arguments of `csrstep_S` after the mode: rhs, d, x0, x1, the coefficients, and out.
@@ -838,6 +905,81 @@ impl<T: Scalar> DeviceCopy<T> {
         }
         d.offd.mult(cuda, d.kernel, d.ghosts.ptr(), wp, true)?;
         d.offd.step_rows(cuda, 0, wp, 2, &args)
+    }
+
+    /// `sweeps` symmetric multicolor Gauss-Seidel sweeps ([`ColorSweep`]) with `x` and `b` in
+    /// CUDA memory: colors `0..C` then `C - 1` down to 0 (the last color's second pass would
+    /// repeat it). The off-process values of `x` are fetched before each sweep with `fetch`
+    /// (collective), except a first `zero` one, which reads none.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gs_sweeps(
+        &self,
+        cuda: &Arc<Cuda>,
+        a: Parts<'_, T>,
+        sweep: &ColorSweep<'_>,
+        b: &Vector<T>,
+        x: &mut Vector<T>,
+        zero: bool,
+        sweeps: usize,
+        fetch: bool,
+    ) -> Result<()> {
+        let s = kernels_for::<T>()?;
+        let mut guard = self.current(cuda, &a)?;
+        let d = guard.as_mut().expect("made by current");
+        let Some(bp) = b.device_ptr() else {
+            bail!(
+                Unsupported,
+                "device Gauss-Seidel needs vectors in CUDA memory"
+            );
+        };
+        let n = d.diag.nrows as u64;
+        let cptr = sweep.cptr;
+        let colors = cptr.len().saturating_sub(1);
+        for k in 0..sweeps {
+            let g = if fetch && !(zero && k == 0) {
+                let pending = a.sf.bcast_device_begin(x, &mut d.buffers)?;
+                pending.end(&mut d.ghosts)?;
+                d.ghosts.ptr()
+            } else {
+                0
+            };
+            let Some(xp) = x.device_ptr_mut() else {
+                bail!(
+                    Unsupported,
+                    "device Gauss-Seidel needs vectors in CUDA memory"
+                );
+            };
+            let tail = [
+                KernelArg::U64(sweep.blocks.0),
+                KernelArg::U64(sweep.blocks.1),
+                KernelArg::U64(sweep.blocks.2),
+                KernelArg::U64(sweep.rowptr),
+                KernelArg::U64(sweep.cols),
+                KernelArg::U64(sweep.values),
+                KernelArg::U64(n),
+                KernelArg::U64(g),
+                KernelArg::U64(bp),
+                KernelArg::U64(xp),
+            ];
+            let kind = if sweep.pointwise { "point" } else { "color" };
+            let name = format!("gs_{kind}_{s}");
+            for c in (0..colors).chain((0..colors.saturating_sub(1)).rev()) {
+                let cnt = cptr[c + 1] - cptr[c];
+                let at = (cptr[c] * size_of::<LocalIndex>()) as u64;
+                let mut args = vec![
+                    KernelArg::U64(cnt as u64),
+                    KernelArg::U64(sweep.order + at),
+                    KernelArg::U64(sweep.prow + at),
+                ];
+                args.extend(tail);
+                // SAFETY: gs_node reads order and prow at the color's places, each node's
+                // offsets and k by k inverse, its rows in color order, b, x, and the ghosts (one
+                // per off-diagonal column); it writes x on the node's rows, which no other node
+                // of the color reads, as the coloring separates nodes coupled in the block.
+                unsafe { launch(cuda, MODULE, source(), &name, cnt, &args)? };
+            }
+        }
+        Ok(())
     }
 
     /// A copy holding the blocks `diag` and `offd` made on the device.

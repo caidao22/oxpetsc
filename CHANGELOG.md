@@ -181,7 +181,7 @@ Changes that users see. oxpetsc has not had a release yet.
 - Geometric multigrid and smoothed aggregation run in CUDA memory, setup and cycle:
   products (cuSPARSE's SpGEMM pattern, values in the host's order), transposes, `Da`
   interpolations, and the aggregation run on the device. `NodeBlocks::apply_vector` applies
-  point-block Jacobi there. Gauss-Seidel stays on the host.
+  point-block Jacobi there.
 - `CsrMat::from_device_rows` (`DeviceRows`), `with_device_blocks` (`DeviceBlock`),
   `with_device_values_mut`, `pattern_ids`, `diagonal_inverse`, `has_node_blocks`, and a
   public `column_sf`. Matrices built on the device download their host blocks on
@@ -252,6 +252,10 @@ Changes that users see. oxpetsc has not had a release yet.
   with hypre's GPU defaults (PMIS coarsening, l1-Jacobi). `boomeramg::Config::coarsening` and
   `smoother` are now `Option`s, `None` for the default of the memory. Settings hypre does not
   run on the GPU are refused with `Unsupported`.
+- Multigrid's Gauss-Seidel runs in CUDA memory as multicolor sweeps; iteration counts may
+  differ from the host's. `GaussSeidel::update` rebuilds for new values, keeping the coloring;
+  `GaussSeidel::colors` gives the number of colors.
+- Node-block inverses form in CUDA memory whenever the matrix's communicator has a device.
 - CUDA kernels contract multiplies and adds (`--fmad=true`): faster, and results differ from
   the CPU's in rounding. `-device_mat_mult cpu_order` keeps the CPU's order of summation, no
   longer its bits.

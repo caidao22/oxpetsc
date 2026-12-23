@@ -3,13 +3,13 @@
 
 use num_complex::Complex;
 use oxpetsc::cuda::DeviceArray;
-use oxpetsc::mg::{CoarseSolver, Config};
+use oxpetsc::mg::{CoarseSolver, Config, Smoother};
 use oxpetsc::{
     Asm, AsmConfig, AsmType, BlockPc, Boundary, Comm, CsrMat, Da, DaBuilder, Device, Direct,
-    DirectConfig, Env, FactorSolver, Factorization, GlobalIndex, GridResidual, Ilu0, Jacobi, Ksp,
-    KspType, Layout, MatBuilder, MatMultKernel, MemSpace, Mg, NodeBlocks, NonlinearProblem,
-    NullSpace, Pc, PointFunction, Product, RealScalar, Result, Scalar, Sf, SfDeviceBuffers,
-    Stencil, Vector,
+    DirectConfig, Env, FactorSolver, Factorization, GaussSeidel, GlobalIndex, GridResidual, Ilu0,
+    Jacobi, Ksp, KspType, Layout, MatBuilder, MatMultKernel, MemSpace, Mg, NodeBlocks,
+    NonlinearProblem, NullSpace, Pc, PointFunction, Product, RealScalar, Result, Scalar, Sf,
+    SfDeviceBuffers, Stencil, Vector,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -636,6 +636,50 @@ fn multigrid(host: &Comm, gpu: &Comm) -> Result<Vec<usize>> {
     Ok(all)
 }
 
+/// Multicolor Gauss-Seidel in CUDA memory converges to the host's solution, and as a multigrid
+/// smoother, pointwise and by node blocks, takes at most half again the host's steps (here
+/// 1.2 to 1.5 times), again after the values change (the coloring kept).
+fn gauss_seidel(host: &Comm, gpu: &Comm) -> Result<Vec<usize>> {
+    let mut sols = Vec::new();
+    for comm in [host, gpu] {
+        let a = grid_matrix(comm, 30, 20, 0.3)?;
+        let b = Vector::from_vec(a.rows(), local_values(a.rows(), 1.0))?;
+        let mut x = Vector::new(a.rows());
+        let gs = GaussSeidel::new(&a)?;
+        assert_eq!(gs.colors().is_some(), comm.device().cuda().is_some());
+        gs.sweep(&a, &b, &mut x, true, 400)?;
+        sols.push(x.host_view().to_vec());
+    }
+    assert_close(&sols[0], &sols[1], "gauss-seidel");
+    let mut all = Vec::new();
+    for point_blocks in [false, true] {
+        let mut its = Vec::new();
+        for comm in [host, gpu] {
+            let mut config = Config::default();
+            config.smoother = Smoother::GaussSeidel;
+            config.point_blocks = point_blocks;
+            let mut mg = Mg::new(config);
+            mg.set_aggregation();
+            let mut ksp = Ksp::new(comm);
+            ksp.set_type(KspType::Cg).set_max_it(100).set_rtol(1e-10)?;
+            ksp.set_pc(Box::new(mg));
+            for scale in [1.0, 2.0] {
+                let a = coupled_laplacian(comm, 40, scale)?;
+                let rhs = Vector::from_vec(a.rows(), local_values(a.rows(), 2.0))?;
+                let mut x = Vector::new(a.rows());
+                let info = ksp.solve(&a, &rhs, &mut x)?;
+                assert!(info.reason.converged(), "{:?}", info.reason);
+                its.push(info.iterations);
+            }
+        }
+        for (h, d) in its[..2].iter().zip(&its[2..]) {
+            assert!(*d <= h + h / 2 + 2, "point blocks {point_blocks}: {its:?}");
+        }
+        all.extend_from_slice(&its[2..]);
+    }
+    Ok(all)
+}
+
 /// A singular Neumann Laplacian with its constant null space takes the same steps in both
 /// memories with each coarse solver, which borders the coarse matrix by the null space.
 fn singular(host: &Comm, gpu: &Comm) -> Result<usize> {
@@ -836,6 +880,7 @@ fn main() -> Result<()> {
     }
     let mg = multigrid(world, &gpu)?;
     let neumann = singular(world, &gpu)?;
+    let gs = gauss_seidel(world, &gpu)?;
     // Device buffers straight through MPI, when it reads and writes CUDA memory.
     let aware = world.gpu_aware()?;
     if aware {
@@ -850,7 +895,7 @@ fn main() -> Result<()> {
     if world.rank() == 0 {
         println!(
             "gpu-check: ok on {} processes, cg iterations {its}, with aggregation {mg:?}, \
-             singular {neumann}, gpu-aware MPI {aware}, cuDSS {}",
+             singular {neumann}, gauss-seidel {gs:?}, gpu-aware MPI {aware}, cuDSS {}",
             world.size(),
             libraries.len() > 1
         );

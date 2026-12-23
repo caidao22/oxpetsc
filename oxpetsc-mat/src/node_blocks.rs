@@ -71,10 +71,19 @@ pub struct NodeBlocks<T> {
 }
 
 impl<T: Scalar> NodeBlocks<T> {
-    /// Inverts the diagonal node blocks of the square matrix `a`, in CUDA memory if it is
-    /// there.
+    /// Inverts the diagonal node blocks of the square matrix `a`, in CUDA memory if its
+    /// communicator has a CUDA device.
     pub fn new(a: &CsrMat<T>) -> Self {
-        let ptr = a.nodes();
+        Self::with_nodes(a, a.nodes())
+    }
+
+    /// One-row nodes: the inverted diagonal, as [`NodeBlocks::new`] forms it.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn pointwise(a: &CsrMat<T>) -> Self {
+        Self::with_nodes(a, (0..=a.rows().local_size()).collect())
+    }
+
+    fn with_nodes(a: &CsrMat<T>, ptr: Vec<usize>) -> Self {
         let mut offset = Vec::with_capacity(ptr.len());
         let mut entries = 0;
         for w in ptr.windows(2) {
@@ -82,8 +91,7 @@ impl<T: Scalar> NodeBlocks<T> {
             entries += (w[1] - w[0]) * (w[1] - w[0]);
         }
         #[cfg(feature = "cuda")]
-        if !a.on_host()
-            && let Some(cuda) = a.comm().device().cuda()
+        if let Some(cuda) = a.comm().device().cuda()
             && matches!(oxpetsc_vec::cuda::suffix::<T>(), Some('s' | 'd'))
         {
             let (copy, parts) = a.device_parts();

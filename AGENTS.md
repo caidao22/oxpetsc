@@ -55,7 +55,7 @@ make check                                                     # fmt, clippy, do
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH; CUDSS_DIR adds cuDSS
 make compare PETSC_DIR=... PETSC_ARCH=...                      # quick tier: each configuration once, about 3 minutes
 make compare-full PETSC_DIR=... PETSC_ARCH=...                 # every configuration, in parallel (JOBS, default the cores): ex2 (225), ex19 (279), ex14 (90), ex78 (30), ex12 (450), ex17 (332), ex62 (255), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
-make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (189), ex29 (207), and ex19 (162) on the GPU against C PETSc's CUDA build
+make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (189), ex29 (252), and ex19 (162) on the GPU against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
 make compare-cuda-hypre PETSC_DIR=... PETSC_ARCH=...           # ex2 with BoomerAMG on the GPU (108) against PCHYPRE on C's CUDA build
@@ -91,8 +91,9 @@ selects the launcher.
   cycle run on the device: Galerkin products (SpGEMM pattern, values in the host's order, bit
   for bit), transposes, `Da` interpolations, and smoothed aggregation; device-built matrices
   download host blocks only on use. The cycle: Chebyshev, point-block Jacobi, coarse inverse
-  in one kernel or cuSOLVER LU. `-gpu_aware_mpi auto|on|off`. ex29 matches PCMG on C's CUDA
-  build in 207 configurations; totals 0.46 to 0.59 of C's, PCSetUp 0.39 to 0.54, KSPSolve
+  in one kernel or cuSOLVER LU, or multicolor Gauss-Seidel (decision 31).
+  `-gpu_aware_mpi auto|on|off`. ex29 matches PCMG on C's CUDA build in 252 configurations
+  (Gauss-Seidel's 45 within one iteration of C's SOR); totals 0.46 to 0.59 of C's, PCSetUp 0.39 to 0.54, KSPSolve
   0.69 to 0.72 with V-cycles and 0.36 to 0.38 with W-cycles (Chebyshev steps in one kernel
   with the row product, `CsrMat::jacobi_step`; the coarse right-hand side gathered on the
   device). Smoothed aggregation against GAMG on the GPU: totals 0.31 to 0.45, setup 0.17 to
@@ -134,9 +135,10 @@ selects the launcher.
   Schwarz: totals 0.27 to 0.53 of C's CUDA build, PCApply 0.20 to 0.46; ex19 with ILU 0.17 to
   0.24. LU and Cholesky factor and solve on the device by NVIDIA's cuDSS (decision 29,
   `CUDSS_DIR`): LU setup 0.15 of C's time, solves 0.47 to 0.73.
-- BoomerAMG runs on the GPU too, through hypre's CUDA path (decision 30; ex2 matches
-  PCHYPRE's GPU runs in 108 configurations, totals 0.73 to 0.80, setup 0.68 to 0.85).
-  Multigrid's Gauss-Seidel, FE, FV, TS, and field split stay on the host.
+- The rest of the solvers run on the GPU too: BoomerAMG through hypre's CUDA path (decision
+  30; ex2 matches PCHYPRE's GPU runs in 108 configurations, totals 0.73 to 0.80, setup 0.68 to
+  0.85) and multigrid's Gauss-Seidel as multicolor sweeps (decision 31; ex29 within one
+  iteration of C's SOR, totals 0.52 to 0.57). FE, FV, TS, and field split stay on the host.
 - M4 step 1 is done: `Mesh` in `oxpetsc-dm` (triangles and tetrahedra, Gmsh MSH 2.2 and 4.1
   reader, VTU writer); test meshes are in `oxpetsc-dm/meshes`.
 - Solvers take problems through traits (decision 13): `Snes::solve(&mut problem, &mut x)` with
