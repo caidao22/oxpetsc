@@ -4,7 +4,7 @@
 //! its values are copied again when the matrix state changes. A matrix computed on the device
 //! (products, transposes, interpolations) has only the device copy until host code reads it.
 //! Products use cuSPARSE, or with `-device_mat_mult cpu_order` a kernel whose threads each sum
-//! one row in column order, as the CPU loop does, so products match the CPU bit for bit.
+//! one row in column order, as the CPU loop does.
 
 mod build;
 

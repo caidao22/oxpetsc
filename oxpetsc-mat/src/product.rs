@@ -323,7 +323,7 @@ impl<T: Scalar> Product<T> {
     }
 
     /// The values-only update in CUDA memory, with B's remote rows' `remote_values`, summed in
-    /// the same order as on the host, so the values agree bit for bit.
+    /// the same order as on the host.
     #[cfg(feature = "cuda")]
     fn update_device(
         &mut self,

@@ -34,10 +34,40 @@ fn local_values<T: Scalar>(layout: &Layout, seed: f64) -> Vec<T> {
         .collect()
 }
 
-/// Products and diagonals agree, also after values change: bit for bit with the CPU-order
-/// kernel, to rounding with cuSPARSE.
+/// Values that agree to rounding in the precision of `T`.
+fn assert_close<T: Scalar>(a: &[T], b: &[T], what: &str) {
+    let tol = if size_of::<T::Real>() == 4 {
+        1e-5
+    } else {
+        1e-12
+    };
+    assert_eq!(a.len(), b.len(), "{what}");
+    for (x, y) in a.iter().zip(b) {
+        let err = (*x - *y).abs_sqr().to_f64().sqrt();
+        assert!(
+            err <= tol * (1.0 + x.abs_sqr().to_f64().sqrt()),
+            "{what}: {x} {y}"
+        );
+    }
+}
+
+/// Rows with the same columns and values that agree to rounding.
+fn assert_rows_close<T: Scalar>(
+    a: &[Vec<(GlobalIndex, T)>],
+    b: &[Vec<(GlobalIndex, T)>],
+    what: &str,
+) {
+    assert_eq!(a.len(), b.len(), "{what}");
+    for (ra, rb) in a.iter().zip(b) {
+        let (ca, va): (Vec<_>, Vec<_>) = ra.iter().copied().unzip();
+        let (cb, vb): (Vec<_>, Vec<_>) = rb.iter().copied().unzip();
+        assert_eq!(ca, cb, "{what}");
+        assert_close(&va, &vb, what);
+    }
+}
+
+/// Products and diagonals agree to rounding, also after values change.
 fn products<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
-    let exact = gpu.device().mat_mult() == MatMultKernel::CpuOrder;
     let tol = if size_of::<T::Real>() == 4 {
         1e-5
     } else {
@@ -52,13 +82,10 @@ fn products<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
         Vector::from_vec(&lh, local_values(&lh, 8.0))?,
         Vector::new(&ld),
     );
-    for round in 0..2 {
+    for _ in 0..2 {
         ah.mult(&xh, &mut yh)?;
         ad.mult(&xd, &mut yd)?;
         let (h, d) = (yh.host_view(), yd.host_view());
-        if exact {
-            assert_eq!(*h, *d, "round {round}");
-        }
         for (a, b) in h.iter().zip(d.iter()) {
             let err = (*a - *b).abs_sqr().to_f64().sqrt();
             assert!(err <= tol * (1.0 + a.abs_sqr().to_f64().sqrt()), "{a} {b}");
@@ -86,9 +113,6 @@ fn products<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
             let (mut work, mut out) = (Vector::new(l), Vector::new(l));
             a.jacobi_step(&step, &mut work, &mut out)?;
             outs.push(out.host_view().to_vec());
-        }
-        if exact {
-            assert_eq!(outs[0], outs[1], "Jacobi step, first term {first}");
         }
         for (a, b) in outs[0].iter().zip(&outs[1]) {
             let err = (*a - *b).abs_sqr().to_f64().sqrt();
@@ -119,7 +143,7 @@ fn products<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
         a.mult_add(&x, &mut y)?;
         sums.push(y.host_view().to_vec());
     }
-    assert_eq!(sums[0], sums[1]);
+    assert_close(&sums[0], &sums[1], "one filled row");
     Ok(())
 }
 
@@ -128,8 +152,8 @@ fn rows_of<T: Scalar>(m: &CsrMat<T>) -> Vec<Vec<(GlobalIndex, T)>> {
     (0..m.rows().local_size()).map(|i| m.row(i)).collect()
 }
 
-/// Products and transposes formed in CUDA memory, also of matrices formed there, agree bit for
-/// bit with the host's, as do their nodes and inverse diagonals.
+/// Products and transposes formed in CUDA memory, also of matrices formed there, agree with the
+/// host's to rounding, as do their nodes and inverse diagonals.
 fn formed<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
     let n = 61;
     let mut got = Vec::new();
@@ -146,11 +170,17 @@ fn formed<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
         let all = [&at, &aat, &c, &d].map(|m| (m.garray().to_vec(), rows_of(m)));
         got.push((all, nodes, inverse));
     }
-    assert_eq!(got[0], got[1]);
+    let ((ah, nh, ih), (ad, nd, id)) = (&got[0], &got[1]);
+    assert_eq!(nh, nd);
+    assert_close(ih, id, "inverse diagonal");
+    for ((gh, rh), (gd, rd)) in ah.iter().zip(ad) {
+        assert_eq!(gh, gd);
+        assert_rows_close(rh, rd, "formed");
+    }
     Ok(())
 }
 
-/// Grid interpolations formed in CUDA memory agree bit for bit with the host's.
+/// Grid interpolations formed in CUDA memory agree with the host's.
 fn interpolations(host: &Comm, gpu: &Comm) -> Result<()> {
     let grids = [
         (1, [17, 1, 1], 1, false),
@@ -182,7 +212,7 @@ fn interpolations(host: &Comm, gpu: &Comm) -> Result<()> {
     Ok(())
 }
 
-/// Galerkin products `P^T (A P)` with new values agree bit for bit in both memories.
+/// Galerkin products `P^T (A P)` with new values agree to rounding in both memories.
 fn galerkin(host: &Comm, gpu: &Comm) -> Result<()> {
     let (n, m) = (61, 17);
     let mut want = Vec::new();
@@ -207,7 +237,9 @@ fn galerkin(host: &Comm, gpu: &Comm) -> Result<()> {
         }
         want.push(got);
     }
-    assert_eq!(want[0], want[1]);
+    for (h, d) in want[0].iter().zip(&want[1]) {
+        assert_rows_close(h, d, "Galerkin");
+    }
     Ok(())
 }
 
@@ -301,8 +333,8 @@ fn coupled_laplacian(comm: &Comm, m: i64, scale: f64) -> Result<oxpetsc::CsrMat<
     b.assemble()
 }
 
-/// Node blocks inverted in CUDA memory, of a matrix formed there, agree bit for bit with the
-/// host's, singular blocks included.
+/// Node blocks inverted in CUDA memory, of a matrix formed there, agree with the host's to
+/// rounding, singular blocks included.
 fn node_blocks(host: &Comm, gpu: &Comm) -> Result<()> {
     let mut got = Vec::new();
     for comm in [host, gpu] {
@@ -325,7 +357,10 @@ fn node_blocks(host: &Comm, gpu: &Comm) -> Result<()> {
                 .collect::<Vec<_>>(),
         ));
     }
-    assert_eq!(got[0], got[1]);
+    assert_eq!(got[0].0, got[1].0);
+    for (h, d) in got[0].1.iter().zip(&got[1].1) {
+        assert_close(h, d, "node block");
+    }
     Ok(())
 }
 

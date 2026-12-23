@@ -1183,6 +1183,11 @@ mod tests {
         (a - b).abs().to_f64() <= tol * (1.0 + b.abs().to_f64())
     }
 
+    /// Real and imaginary parts close relative to the modulus.
+    fn close_c<T: Scalar>(a: T, b: T, tol: f64) -> bool {
+        (a - b).abs().to_f64() <= tol * (1.0 + b.abs().to_f64())
+    }
+
     /// Runs every vector operation in CUDA and host memory on the same data.
     fn same_as_host<T: Scalar>(n: usize, tol: f64) -> Result<()> {
         let gpu = Comm::serial().with_device(Device::new(MemSpace::Cuda)?);
@@ -1196,7 +1201,7 @@ mod tests {
         };
         let ((mut yh, mut yd), (xh, xd), (zh, zd)) = (make(0.0)?, make(5.0)?, make(9.0)?);
         let (a, b) = (T::from_parts(0.7, -0.2), T::from_parts(-1.3, 0.4));
-        // Elementwise operations round as on the CPU.
+        // Elementwise operations agree to rounding (the device contracts multiply-adds).
         type Op<'a, T> = &'a dyn Fn(&mut Vector<T>, &Vector<T>, &Vector<T>) -> Result<()>;
         // 37 vectors: a leading group of one, and more than one pass of 32.
         let many: Vec<T> = (0..37)
@@ -1223,19 +1228,15 @@ mod tests {
         for (k, op) in ops.iter().enumerate() {
             op(&mut yh, &xh, &zh)?;
             op(&mut yd, &xd, &zd)?;
-            assert!(
-                yd.host_view()[..] == yh.as_slice()[..],
-                "operation {k}, n = {n}"
-            );
+            for (d, h) in yd.host_view().iter().zip(yh.as_slice()) {
+                assert!(close_c(*d, *h, tol), "operation {k}, n = {n}: {d} {h}");
+            }
         }
         // Reductions agree to rounding and repeat exactly.
         let dh = yh.mdot(&[&xh, &zh, &yh, &xh, &zh])?;
         let dd = yd.mdot(&[&xd, &zd, &yd, &xd, &zd])?;
         for (h, d) in dh.iter().zip(&dd) {
-            assert!(
-                close(h.re(), d.re(), tol) && close(h.im(), d.im(), tol),
-                "{h} {d}"
-            );
+            assert!(close_c(*d, *h, tol), "{h} {d}");
         }
         assert_eq!(dd, yd.mdot(&[&xd, &zd, &yd, &xd, &zd])?);
         // More than one pass of eight gives the products one at a time would.

@@ -655,7 +655,7 @@ impl<T: Scalar> CsrMat<T> {
     /// One step of a polynomial smoother with Jacobi, as Chebyshev's: `out = a x0 + b x1 + c d
     /// (rhs - A x1)`, entry by entry, `x0` dropped when `a` is not given. In CUDA memory the
     /// product and the update take one kernel when the product uses the row kernel; the values
-    /// are those of [`CsrMat::mult`] and the vector operations in turn, bit for bit, and the
+    /// are those of [`CsrMat::mult`] and the vector operations in turn, to rounding, and the
     /// step is logged as `MatJacobiStep`. `work` is workspace of the row layout. Collective.
     ///
     /// # Errors

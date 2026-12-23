@@ -5,7 +5,7 @@ use oxpetsc_vec::Vector;
 
 /// This process's rows of a dense matrix, such as the rows of multigrid's coarse inverse, for
 /// products `y = M b` with a vector `b` that every process holds whole and `y` in host or CUDA
-/// memory. The rows sum in column order in both memories, so the results agree bit for bit.
+/// memory. The rows sum in column order in both memories.
 pub struct DenseRows<T> {
     nrows: usize,
     ncols: usize,

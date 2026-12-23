@@ -151,7 +151,7 @@ impl Cuda {
     }
 
     /// The kernel `name` from the CUDA C `source` of module `module`, compiled for this device on
-    /// first use without contracting multiplies and adds, so results round as on the CPU.
+    /// first use with multiplies and adds contracted, so results agree with the CPU's to rounding.
     ///
     /// Compiled modules are kept on disk (see [`cache_dir`]), since NVRTC takes most of a second
     /// for the vector kernels.
@@ -287,15 +287,16 @@ impl Cuda {
     #[track_caller]
     fn load(&self, module: &str, source: &str) -> Result<Arc<CudaModule>> {
         let arch = format!("--gpu-architecture={}", self.arch);
-        let key = [source, "--fmad=false", &arch, &nvrtc_version()];
+        let key = [source, "--fmad=true", &arch, &nvrtc_version()];
         let path = cache_dir().map(|d| d.join(format!("{module}-{}.ptx", hash_hex(&key))));
         if let Some(src) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
             if let Ok(m) = self.ctx.load_module(Ptx::from_src(src)) {
                 return Ok(m);
             }
         }
+        // Contracted multiply-adds: faster, and closer to the exact result.
         let options = CompileOptions {
-            fmad: Some(false),
+            fmad: Some(true),
             options: vec![arch],
             ..Default::default()
         };

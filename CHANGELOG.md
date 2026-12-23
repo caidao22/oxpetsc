@@ -231,6 +231,9 @@ Changes that users see. oxpetsc has not had a release yet.
 - On a communicator with a CUDA device, `Da::create_matrix` builds the matrix in CUDA memory
   (stencils of up to 125 points), and the AD Jacobian finds its entries there, so the
   Jacobian never passes through the host.
+- CUDA kernels contract multiplies and adds (`--fmad=true`): faster, and results differ from
+  the CPU's in rounding. `-device_mat_mult cpu_order` keeps the CPU's order of summation, no
+  longer its bits.
 
 ### Time integrators and adjoints (M3)
 

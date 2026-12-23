@@ -1171,8 +1171,9 @@ vectors to the host at every evaluation, as `FormFunction` does in PETSc's CUDA 
   geometric multigrid on `Da`, and AMG through hypre or AmgX. ILU is slow on GPUs.
 
 **Kernels.** Library kernels are CUDA C compiled at run time with NVRTC, through the `cudarc` crate.
-Vector and matrix kernels sum in fixed orders, so they repeat exactly and elementwise results and
-products match the CPU; cuBLAS and cuSPARSE can be added where they are faster. `cudarc` loads CUDA
+Vector and matrix kernels sum in fixed orders, so they repeat exactly, and contract multiplies
+and adds, so results differ from the CPU's in rounding (2026-12-22: speed comes before matching
+the CPU's bits); cuBLAS and cuSPARSE can be added where they are faster. `cudarc` loads CUDA
 at run time, so builds and `make check` need no CUDA, and the `cuda` feature costs nothing when off.
 User pointwise kernels are the same generic Rust as on the CPU, compiled to PTX by stable Rust
 (decision 7), so double precision and `Dual` work on the device without a second copy of the
@@ -1281,17 +1282,18 @@ this one has one. GPU-aware MPI came in G3.
   frees, and cudarc's per-buffer event tracking is off. Kernels are CUDA C compiled with NVRTC on
   first use and cached per device. A missing driver or NVRTC library is a `Device` error, not a panic.
 - Vectors in CUDA memory run every `Vector` operation and `Reductions` on the device. Entries
-  are raw bytes, since cudarc has no device representation of `Complex`. Elementwise kernels are
-  compiled without contracting multiplies and adds, so they give the CPU's bits in single,
-  double, and complex precision. Reductions sum over a grid that depends only on the length, so
+  are raw bytes, since cudarc has no device representation of `Complex`. Elementwise kernels
+  were compiled without contracting multiplies and adds, to give the CPU's bits; since
+  2026-12-22 they contract (`--fmad=true`), which saves 1 percent on ex2's CG and 3 to 5
+  percent on ex19 and ex29. Pointwise functions in Rust still give the host's bits. Reductions sum over a grid that depends only on the length, so
   they repeat exactly on any GPU, unlike cuBLAS, whose order depends on the number of SMs.
   Device allocation failure panics, as host allocation aborts; launch errors are recorded and
   returned by the next operation that returns a `Result`. `make check-cuda` runs the GPU tests.
 - Matrix products use cuSPARSE with `CUSPARSE_SPMV_CSR_ALG2`, which NVIDIA documents as
   bit-wise repeatable; PETSc's default, `ALG1`, is up to 1.2 times faster but not documented so.
   `-device_mat_mult cpu_order` (`MatMultKernel` on the `Device`) uses instead a kernel with one
-  thread per row, summing in column order as the CPU loop does, so `y = A x` gives the CPU's
-  bits in every precision, for checking device runs against host runs. Blocks under 2^20
+  thread per row, summing in column order as the CPU loop does (the CPU's bits until kernels
+  contracted multiply-adds). Blocks under 2^20
   entries always use that kernel (G3): one launch against cuSPARSE's two or three, which makes
   ex29's W-cycles 0.72 of the time. The row partition of `ALG2` is made once per block
   (`cusparseSpMV_preprocess`), not at each product. cudarc has only raw
@@ -1328,8 +1330,7 @@ this one has one. GPU-aware MPI came in G3.
 - `make compare-cuda` runs ex2 on the GPU beside C PETSc's CUDA build (`-vec_type cuda -mat_type
   aijcusparse`): 108 configurations of CG, GMRES, and FGMRES with Jacobi, block Jacobi with
   Jacobi, or none on 1, 2, and 4 processes match in iterations and error norms.
-- VecMAXPY adds up to 32 vectors in one pass over `y`, in the CPU's groups of four, so it still
-  gives the CPU's bits. VecMDot takes eight vectors per pass over `x` and copies all results to
+- VecMAXPY adds up to 32 vectors in one pass over `y`, in the CPU's groups of four. VecMDot takes eight vectors per pass over `x` and copies all results to
   the host once. Dot kernels are compiled for 1, 2, 4, and 8 vectors, since accumulators and
   shared memory for eight lowered the occupancy of single products by a factor of three.
 - Timing on one RTX 3090 (`GPU=1 scripts/bench.py ex2`), 300 iterations on 1000x1000 and
@@ -1376,7 +1377,7 @@ kernels halved them on any number of processes (chosen 2026-12-17).
 - `Product::update` on the device: one warp per row of the product and one lane per entry,
   each lane summing its entry over the row of A in the host's order, with B's rows found by
   binary search and remote rows uploaded sorted by product column. Values agree with the host
-  bit for bit (`gpu-check`). A 3-D, 3-component resetup takes 0.21 s against 1.10 s on the
+  to rounding (`gpu-check`). A 3-D, 3-component resetup takes 0.21 s against 1.10 s on the
   host.
 - `CsrMat` clones share the device copy, and states are unique in the process, so the copy
   holds the values of the state it was last made current for. Before, multigrid's copy of the
@@ -1452,8 +1453,7 @@ kernels halved them on any number of processes (chosen 2026-12-17).
 - Smoother steps in one kernel. `CsrMat::jacobi_step` computes a Chebyshev step with point
   Jacobi, `out = a x0 + b x1 + c d (rhs - A x1)`, with the update in the row product kernel
   (on several processes, in the off-process block's kernel after the diagonal block's), in
-  the order of the separate product, `aypx`, `pointwise_mult`, and `axpbypcz`, so the results
-  agree bit for bit (`gpu-check`); blocks that take cuSPARSE add one pointwise kernel. The
+  the order of the separate product, `aypx`, `pointwise_mult`, and `axpbypcz` (`gpu-check`); blocks that take cuSPARSE add one pointwise kernel. The
   step is logged as `MatJacobiStep`, so `MatMult` counts fewer products than C's. Point-block
   Jacobi and smoothers that remove a null space keep the separate operations. Launches per
   iteration halve (10380 per W-cycle iteration at 2049x2049), and W-cycle iterations take

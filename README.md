@@ -57,7 +57,7 @@ Where oxpetsc is not faster, the [details](#against-c-petsc-in-detail) say so.
 | **Time-dependent models** | `IFunction`, `IJacobian`, `RHSFunction`, `RHSJacobian`, and their parameter Jacobians, written by hand | one function with labeled stiff and nonstiff terms; every derivative comes from it |
 | **Discrete adjoints** | written by hand for each integrator | derived for every integrator, including ones users add, from a record of its vector operations |
 | **CUDA** | chosen at configure time | loaded at run time; the same binary runs on the CPU or the GPU: `-device cuda` |
-| **GPU and CPU results** | differ in rounding | elementwise kernels give the CPU's bits, `-device_mat_mult cpu_order` makes products match too, and reductions repeat exactly from run to run |
+| **GPU and CPU results** | differ in rounding | differ in rounding, since kernels take the fastest order and contract multiply-adds; reductions repeat exactly from run to run |
 | **Memory and thread safety** | run-time tools: `-malloc_debug`, valgrind | checked by the compiler |
 | **Errors** | an error on one process can leave the others waiting in a collective | raised on one process, reported on all, returned as `Result` |
 | **Misspelled options** | listed as unused at the end | a warning that suggests the closest known name |
@@ -166,8 +166,8 @@ this figure from its logs.
   DMPlex), whole runs take 0.11 to 0.30 of C's time on ex12 and 0.15 to 0.29 on ex17, with
   setup 0.04 to 0.22 and solves 0.10 to 0.84. ex62 with the Stokes velocity on multigrid
   takes 0.34 to 0.64 of the time of C's with GAMG.
-- Known gaps: on the GPU, VecMDot takes 1.09 to 1.32 times C's time. On the CPU, VecNorm and
-  VecMDot are up to 1.3 times slower than OpenBLAS.
+- Known gaps: on the GPU, VecMDot takes 0.98 to 1.22 times C's time and MatMult 1.13 to 1.34
+  (ex2, kernel times). On the CPU, VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS.
 
 ## Tested against PETSc
 
@@ -269,8 +269,7 @@ exchanges, and Jacobi run on the device, so Krylov solvers run with their vector
 loaded at run time, so the feature builds without CUDA installed; running needs the CUDA `lib64`
 directory on `LD_LIBRARY_PATH`.
 
-- Matrix products use cuSPARSE. `-device_mat_mult cpu_order` sums each row in the CPU's order, so
-  products match CPU runs bit for bit.
+- Matrix products use cuSPARSE. `-device_mat_mult cpu_order` sums each row in the CPU's order.
 - Geometric multigrid and smoothed aggregation set up and cycle on the device: Galerkin
   products, transposes, interpolations, and the aggregation run there, and the cycle applies
   Chebyshev smoothing and the coarse inverse in one kernel.
