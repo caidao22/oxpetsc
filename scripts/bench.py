@@ -74,8 +74,10 @@ EXAMPLES = {
         ],
         "grids": [("300x300", "-m 300 -n 300"), ("1000x1000", "-m 1000 -n 1000 -ksp_max_it 300")],
         "iterations": r"iterations (\d+)",
-        # The configurations and grids on the GPU, where ILU does not run.
+        # The configurations and grids on the GPU.
         "gpu_configs": [
+            ("gmres+ilu", ""),
+            ("gmres+asm", "-pc_type asm"),
             ("cg+jacobi", "-ksp_type cg -pc_type jacobi"),
             ("gmres+jac", "-pc_type jacobi"),
             ("gmres+none", "-pc_type none"),
@@ -135,10 +137,12 @@ EXAMPLES = {
         "iterations": r"Number of SNES iterations = (\d+)",
         # On the GPU: oxpetsc's residual and AD Jacobian on the device against C's
         # finite-difference Jacobian, with multigrid and point Jacobi (C's point-block Jacobi
-        # with aijcusparse takes point Jacobi's iterations). Both run out of memory on 1537x1537.
+        # with aijcusparse takes point Jacobi's iterations), and with ILU(0). Both run out of memory
+        # on 1537x1537.
         "gpu_configs": [
             ("newton+mg", "-ksp_type fgmres -pc_type mg -mg_point_blocks false -snes_jacobian ad",
              "-ksp_type fgmres -pc_type mg -pc_mg_galerkin pmat -mg_levels_pc_type jacobi"),
+            ("newton+ilu", "| -snes_jacobian ad"),
         ],
         "gpu_grids": [("193x193", "-da_refine 6"), ("385x385", "-da_refine 7"),
                       ("769x769", "-da_refine 8")],

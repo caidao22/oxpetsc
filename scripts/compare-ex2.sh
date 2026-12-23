@@ -86,6 +86,15 @@ if [[ $GPU == 1 ]]; then
     "-ksp_type fgmres -pc_type jacobi"
     "-ksp_type fgmres -ksp_gmres_restart 5 -pc_type jacobi"
     "-ksp_type fgmres -pc_type none -ksp_initial_guess_nonzero"
+    ""
+    "-ksp_type fgmres -ksp_gmres_restart 5"
+    "-pc_type bjacobi -sub_pc_type lu"
+    "-ksp_type cg -pc_type bjacobi -sub_pc_type cholesky"
+    "-pc_type asm"
+    "-pc_type asm -pc_asm_overlap 2"
+    "-pc_type asm -pc_asm_type basic"
+    "-pc_type asm -pc_asm_type interpolate"
+    "-pc_type asm -sub_pc_type lu -pc_asm_overlap 3"
   )
 fi
 if [[ $HYPRE == 1 ]]; then

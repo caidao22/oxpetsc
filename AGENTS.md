@@ -53,7 +53,7 @@ make check                                                     # fmt, clippy, do
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH
 make compare PETSC_DIR=... PETSC_ARCH=...                      # quick tier: each configuration once, about 3 minutes
 make compare-full PETSC_DIR=... PETSC_ARCH=...                 # every configuration, in parallel (JOBS, default the cores): ex2 (225), ex19 (279), ex14 (90), ex78 (30), ex12 (450), ex17 (332), ex62 (255), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
-make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (108), ex29 (207), and ex19 (126) on the GPU against C PETSc's CUDA build
+make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (189), ex29 (207), and ex19 (162) on the GPU against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19|ex5adj|ex12|ex17|ex62|ex45|ex29|ex11; GMSH names gmsh); C_OPTS adds options to the C runs only; CONFIGS, GRIDS, and PROCS select runs
@@ -124,6 +124,13 @@ selects the launcher.
   and `-sub_pc_type`, over `Overlap` (oxpetsc-mat). ex2 matches PCASM in 63 configurations and
   ex19 in 18. With ILU, whole runs take 0.92 to 0.96 of C's time, PCSetUp 0.61 to 0.64 on 2
   and 4 processes, PCApply 0.79 to 0.94; with LU, PCApply is 1.7 to 2.1 times C's.
+- Factors in CUDA memory are done (decision 28): block Jacobi and Schwarz with ILU(0), LU, or
+  Cholesky blocks run with `-device cuda`. ILU(0) factors and solves on the device by
+  level-scheduled kernels of our own (`factor_cuda.rs`), rows of a point together, refactoring
+  from the device block; Schwarz builds its subdomain matrix on the device. ex2 with ILU or
+  Schwarz: totals 0.27 to 0.53 of C's CUDA build, PCApply 0.20 to 0.46; ex19 with ILU 0.17 to
+  0.24. LU and Cholesky factor on the host with faer and solve on the device.
+- Multigrid's Gauss-Seidel, BoomerAMG, FE, FV, TS, and field split stay on the host.
 - M4 step 1 is done: `Mesh` in `oxpetsc-dm` (triangles and tetrahedra, Gmsh MSH 2.2 and 4.1
   reader, VTU writer); test meshes are in `oxpetsc-dm/meshes`.
 - Solvers take problems through traits (decision 13): `Snes::solve(&mut problem, &mut x)` with

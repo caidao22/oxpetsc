@@ -40,6 +40,11 @@ struct DeviceIndices {
     send_roots: DeviceArray<usize>,
     // None if the received values fill the leaves in order.
     recv_leaves: Option<DeviceArray<usize>>,
+    // For a reduction: each distinct root of send_roots, ascending, and its positions there,
+    // ascending, by offsets.
+    sum_roots: DeviceArray<usize>,
+    sum_ptr: DeviceArray<usize>,
+    sum_pos: DeviceArray<usize>,
 }
 
 impl Sf {
@@ -300,7 +305,30 @@ impl Sf {
         }
         let in_order = self.recv_leaves.iter().enumerate().all(|(k, &l)| k == l)
             && self.recv_leaves.len() == self.nleaves;
+        let mut by_root: Vec<(usize, usize)> = self
+            .send_roots
+            .iter()
+            .enumerate()
+            .map(|(p, &r)| (r, p))
+            .collect();
+        by_root.sort_unstable();
+        let (mut sum_roots, mut sum_ptr) = (Vec::new(), vec![0]);
+        for (k, &(r, _)) in by_root.iter().enumerate() {
+            if sum_roots.last() != Some(&r) {
+                if k > 0 {
+                    sum_ptr.push(k);
+                }
+                sum_roots.push(r);
+            }
+        }
+        if !by_root.is_empty() {
+            sum_ptr.push(by_root.len());
+        }
+        let sum_pos: Vec<usize> = by_root.iter().map(|&(_, p)| p).collect();
         let d = DeviceIndices {
+            sum_roots: DeviceArray::from_host(cuda, &sum_roots)?,
+            sum_ptr: DeviceArray::from_host(cuda, &sum_ptr)?,
+            sum_pos: DeviceArray::from_host(cuda, &sum_pos)?,
             send_roots: DeviceArray::from_host(cuda, &self.send_roots)?,
             recv_leaves: if in_order {
                 None
@@ -431,6 +459,147 @@ impl Sf {
             exchange: Messages::Device(exchange),
             buffers,
         })
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Sf {
+    /// Adds the leaf values in CUDA memory to their roots in CUDA memory, as
+    /// [`Sf::reduce_blocks`] adds with width 1 and in its order. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `leaves` or `roots` has the wrong length.
+    /// - `Unsupported` if `roots` is not in CUDA memory or `T` has no CUDA kernels.
+    /// - `Device` if a copy or kernel fails.
+    /// - `Comm` if the communication library fails.
+    #[track_caller]
+    pub fn reduce_add_device<T: Scalar>(
+        &self,
+        leaves: &DeviceArray<T>,
+        roots: &mut Vector<T>,
+        buffers: &mut SfDeviceBuffers<T>,
+    ) -> Result<()> {
+        ensure!(
+            roots.layout().local_size() == self.nroots && leaves.len() == self.nleaves,
+            Incompatible,
+            "{} root and {} leaf values for {} roots and {} leaves",
+            roots.layout().local_size(),
+            leaves.len(),
+            self.nroots,
+            self.nleaves
+        );
+        let cuda = roots.comm().device().cuda().cloned();
+        let (Some(cuda), Some(dst), Some(gather)) = (
+            cuda,
+            roots.device_ptr_mut(),
+            vector_kernel_name::<T>("gather"),
+        ) else {
+            oxpetsc_core::bail!(Unsupported, "a device reduction needs roots in CUDA memory");
+        };
+        let _e = log_event!("SFReduce");
+        let idx = self.device_indices(&cuda)?;
+        // The leaves in the order of the messages: as they are, or gathered.
+        let sent = self.recv_offsets.last().copied().unwrap_or(0);
+        let packed = match &idx.recv_leaves {
+            None => leaves,
+            Some(order) => {
+                let out = SfDeviceBuffers::sized(&mut buffers.unpacked, &cuda, sent)?;
+                // SAFETY: gather_S(x, idx, n, out) reads the leaves at the sent indices of
+                // recv_leaves, below nleaves, and writes the sent entries of out.
+                unsafe {
+                    launch_vector_kernel(
+                        &cuda,
+                        &gather,
+                        sent,
+                        &[
+                            KernelArg::U64(leaves.ptr()),
+                            KernelArg::U64(order.ptr()),
+                            KernelArg::U64(sent as u64),
+                            KernelArg::U64(out.ptr()),
+                        ],
+                    )?;
+                }
+                &*out
+            }
+        };
+        let n = self.send_roots.len();
+        let has_messages = !self.send_ranks.is_empty() || !self.recv_ranks.is_empty();
+        let received = SfDeviceBuffers::sized(&mut buffers.packed, &cuda, n)?;
+        if roots.comm().device().gpu_aware_mpi() {
+            if has_messages {
+                packed.synchronize()?;
+            }
+            let size = size_of::<T>() as u64;
+            let segments = |ranks: &[usize], offsets: &[usize], base: u64| -> Vec<_> {
+                ranks
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &r)| {
+                        (
+                            r,
+                            base + offsets[k] as u64 * size,
+                            offsets[k + 1] - offsets[k],
+                        )
+                    })
+                    .collect()
+            };
+            let sends = segments(&self.recv_ranks, &self.recv_offsets, packed.ptr());
+            let recvs = segments(&self.send_ranks, &self.send_offsets, received.ptr());
+            // SAFETY: the segments lie in the packed leaves and the received buffer, which
+            // stay alive and unchanged until the wait below.
+            unsafe { self.comm.exchange_raw::<T>(&sends, &recvs)? }.wait()?;
+        } else {
+            let host = &mut buffers.host;
+            host.resize(sent, T::zero());
+            if sent > 0 {
+                packed.copy_to_host(host)?;
+            }
+            let sends = self
+                .recv_ranks
+                .iter()
+                .enumerate()
+                .map(|(k, &r)| {
+                    (
+                        r,
+                        host[self.recv_offsets[k]..self.recv_offsets[k + 1]].to_vec(),
+                    )
+                })
+                .collect();
+            let recvs: Vec<(usize, usize)> = self
+                .send_ranks
+                .iter()
+                .enumerate()
+                .map(|(k, &r)| (r, self.send_offsets[k + 1] - self.send_offsets[k]))
+                .collect();
+            let parts = self.comm.exchange(sends, &recvs)?.wait()?;
+            host.clear();
+            for data in parts {
+                host.extend(data);
+            }
+            if n > 0 {
+                received.copy_from_host(host)?;
+            }
+        }
+        let radd = vector_kernel_name::<T>("radd").expect("checked above");
+        let distinct = idx.sum_roots.len();
+        // SAFETY: radd_S(in, roots, ptr, pos, n, y) reads the n received values at the positions
+        // of sum_pos and adds them to y at the distinct roots of sum_roots, below nroots.
+        unsafe {
+            launch_vector_kernel(
+                &cuda,
+                &radd,
+                distinct,
+                &[
+                    KernelArg::U64(received.ptr()),
+                    KernelArg::U64(idx.sum_roots.ptr()),
+                    KernelArg::U64(idx.sum_ptr.ptr()),
+                    KernelArg::U64(idx.sum_pos.ptr()),
+                    KernelArg::U64(distinct as u64),
+                    KernelArg::U64(dst),
+                ],
+            )
+        }
     }
 }
 

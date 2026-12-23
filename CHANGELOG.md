@@ -231,6 +231,19 @@ Changes that users see. oxpetsc has not had a release yet.
 - On a communicator with a CUDA device, `Da::create_matrix` builds the matrix in CUDA memory
   (stencils of up to 125 points), and the AD Jacobian finds its entries there, so the
   Jacobian never passes through the host.
+
+### Factors on GPUs
+
+- Block Jacobi and additive Schwarz run in CUDA memory with ILU(0), LU, or Cholesky on their
+  blocks. ILU(0) factors and solves on the device, the rows of a point together. LU and
+  Cholesky factor on the host and solve on the device. `LocalPc::setup_device` sets a block
+  solver up for vectors in CUDA memory; `LocalPc::setup_device_block` takes the matrix, so ILU(0)
+  refactors from its values in CUDA memory without a host copy.
+- `Sf::reduce_add_device` adds leaves into roots in CUDA memory, in the host's order.
+  `Overlap::restrict_device` and `prolong_device` move vectors in CUDA memory.
+- Additive Schwarz keeps its subdomain matrix in CUDA memory (`Overlap::update_device`,
+  `Overlap::device_matrix`).
+- With faer, LU in CUDA memory orders columns by nested dissection.
 - CUDA kernels contract multiplies and adds (`--fmad=true`): faster, and results differ from
   the CPU's in rounding. `-device_mat_mult cpu_order` keeps the CPU's order of summation, no
   longer its bits.

@@ -5,12 +5,17 @@ use num_complex::Complex;
 use oxpetsc::cuda::DeviceArray;
 use oxpetsc::mg::{CoarseSolver, Config};
 use oxpetsc::{
-    BlockPc, Boundary, Comm, CsrMat, Da, DaBuilder, Device, Env, GlobalIndex, GridResidual, Jacobi,
-    Ksp, KspType, Layout, MatBuilder, MatMultKernel, MemSpace, Mg, NodeBlocks, NonlinearProblem,
-    NullSpace, PointFunction, Product, RealScalar, Result, Scalar, Sf, SfDeviceBuffers, Stencil,
-    Vector,
+    Asm, AsmConfig, AsmType, BlockPc, Boundary, Comm, CsrMat, Da, DaBuilder, Device, Direct, Env,
+    Factorization, GlobalIndex, GridResidual, Ilu0, Jacobi, Ksp, KspType, Layout, MatBuilder,
+    MatMultKernel, MemSpace, Mg, NodeBlocks, NonlinearProblem, NullSpace, Pc, PointFunction,
+    Product, RealScalar, Result, Scalar, Sf, SfDeviceBuffers, Stencil, Vector,
 };
 use std::sync::Arc;
+
+/// A direct solve of `kind`.
+fn direct<T: Scalar>(kind: Factorization) -> Box<Direct<T>> {
+    Box::new(Direct::new(kind))
+}
 
 #[path = "../kernels/coupled.rs"]
 mod coupled;
@@ -333,6 +338,197 @@ fn coupled_laplacian(comm: &Comm, m: i64, scale: f64) -> Result<oxpetsc::CsrMat<
     b.assemble()
 }
 
+/// A 2-D convection-diffusion matrix on an `m` by `n` grid; symmetric without `wind`.
+fn grid_matrix(comm: &Comm, m: i64, n: i64, wind: f64) -> Result<oxpetsc::CsrMat<f64>> {
+    let layout = Layout::from_global(comm, m * n)?;
+    let mut b = MatBuilder::<f64>::square(&layout);
+    for row in layout.start()..layout.end() {
+        let (i, j) = (row / n, row % n);
+        b.add(row, row, 4.0 + 0.01 * j as f64)?;
+        for (ok, col, v) in [
+            (i > 0, row - n, -1.0),
+            (i < m - 1, row + n, -1.0),
+            (j > 0, row - 1, -1.0 - wind),
+            (j < n - 1, row + 1, -1.0 + wind),
+        ] {
+            if ok {
+                b.add(row, col, v)?;
+            }
+        }
+    }
+    b.assemble()
+}
+
+/// A grid matrix with the 25-point box stencil, whose ILU(0) rows are long.
+fn wide_matrix(comm: &Comm, m: i64, n: i64) -> Result<oxpetsc::CsrMat<f64>> {
+    let layout = Layout::from_global(comm, m * n)?;
+    let mut b = MatBuilder::<f64>::square(&layout);
+    for row in layout.start()..layout.end() {
+        let (i, j) = (row / n, row % n);
+        for di in -2..=2_i64 {
+            for dj in -2..=2_i64 {
+                let (r, c) = (i + di, j + dj);
+                if (0..m).contains(&r) && (0..n).contains(&c) {
+                    let v = if di == 0 && dj == 0 {
+                        30.0
+                    } else {
+                        -1.0 - 0.1 * dj as f64
+                    };
+                    b.add(row, r * n + c, v)?;
+                }
+            }
+        }
+    }
+    b.assemble()
+}
+
+/// ILU(0), LU, and Cholesky blocks, alone and in additive Schwarz, applied in CUDA memory agree
+/// with the host's to rounding, and GMRES takes the host's steps.
+fn local_solvers(host: &Comm, gpu: &Comm) -> Result<()> {
+    type Make = fn() -> Box<dyn Pc<f64>>;
+    fn asm(ty: AsmType, overlap: usize, local: Box<dyn oxpetsc::LocalPc<f64>>) -> Box<dyn Pc<f64>> {
+        let mut config = AsmConfig::default();
+        config.ty = ty;
+        config.overlap = overlap;
+        Box::new(Asm::new(config, local))
+    }
+    let cases: [(&str, bool, bool, Make); 9] = [
+        ("ilu", true, false, || {
+            Box::new(BlockPc::new(Box::new(Ilu0::new())))
+        }),
+        ("lu", false, false, || {
+            Box::new(BlockPc::new(direct(Factorization::Lu)))
+        }),
+        ("cholesky", false, true, || {
+            Box::new(BlockPc::new(direct(Factorization::Cholesky)))
+        }),
+        ("asm", true, false, || {
+            asm(AsmType::Restrict, 1, Box::new(Ilu0::new()))
+        }),
+        ("asm basic", true, false, || {
+            asm(AsmType::Basic, 2, Box::new(Ilu0::new()))
+        }),
+        ("asm interpolate", true, false, || {
+            asm(AsmType::Interpolate, 1, Box::new(Ilu0::new()))
+        }),
+        ("asm none", true, false, || {
+            asm(AsmType::None, 1, Box::new(Ilu0::new()))
+        }),
+        ("asm lu", false, false, || {
+            asm(AsmType::Restrict, 3, direct(Factorization::Lu))
+        }),
+        ("asm cholesky", false, true, || {
+            asm(AsmType::Basic, 1, direct(Factorization::Cholesky))
+        }),
+    ];
+    for (name, ilu, symmetric, make) in cases {
+        // The grid, then for ILU a matrix of 4x4 blocks and one with long rows.
+        for kind in 0..3 {
+            if kind > 0 && !ilu {
+                continue;
+            }
+            let mut outs = Vec::new();
+            let mut its = Vec::new();
+            for comm in [host, gpu] {
+                let mut a = match kind {
+                    1 => coupled_laplacian(comm, 13, 1.0)?,
+                    2 => wide_matrix(comm, 21, 17)?,
+                    _ => grid_matrix(comm, 23, 19, if symmetric { 0.0 } else { 0.3 })?,
+                };
+                let layout = a.rows().clone();
+                let x = Vector::from_vec(&layout, local_values(&layout, 1.0))?;
+                let mut y = Vector::new(&layout);
+                let mut pc = make();
+                pc.setup(&a)?;
+                pc.apply(&x, &mut y)?;
+                let mut out = y.host_view().to_vec();
+                // New values on the same pattern: the setup keeps its analysis.
+                a.shift(0.5)?;
+                pc.setup(&a)?;
+                pc.apply(&x, &mut y)?;
+                out.extend_from_slice(&y.host_view());
+                outs.push(out);
+                let mut ksp = Ksp::new(comm);
+                ksp.set_type(KspType::Gmres)
+                    .set_max_it(500)
+                    .set_rtol(1e-10)?;
+                ksp.set_pc(make());
+                let mut z = Vector::new(&layout);
+                its.push(ksp.solve(&a, &x, &mut z)?.iterations);
+            }
+            let err = outs[0]
+                .iter()
+                .zip(&outs[1])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f64::max);
+            assert!(err < 1e-10, "{name}, matrix {kind}: {err}");
+            assert_eq!(its[0], its[1], "{name}, matrix {kind}");
+        }
+    }
+    Ok(())
+}
+
+/// ILU(0), Cholesky, and LU in CUDA memory agree with the host's to rounding, for scalar type
+/// `T`, on a Hermitian grid matrix (Hermitian for complex `T`).
+fn typed_solvers<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
+    let (m, n) = (17_i64, 13_i64);
+    let kinds: [Option<Factorization>; 3] =
+        [None, Some(Factorization::Cholesky), Some(Factorization::Lu)];
+    // One unknown per point, then two (kron with an SPD 2x2), whose rows ILU takes in pairs.
+    for (kind, dof) in kinds.into_iter().flat_map(|k| [(k, 1_i64), (k, 2)]) {
+        let mut outs = Vec::new();
+        for comm in [host, gpu] {
+            let points = Layout::from_global(comm, m * n)?;
+            let layout = Layout::from_local(comm, points.local_size() * dof as usize)?;
+            let mut b = MatBuilder::<T>::square(&layout);
+            let w = T::from_parts(-1.0, -0.3);
+            let couple = |d: i64, e: i64| if d == e { 1.0 } else { 0.2 };
+            for p in points.start()..points.end() {
+                let (i, j) = (p / n, p % n);
+                for (ok, q, v) in [
+                    (true, p, T::from_parts(4.0 + 0.01 * j as f64, 0.0)),
+                    (i > 0, p - n, T::from_parts(-1.0, 0.0)),
+                    (i < m - 1, p + n, T::from_parts(-1.0, 0.0)),
+                    (j > 0, p - 1, w),
+                    (j < n - 1, p + 1, w.conj()),
+                ] {
+                    if ok {
+                        for (d, e) in (0..dof).flat_map(|d| (0..dof).map(move |e| (d, e))) {
+                            let c = T::from_parts(couple(d, e), 0.0);
+                            b.add(p * dof + d, q * dof + e, v * c)?;
+                        }
+                    }
+                }
+            }
+            let a = b.assemble()?;
+            let x = Vector::from_vec(&layout, local_values(&layout, 3.0))?;
+            let mut y = Vector::new(&layout);
+            let local: Box<dyn oxpetsc::LocalPc<T>> = match kind {
+                None => Box::new(Ilu0::new()),
+                Some(k) => direct(k),
+            };
+            let mut pc = BlockPc::new(local);
+            pc.setup(&a)?;
+            pc.apply(&x, &mut y)?;
+            outs.push(y.host_view().to_vec());
+        }
+        let tol = if size_of::<T::Real>() == 4 {
+            1e-4
+        } else {
+            1e-11
+        };
+        for (a, b) in outs[0].iter().zip(&outs[1]) {
+            let err = (*a - *b).abs_sqr().to_f64().sqrt();
+            assert!(
+                err <= tol * (1.0 + a.abs_sqr().to_f64().sqrt()),
+                "{kind:?}, {dof} dof, in {}: {a} {b}",
+                T::NAME
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Node blocks inverted in CUDA memory, of a matrix formed there, agree with the host's to
 /// rounding, singular blocks included.
 fn node_blocks(host: &Comm, gpu: &Comm) -> Result<()> {
@@ -610,6 +806,11 @@ fn main() -> Result<()> {
     grid_matrices(world, &gpu)?;
     point_functions(world, &gpu)?;
     let its = solve(world, &gpu)?;
+    local_solvers(world, &gpu)?;
+    typed_solvers::<f32>(world, &gpu)?;
+    typed_solvers::<f64>(world, &gpu)?;
+    typed_solvers::<Complex<f32>>(world, &gpu)?;
+    typed_solvers::<Complex<f64>>(world, &gpu)?;
     let mg = multigrid(world, &gpu)?;
     let neumann = singular(world, &gpu)?;
     // Device buffers straight through MPI, when it reads and writes CUDA memory.
@@ -620,6 +821,7 @@ fn main() -> Result<()> {
         bcast::<Complex<f32>>(world, &direct)?;
         products::<f64>(world, &direct)?;
         point_functions(world, &direct)?;
+        local_solvers(world, &direct)?;
         assert_eq!(multigrid(world, &direct)?, mg);
     }
     if world.rank() == 0 {

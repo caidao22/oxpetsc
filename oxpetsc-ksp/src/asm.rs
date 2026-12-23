@@ -70,15 +70,18 @@ impl AsmConfig {
 /// the subdomain is the whole matrix.
 ///
 /// A new setup with the same patterns fetches only the values of the overlap rows, and the
-/// subdomain matrix keeps its pattern, so the local preconditioner keeps its analysis. It runs
-/// in host memory.
+/// subdomain matrix keeps its pattern, so the local preconditioner keeps its analysis. With
+/// vectors in CUDA memory, the restriction, the local solve
+/// ([`LocalPc::setup_device`]), and the prolongation run on the device.
 pub struct Asm<T: Scalar> {
     config: AsmConfig,
     local: Box<dyn LocalPc<T>>,
     overlap: Option<Overlap<T>>,
     layout: Option<Arc<Layout>>,
-    // The subdomain's right-hand side and solution.
+    // The subdomain's right-hand side and solution, in host memory or in CUDA memory.
     work: Mutex<(Vec<T>, Vec<T>)>,
+    #[cfg(feature = "cuda")]
+    device_work: Mutex<Option<(Vector<T>, Vector<T>)>>,
 }
 
 impl<T: Scalar> Asm<T> {
@@ -90,6 +93,8 @@ impl<T: Scalar> Asm<T> {
             overlap: None,
             layout: None,
             work: Mutex::new((Vec::new(), Vec::new())),
+            #[cfg(feature = "cuda")]
+            device_work: Mutex::new(None),
         }
     }
 }
@@ -102,16 +107,32 @@ impl<T: Scalar> Pc<T> for Asm<T> {
             Incompatible,
             "a preconditioner needs a square matrix with equal row and column layouts"
         );
-        ensure!(
-            pmat.rows().space() == MemSpace::Host,
-            Unsupported,
-            "additive Schwarz runs in host memory"
-        );
         let _e = log_event!("PCSetUp");
         self.layout = None;
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        let device = pmat.rows().space() == MemSpace::Cuda;
         match &mut self.overlap {
+            #[cfg(feature = "cuda")]
+            Some(o) if device => o.update_device(pmat)?,
             Some(o) => o.update(pmat)?,
             None => self.overlap = Some(Overlap::new(pmat, self.config.overlap)?),
+        }
+        #[cfg(feature = "cuda")]
+        if device {
+            // The subdomain matrix stays in CUDA memory, so the local solver sets up there.
+            let o = self.overlap.as_mut().expect("set above");
+            let sub = o.device_matrix(pmat.comm())?;
+            let layout = sub.rows();
+            let work = self
+                .device_work
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner());
+            if work.as_ref().is_none_or(|(v, _)| !v.layout().same(layout)) {
+                *work = Some((Vector::new(layout), Vector::new(layout)));
+            }
+            pmat.comm().all_ok(self.local.setup_device_block(sub))?;
+            self.layout = Some(pmat.rows().clone());
+            return Ok(());
         }
         let o = self.overlap.as_ref().expect("set above");
         let m = o.indices().len();
@@ -138,6 +159,20 @@ impl<T: Scalar> Pc<T> for Asm<T> {
         let ty = self.config.ty;
         let restrict = matches!(ty, AsmType::Basic | AsmType::Restrict);
         let interpolate = matches!(ty, AsmType::Basic | AsmType::Interpolate);
+        if layout.space() == MemSpace::Cuda {
+            #[cfg(feature = "cuda")]
+            {
+                let mut device = self.device_work.lock().unwrap_or_else(|e| e.into_inner());
+                let Some((rhs, sol)) = &mut *device else {
+                    bail!(ArgWrong, "the preconditioner is not set up for CUDA memory");
+                };
+                o.restrict_device(x, rhs, restrict)?;
+                self.local.apply_vectors(rhs, sol)?;
+                return o.prolong_device(sol, y, interpolate);
+            }
+            #[cfg(not(feature = "cuda"))]
+            bail!(Unsupported, "oxpetsc is built without CUDA");
+        }
         let mut work = self.work.lock().expect("an application does not panic");
         let (rhs, sol) = &mut *work;
         o.restrict(x.cpu()?, rhs, restrict)?;

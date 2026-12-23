@@ -26,7 +26,7 @@ configuration.
 
 ## Faster than C PETSc
 
-<p align="center"><img src="docs/img/highlights.svg" width="100%" alt="Speedup over C PETSc by area: Jacobians on the GPU 14 to 50 times, finite element residuals 3.3 to 25, finite element Jacobians 1.4 to 12, multigrid on refined meshes 3.3 to 9.1, finite volumes 3.6 to 7.7, p-multigrid 2.2 to 7.7, nonlinear solves on the GPU 1.8 to 4.0, smoothed aggregation on the GPU 2.2 to 3.2, Stokes 1.6 to 2.9, Jacobians on the CPU 2.0 to 2.9, geometric multigrid on the GPU 1.7 to 2.2, Krylov solves on the CPU on par"></p>
+<p align="center"><img src="docs/img/highlights.svg" width="100%" alt="Speedup over C PETSc by area: Jacobians on the GPU 14 to 50 times, finite element residuals 3.3 to 25, finite element Jacobians 1.4 to 12, multigrid on refined meshes 3.3 to 9.1, finite volumes 3.6 to 7.7, p-multigrid 2.2 to 7.7, nonlinear solves on the GPU 1.8 to 5.9, ILU and Schwarz on the GPU 1.9 to 3.7, smoothed aggregation on the GPU 2.2 to 3.2, Stokes 1.6 to 2.9, Jacobians on the CPU 2.0 to 2.9, geometric multigrid on the GPU 1.8 to 2.1, Krylov solves on the CPU on par"></p>
 
 Every number is measured against an optimized C PETSc running PETSc's own tutorials on the
 same machine, with the same answers: `make compare-full` checks iteration counts and norms in
@@ -133,9 +133,11 @@ this figure from its logs.
   because oxpetsc starts cuSPARSE and copies the matrix in the first product. With geometric
   multigrid (ex29), whole runs take 0.46 to 0.59 of C's time, the setup 0.39 to 0.54, and the
   solve 0.69 to 0.72 with V-cycles and 0.36 to 0.38 with W-cycles. Smoothed aggregation against
-  GAMG on ex2: whole runs 0.31 to 0.45, setup 0.17 to 0.29, solve 0.59 to 0.63. ex19 with its
+  GAMG on ex2: whole runs 0.31 to 0.45, setup 0.17 to 0.29, solve 0.59 to 0.63. ILU(0) and
+  additive Schwarz on ex2: whole runs 0.27 to 0.53, preconditioner 0.20 to 0.46. ex19 with its
   residual, AD Jacobian, and matrix assembly on the GPU: whole runs 0.25 to 0.55 of C's time,
-  Newton solves 0.27 to 0.43, Jacobians 0.02 to 0.07 of C's finite-difference ones.
+  Newton solves 0.27 to 0.43, Jacobians 0.02 to 0.07 of C's finite-difference ones; with ILU(0),
+  whole runs 0.17 to 0.24.
 - On unstructured meshes (ex12, ex17, ex45), finite element residuals take 0.04 to 0.20 of C's
   time and AD Jacobians 0.08 to 0.54 of C's hand-written ones; explicit steps of the heat
   equation take 0.13 to 0.29. Solves on one process take 0.86 to 1.14. Rerun on the ParMETIS
@@ -179,8 +181,8 @@ tier, which covers each configuration once on some grid and process count, in ab
 
 | Tutorial | Problem | Configurations | What matches |
 | --- | --- | ---: | --- |
-| [`ex2`](oxpetsc/examples/ex2.rs) | Poisson, linear solve | 225 on the CPU, 108 on the GPU, 126 with hypre's BoomerAMG | iterations; error norms; residual histories to about 1e-11 |
-| [`ex19`](oxpetsc/examples/ex19/main.rs) | driven cavity, Newton | 279 on the CPU, 126 on the GPU | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians, and with multigrid (Galerkin or rediscretized coarse Jacobians) |
+| [`ex2`](oxpetsc/examples/ex2.rs) | Poisson, linear solve | 225 on the CPU, 189 on the GPU, 126 with hypre's BoomerAMG | iterations; error norms; residual histories to about 1e-11 |
+| [`ex19`](oxpetsc/examples/ex19/main.rs) | driven cavity, Newton | 279 on the CPU, 162 on the GPU | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians, and with multigrid (Galerkin or rediscretized coarse Jacobians) |
 | [`ex14`](oxpetsc/examples/ex14.rs) | Bratu problem in 3-D | 90 | all steps, with exact, finite-difference, AD, and matrix-free Jacobians |
 | [`ex78`](oxpetsc/examples/ex78.rs) | `u'' = f` on a periodic 1-D grid | 30 | all steps; periodic coupling and colorings |
 | [`ex20adj`](oxpetsc/examples/ex20adj.rs) | van der Pol, sensitivities | 29 | time steps, including adaptive RK and ARKIMEX; gradients for the initial state and `mu`, with every checkpoint schedule |
@@ -265,14 +267,17 @@ their options.
 ### On the GPU
 
 The `cuda` feature adds CUDA memory (`-device cuda`). Vectors, reductions, matrix products, ghost
-exchanges, and Jacobi run on the device, so Krylov solvers run with their vectors there. CUDA is
-loaded at run time, so the feature builds without CUDA installed; running needs the CUDA `lib64`
-directory on `LD_LIBRARY_PATH`.
+exchanges, and preconditioners run on the device, so Krylov solvers run with their vectors
+there. CUDA is loaded at run time, so the feature builds without CUDA installed; running needs
+the CUDA `lib64` directory on `LD_LIBRARY_PATH`.
 
 - Matrix products use cuSPARSE. `-device_mat_mult cpu_order` sums each row in the CPU's order.
 - Geometric multigrid and smoothed aggregation set up and cycle on the device: Galerkin
   products, transposes, interpolations, and the aggregation run there, and the cycle applies
   Chebyshev smoothing and the coarse inverse in one kernel.
+- Block Jacobi and additive Schwarz run on the device with ILU(0), LU, or Cholesky blocks.
+  ILU(0) factors and solves there, the rows of a point together. LU and Cholesky factor on
+  the host with faer and solve there. Schwarz keeps its subdomain matrices on the device.
 - Pointwise residuals run on the device with their AD Jacobians and products, bit for bit as
   on the CPU. The residual lives in a file of its own, which the program includes as a module
   and the build script also compiles for the GPU (`oxpetsc_build::point_functions`; see

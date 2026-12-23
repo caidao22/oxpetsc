@@ -27,10 +27,18 @@ pub enum Factorization {
 /// keeps its [`Csr::pattern_id`], so a new setup with new values only factors again. As with
 /// [`Ilu0`](crate::Ilu0), the analyses of two patterns are kept. faer supports `f32`, `f64`, and
 /// their complex types; other scalar types give `Unsupported`.
+///
+/// For vectors in CUDA memory ([`LocalPc::setup_device`]), the factors are computed on the host
+/// and the solves run on the device; LU then uses faer's simplicial factorization with columns
+/// in nested dissection order, since faer keeps its supernodal LU factors private.
 pub struct Direct<T> {
     kind: Factorization,
     typed: Option<Typed>,
     flops: f64,
+    // Whether the factors are for solves in CUDA memory, and their copy there.
+    device: bool,
+    #[cfg(feature = "cuda")]
+    on_device: Option<crate::factor_cuda::DeviceFactors<T>>,
     _scalar: std::marker::PhantomData<fn(T)>,
 }
 
@@ -59,11 +67,19 @@ impl<F> Default for Slots<F> {
 
 enum Symbolic {
     Lu(lu::SymbolicLu<usize>),
+    // The column order of a simplicial LU, forward and inverse.
+    Columns(Vec<usize>, Vec<usize>),
     Cholesky(cholesky::SymbolicCholesky<usize>),
 }
 
 enum Numeric<F> {
     Lu(Box<lu::NumericLu<usize, F>>),
+    // Simplicial LU, whose factors a device can solve with, and the row permutation.
+    SimplicialLu(
+        Box<lu::simplicial::SimplicialLu<usize, F>>,
+        Vec<usize>,
+        Vec<usize>,
+    ),
     // The factor's values and the inverses of its diagonal (supernodal only).
     Cholesky(Vec<F>, Vec<F>),
 }
@@ -72,6 +88,7 @@ enum Numeric<F> {
 /// `A^T`, and the solves undo the transpose.
 struct Factors<F> {
     pattern: u64,
+    device: bool,
     n: usize,
     rowptr: Vec<usize>,
     cols: Vec<usize>,
@@ -93,13 +110,23 @@ fn faer_error(e: FaerError) -> oxpetsc_core::Error {
 impl<F: Scalar + ComplexField> Factors<F> {
     /// Orders and factors the pattern of `a` symbolically.
     #[track_caller]
-    fn analyze<T: Scalar>(kind: Factorization, a: &Csr<T>) -> Result<Self> {
+    fn analyze<T: Scalar>(kind: Factorization, a: &Csr<T>, device: bool) -> Result<Self> {
         let n = a.nrows();
         let rowptr = a.rowptr().to_vec();
         let cols: Vec<usize> = a.col_indices().iter().map(|&c| c as usize).collect();
         let pattern = SymbolicSparseColMatRef::new_checked(n, n, &rowptr, None, &cols);
         let par = Par::Seq;
         let (symbolic, numeric, factor, solve) = match kind {
+            Factorization::Lu if device => {
+                // Simplicial factors, which faer exposes, for the device's solves, with columns
+                // in nested dissection order: it fills less than COLAMD on grids and meshes.
+                let (fwd, inv) = nested_dissection(n, &rowptr, &cols);
+                let factor =
+                    lu::simplicial::factorize_simplicial_numeric_lu_scratch::<usize, F>(n, n);
+                let solve = lu::simplicial::solve_in_place_scratch::<usize, F>(n, 1, par);
+                let numeric = Numeric::SimplicialLu(Box::default(), vec![0; n], vec![0; n]);
+                (Symbolic::Columns(fwd, inv), numeric, factor, solve)
+            }
             Factorization::Lu => {
                 let s =
                     lu::factorize_symbolic_lu(pattern, Default::default()).map_err(faer_error)?;
@@ -113,11 +140,7 @@ impl<F: Scalar + ComplexField> Factors<F> {
             Factorization::Cholesky => {
                 // Nested dissection, as C PETSc's default: it fills less than faer's AMD on
                 // grids and meshes.
-                let fwd = crate::order::nested_dissection(n, &rowptr, &cols);
-                let mut inv = vec![0; n];
-                for (new, &old) in fwd.iter().enumerate() {
-                    inv[old] = new;
-                }
+                let (fwd, inv) = nested_dissection(n, &rowptr, &cols);
                 let ordering = cholesky::SymmetricOrdering::Custom(
                     faer::perm::PermRef::new_checked(&fwd, &inv, n),
                 );
@@ -141,6 +164,7 @@ impl<F: Scalar + ComplexField> Factors<F> {
         };
         Ok(Factors {
             pattern: a.pattern_id(),
+            device,
             n,
             rowptr,
             cols,
@@ -165,6 +189,22 @@ impl<F: Scalar + ComplexField> Factors<F> {
             (Symbolic::Lu(s), Numeric::Lu(numeric)) => {
                 match s.factorize_numeric_lu(numeric, mat, Par::Seq, stack, Default::default()) {
                     Ok(_) => {}
+                    Err(LuError::SymbolicSingular { index }) => {
+                        bail!(ZeroPivot, "the matrix is structurally singular at {index}")
+                    }
+                    Err(LuError::Generic(e)) => return Err(faer_error(e)),
+                }
+            }
+            (Symbolic::Columns(cf, ci), Numeric::SimplicialLu(numeric, fwd, inv)) => {
+                match lu::simplicial::factorize_simplicial_numeric_lu(
+                    fwd,
+                    inv,
+                    numeric,
+                    mat,
+                    faer::perm::PermRef::new_checked(cf, ci, self.n),
+                    stack,
+                ) {
+                    Ok(()) => {}
                     Err(LuError::SymbolicSingular { index }) => {
                         bail!(ZeroPivot, "the matrix is structurally singular at {index}")
                     }
@@ -232,6 +272,22 @@ impl<F: Scalar + ComplexField> Factors<F> {
                     lu.solve_transpose_in_place_with_conj(Conj::No, b, Par::Seq, stack);
                 }
             }
+            (Symbolic::Columns(cf, ci), Numeric::SimplicialLu(numeric, fwd, inv)) => {
+                let rows = faer::perm::PermRef::new_checked(fwd, inv, n);
+                let columns = faer::perm::PermRef::new_checked(cf, ci, n);
+                if transpose {
+                    numeric.solve_in_place_with_conj(rows, columns, Conj::No, b, Par::Seq, stack);
+                } else {
+                    numeric.solve_transpose_in_place_with_conj(
+                        rows,
+                        columns,
+                        Conj::No,
+                        b,
+                        Par::Seq,
+                        stack,
+                    );
+                }
+            }
             // faer holds the factors of conj(A), which is A^T.
             (Symbolic::Cholesky(s), Numeric::Cholesky(values, _)) => {
                 let conj = if transpose { Conj::No } else { Conj::Yes };
@@ -249,8 +305,168 @@ impl<F: Scalar + ComplexField> Factors<F> {
     fn flops(&self) -> f64 {
         match &self.numeric {
             Numeric::Lu(_) => 0.0,
+            Numeric::SimplicialLu(numeric, _, _) => {
+                let nnz = numeric.l_factor_unsorted().compute_nnz()
+                    + numeric.u_factor_unsorted().compute_nnz();
+                2.0 * nnz as f64
+            }
             Numeric::Cholesky(values, _) => 4.0 * values.len() as f64,
         }
+    }
+}
+
+impl<F: Scalar + ComplexField> Factors<F> {
+    /// The factors as the permutations and triangles of a solve in CUDA memory, `y = Q U^-1
+    /// L^-1 P x`, for solves with the matrix (not its transpose).
+    #[cfg(feature = "cuda")]
+    fn device_parts<T: Scalar>(&self) -> DeviceParts<T> {
+        let n = self.n;
+        let identity: Vec<usize> = (0..n).collect();
+        match (&self.symbolic, &self.numeric) {
+            (Symbolic::Cholesky(s), Numeric::Cholesky(values, _)) => {
+                // faer factors the transpose, conj(A) = L L^H; the host solves conj(L) z = P x,
+                // then L^T y = z.
+                let (col_ptr, rows, vals) = cholesky_columns(s, values);
+                let upper = by_columns(n, &col_ptr, &rows, &vals, false, |v| v.cast::<T>());
+                let lower = by_columns(n, &col_ptr, &rows, &vals, true, |v| {
+                    Scalar::conj(v).cast::<T>()
+                });
+                let (pre, post) = match s.perm() {
+                    Some(p) => (p.arrays().0.to_vec(), p.arrays().1.to_vec()),
+                    None => (identity.clone(), identity),
+                };
+                (pre, post, lower, upper)
+            }
+            (Symbolic::Columns(cf, _), Numeric::SimplicialLu(numeric, _, inv)) => {
+                // A^T = P^T L U Q: solve U^T, then L^T (unit), as faer's transposed solve.
+                let triangle = |m: SparseColMatRef<'_, usize, F>| {
+                    by_columns(n, m.col_ptr(), m.row_idx(), m.val(), false, |v| {
+                        v.cast::<T>()
+                    })
+                };
+                let lower = triangle(numeric.u_factor_unsorted());
+                let mut upper = triangle(numeric.l_factor_unsorted());
+                upper.inv_diag = None;
+                (cf.clone(), inv.clone(), lower, upper)
+            }
+            _ => unreachable!("device factors are Cholesky or simplicial LU"),
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+type DeviceParts<T> = (
+    Vec<usize>,
+    Vec<usize>,
+    crate::factor_cuda::HostTriangle<T>,
+    crate::factor_cuda::HostTriangle<T>,
+);
+
+/// The nested dissection order of a pattern, forward and inverse.
+pub(crate) fn nested_dissection(
+    n: usize,
+    rowptr: &[usize],
+    cols: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
+    let fwd = crate::order::nested_dissection(n, rowptr, cols);
+    let mut inv = vec![0; n];
+    for (new, &old) in fwd.iter().enumerate() {
+        inv[old] = new;
+    }
+    (fwd, inv)
+}
+
+/// The columns of a Cholesky factor, by column offsets, rows, and values, the diagonal among
+/// them.
+#[cfg(feature = "cuda")]
+fn cholesky_columns<F: Scalar>(
+    s: &cholesky::SymbolicCholesky<usize>,
+    values: &[F],
+) -> (Vec<usize>, Vec<usize>, Vec<F>) {
+    match s.raw() {
+        cholesky::SymbolicCholeskyRaw::Simplicial(sym) => (
+            sym.col_ptr().to_vec(),
+            sym.row_idx().to_vec(),
+            values.to_vec(),
+        ),
+        cholesky::SymbolicCholeskyRaw::Supernodal(sn) => {
+            let (begin, end, rowp, valp, rows) = (
+                sn.supernode_begin(),
+                sn.supernode_end(),
+                sn.col_ptr_for_row_idx(),
+                sn.col_ptr_for_val(),
+                sn.row_idx(),
+            );
+            let (mut ptr, mut idx, mut val) = (vec![0], Vec::new(), Vec::new());
+            for k in 0..sn.n_supernodes() {
+                let (start, ncols) = (begin[k], end[k] - begin[k]);
+                let block = &values[valp[k]..valp[k + 1]];
+                let nrows = block.len() / ncols;
+                let below = &rows[rowp[k]..][..nrows - ncols];
+                for j in 0..ncols {
+                    let col = &block[j * nrows..][..nrows];
+                    for (i, &v) in col.iter().enumerate().take(ncols).skip(j) {
+                        idx.push(start + i);
+                        val.push(v);
+                    }
+                    for (&r, &v) in below.iter().zip(&col[ncols..]) {
+                        idx.push(r);
+                        val.push(v);
+                    }
+                    ptr.push(idx.len());
+                }
+            }
+            (ptr, idx, val)
+        }
+    }
+}
+
+/// The strict triangle of the transpose of a triangular matrix stored by columns, or with
+/// `as_stored` of the matrix itself, by rows: values mapped by `f`, and the inverses of the
+/// diagonal mapped by `f`.
+#[cfg(feature = "cuda")]
+fn by_columns<F: Scalar, T: Scalar>(
+    n: usize,
+    col_ptr: &[usize],
+    rows: &[usize],
+    vals: &[F],
+    as_stored: bool,
+    f: impl Fn(F) -> T,
+) -> crate::factor_cuda::HostTriangle<T> {
+    let row_of = |r: usize, c: usize| if as_stored { (r, c) } else { (c, r) };
+    let mut rowptr = vec![0; n + 1];
+    for c in 0..n {
+        for &r in &rows[col_ptr[c]..col_ptr[c + 1]] {
+            if r != c {
+                rowptr[row_of(r, c).0 + 1] += 1;
+            }
+        }
+    }
+    for i in 0..n {
+        rowptr[i + 1] += rowptr[i];
+    }
+    let mut inv_diag = vec![T::one(); n];
+    let mut cols = vec![0 as oxpetsc_core::LocalIndex; rowptr[n]];
+    let mut values = vec![T::zero(); rowptr[n]];
+    let mut next = rowptr[..n].to_vec();
+    for c in 0..n {
+        for k in col_ptr[c]..col_ptr[c + 1] {
+            let r = rows[k];
+            if r == c {
+                inv_diag[c] = f(F::one() / vals[k]);
+            } else {
+                let (i, j) = row_of(r, c);
+                cols[next[i]] = j as oxpetsc_core::LocalIndex;
+                values[next[i]] = f(vals[k]);
+                next[i] += 1;
+            }
+        }
+    }
+    crate::factor_cuda::HostTriangle {
+        rowptr,
+        cols,
+        values,
+        inv_diag: Some(inv_diag),
     }
 }
 
@@ -355,13 +571,14 @@ fn supernodal_solve<F: Scalar, T: Scalar>(
 
 impl<F: Scalar + ComplexField> Slots<F> {
     #[track_caller]
-    fn setup<T: Scalar>(&mut self, kind: Factorization, a: &Csr<T>) -> Result<f64> {
-        let pattern = a.pattern_id();
-        if self.current.as_ref().map(|f| f.pattern) != Some(pattern) {
+    fn setup<T: Scalar>(&mut self, kind: Factorization, a: &Csr<T>, device: bool) -> Result<f64> {
+        let key = Some((a.pattern_id(), device));
+        let key_of = |f: &Option<Factors<F>>| f.as_ref().map(|f| (f.pattern, f.device));
+        if key_of(&self.current) != key {
             std::mem::swap(&mut self.current, &mut self.other);
-            if self.current.as_ref().map(|f| f.pattern) != Some(pattern) {
+            if key_of(&self.current) != key {
                 self.current = None;
-                self.current = Some(Factors::analyze(kind, a)?);
+                self.current = Some(Factors::analyze(kind, a, device)?);
             }
         }
         let factors = self
@@ -370,6 +587,11 @@ impl<F: Scalar + ComplexField> Slots<F> {
             .expect("the factors were just analyzed");
         factors.factor(a)?;
         Ok(factors.flops())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn current(&self) -> &Factors<F> {
+        self.current.as_ref().expect("the preconditioner is set up")
     }
 
     fn apply<T: Scalar>(&self, x: &[T], y: &mut [T], transpose: bool) {
@@ -387,6 +609,9 @@ impl<T: Scalar> Direct<T> {
             kind,
             typed: None,
             flops: 0.0,
+            device: false,
+            #[cfg(feature = "cuda")]
+            on_device: None,
             _scalar: std::marker::PhantomData,
         }
     }
@@ -433,17 +658,74 @@ impl<T: Scalar> LocalPc<T> for Direct<T> {
                 _ => bail!(Unsupported, "faer has no direct solve for {}", T::NAME),
             }),
         };
+        let device = self.device;
         self.flops = match typed {
-            Typed::F32(s) => s.setup(self.kind, a)?,
-            Typed::F64(s) => s.setup(self.kind, a)?,
-            Typed::C32(s) => s.setup(self.kind, a)?,
-            Typed::C64(s) => s.setup(self.kind, a)?,
+            Typed::F32(s) => s.setup(self.kind, a, device)?,
+            Typed::F64(s) => s.setup(self.kind, a, device)?,
+            Typed::C32(s) => s.setup(self.kind, a, device)?,
+            Typed::C64(s) => s.setup(self.kind, a, device)?,
         };
         Ok(())
     }
 
     fn apply(&self, x: &[T], y: &mut [T]) {
         self.solve(x, y, false);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    fn setup_device(
+        &mut self,
+        a: &Csr<T>,
+        layout: &std::sync::Arc<oxpetsc_vec::Layout>,
+    ) -> Result<()> {
+        ensure!(
+            layout.local_size() == a.nrows(),
+            Incompatible,
+            "{} rows for vectors of {} entries",
+            a.nrows(),
+            layout.local_size()
+        );
+        let Some(cuda) = layout.comm().device().cuda() else {
+            bail!(Unsupported, "the layout's communicator has no CUDA device");
+        };
+        self.on_device = None;
+        self.device = true;
+        let result = self.setup(a);
+        self.device = false;
+        result?;
+        let (pre, post, lower, upper) = match self.typed.as_ref().expect("set up above") {
+            Typed::F32(s) => s.current().device_parts::<T>(),
+            Typed::F64(s) => s.current().device_parts::<T>(),
+            Typed::C32(s) => s.current().device_parts::<T>(),
+            Typed::C64(s) => s.current().device_parts::<T>(),
+        };
+        self.on_device = Some(crate::factor_cuda::DeviceFactors::new(
+            cuda, &pre, &post, &lower, &upper,
+        )?);
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    fn apply_vectors(
+        &self,
+        x: &oxpetsc_vec::Vector<T>,
+        y: &mut oxpetsc_vec::Vector<T>,
+    ) -> Result<()> {
+        let Some(d) = &self.on_device else {
+            bail!(
+                ArgWrong,
+                "the preconditioner is not set up for vectors in CUDA memory"
+            );
+        };
+        let (Some(src), Some(dst)) = (x.device_ptr(), y.device_ptr_mut()) else {
+            bail!(Unsupported, "the vectors are not in CUDA memory");
+        };
+        // SAFETY: both vectors hold the n entries of the factored matrix in CUDA memory.
+        unsafe { d.apply(src, dst)? };
+        log::add_flops(self.flops);
+        Ok(())
     }
 }
 

@@ -1090,10 +1090,46 @@ G1 and G2 come before M3.
     the same patterns are refetched into the same subdomain pattern, so the local
     factorization keeps its analysis. `Asm` takes one subdomain per process and any block
     preconditioner (`-sub_pc_type`), with PETSc's `-pc_asm_overlap` (default 1) and
-    `-pc_asm_type` (default `restrict`). Several subdomains per process, the multiplicative
-    local type, and subdomains from `Da` or the mesh were left for later. The alternative was
-    keeping the overlap private to the preconditioner, which multigrid Schwarz smoothers could
-    not reuse.
+    `-pc_asm_type` (default `restrict`). In CUDA memory, kernels restrict and prolong, the star
+    forest adds back on the device (`Sf::reduce_add_device`), and the subdomain solvers run
+    there (decision 28). Several subdomains per process, the multiplicative local type, and
+    subdomains from `Da` or the mesh were left for later. The alternative was keeping the
+    overlap private to the preconditioner, which multigrid Schwarz smoothers could not reuse.
+28. **Decided: ILU(0) and triangular solves in CUDA memory by kernels of our own** (2026-12-22).
+    Block Jacobi and additive Schwarz run with `-device cuda`, their subdomain solvers on the
+    device (`LocalPc::setup_device`). ILU(0) factors and solves there. LU and Cholesky factor on
+    the host with faer and solve on the device, the factors copied as rows. The kernels
+    (`factor_cuda.rs`):
+    - Rows are sorted by level (computed on the host), each level padded to whole warps. Warps
+      claim 32 rows at a time from a counter, so a row waits only on rows claimed before it,
+      by warps that run: no barrier between levels, which overlap. The threads launched, four
+      times the widest level, bound the rows in flight.
+    - A solve's output starts as a signaling NaN, which arithmetic does not make, and readers
+      poll the values themselves: no flags or fences. The lanes of a warp wait together
+      (`__all_sync`), and short rows load their own values before they wait. On ex2's ILU,
+      barriers between levels took 4.5 to 7 times as long, per-row flags with fences 3.5 to 4.
+    - The factorization waits on per-row flags with a generation per launch and refuses the
+      pivots the host refuses.
+    - The host analyzes a pattern once. Later setups copy the values from the matrix's device
+      block (`LocalPc::setup_device_block`), so a Jacobian assembled on the device never
+      visits the host. Schwarz keeps its subdomain matrix in CUDA memory
+      (`Overlap::update_device`): a kernel fills it from the blocks there, and only the rows
+      of other processes pass through the host (0.25 MB per setup on ex19 at 257x257 on 2 processes).
+    - Rows with the same columns (the unknowns of a point) are solved and factored as units of
+      up to 8 rows, by 1 to 32 lanes (about one column each): the lanes read each column
+      outside the unit once for all its rows, and each lane then solves one row of the unit,
+      taking the earlier ones by shuffles. Levels count points instead of rows. On ex19
+      (385x385, 4 unknowns per point), ILU solves took 36 ms each row by row and take 2.9 ms
+      (C's `SpSV` 17 ms); the factorization takes 0.02 s against 0.42 s.
+    - Rows longer than 8 entries take a warp each, the lanes sharing the entries, which direct
+      factors sort by level so the warp waits at the end.
+    - LU on the device is faer's simplicial factorization, since its supernodal factors are
+      private, with columns in nested dissection order: COLAMD's factors had 2.2 times the
+      entries and took 4 times as long to compute.
+
+    Results agree with the host's to rounding: matching its bits (the first version) made
+    multi-unknown solves row by row. The alternatives were cuSPARSE's `csrilu02` and `SpSV`, as
+    C uses, which are slower, and host solves, with two copies per application.
 
 ## 15. GPUs
 
@@ -1313,7 +1349,8 @@ this one has one. GPU-aware MPI came in G3.
   in owner order, as matrix ghosts are, are copied in without a kernel, and a process without
   sends skips the copy to the host.
 - Jacobi and the identity apply in CUDA memory through `LocalPc::setup_vectors` and
-  `apply_vectors`. ILU and `-pc_precision single` return `Unsupported` there.
+  `apply_vectors`. `-pc_precision single` returns `Unsupported` there, as ILU did before
+  decision 28.
 - `oxpetsc_vec::cuda` (`oxpetsc::cuda`) gives other crates `DeviceArray`, `launch`, and the CUDA C
   header with the complex type, which the matrix kernels use.
 - ex2 with CG, GMRES, or FGMRES and Jacobi or no preconditioner runs with `-device cuda` on 1 to
@@ -1462,6 +1499,25 @@ kernels halved them on any number of processes (chosen 2026-12-17).
   `-log_view_gpu_time` 0.58 to 0.66 and 0.37); ex19 totals 0.25 to 0.55, SNESSolve 0.27 to
   0.43, KSPSolve 0.60 to 0.83 with GPU times; ex2 with smoothed aggregation against GAMG,
   totals 0.31 to 0.45, KSPSolve 0.59 to 0.63.
+
+**Factors in CUDA memory** (2026-12-22, decision 28). Block Jacobi and additive Schwarz run
+with `-device cuda`, with ILU(0), LU, or Cholesky on the blocks. C factors ILU(0) on the device
+(`csrilu02`), LU and Cholesky on the host, and solves with `SpSV`.
+
+- `gpu-check` finds ILU(0), LU, and Cholesky solves equal to the host's to rounding, in
+  single, double, and complex precision, with one and two unknowns per point and long rows, on
+  1 to 4 processes, with GPU-aware MPI or without.
+- `make compare-cuda`: ex2 matches C's CUDA build in 189 configurations (81 more: ILU, block
+  Jacobi with LU and Cholesky, Schwarz with ILU and LU) and ex19 in 162 (36 more).
+- Timing (`GPU=1 GPU_TIME=1 scripts/bench.py ex2`, 300 GMRES iterations with ILU(0) or
+  Schwarz, 1000x1000 and 2000x2000): totals 0.27 to 0.53 of C's time, KSPSolve 0.23 to 0.51,
+  PCApply 0.20 to 0.46, PCSetUp 0.28 to 0.57 (0.29 to 0.55, 0.27 to 0.56, 0.24 to 0.51, and
+  0.24 to 0.41 before the grouped units, contracted multiply-adds, and setups from device
+  blocks).
+- Direct solves, one process, 1000x1000 (C factors on the host and solves with `SpSV`): LU
+  solves take 0.73 of C's time and setup 2.3 times, Cholesky solves 1.17 times and setup 0.26.
+- ex19 with Newton and ILU(0) on 193x193 to 769x769 grids (`CONFIGS="newton+ilu newton+mg"`):
+  totals 0.17 to 0.24 of C's time; with multigrid 0.24 to 0.54.
 
 ## 16. Unstructured meshes
 

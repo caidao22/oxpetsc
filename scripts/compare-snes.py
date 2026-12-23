@@ -88,6 +88,10 @@ MG_C = "-pc_mg_galerkin pmat -mg_levels_pc_type pbjacobi"
 # there too. Plain -snes_mf is left out: its unpreconditioned GMRES takes 150 iterations on the
 # 20x11 grid, and roundoff changes the count (C's host and GPU runs differ as well).
 EX19_GPU = [
+    "",
+    "-snes_linesearch_type basic",
+    "-pc_type asm",
+    "-pc_type asm -pc_asm_overlap 2 -sub_pc_type lu",
     "-pc_type jacobi -ksp_gmres_restart 10",
     "-pc_type jacobi -snes_linesearch_type basic",
     "-pc_type jacobi -ksp_type fgmres",

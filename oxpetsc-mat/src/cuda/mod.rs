@@ -243,6 +243,27 @@ DENSE(s, float)
 DENSE(d, double)
 DENSE(c, cx<float>)
 DENSE(z, cx<double>)
+
+// An overlapping subdomain's m entries: the leaves below the n owned entries, the owned
+// entries, and the leaves above them. Restriction zeros the leaves' places when leaves is
+// null; prolongation copies the owned entries to y and, when leaves is not null, the others
+// to leaves. Fill copies the subdomain matrix's m values from the diagonal block's nd values,
+// the off-diagonal block's no, and the fetched rows'.
+#define OVERLAP(S, T) \
+extern "C" __global__ void ovl_restrict_##S(const T* x, const T* leaves, u64 below, u64 n, u64 m, T* out) { \
+  LOOP(i, m) { \
+    if (i >= below && i < below + n) out[i] = x[i - below]; \
+    else out[i] = leaves ? leaves[i < below ? i : i - n] : mk<T>(0, 0); } } \
+extern "C" __global__ void ovl_prolong_##S(const T* sub, u64 below, u64 n, u64 m, T* y, T* leaves) { \
+  LOOP(i, m) { \
+    if (i >= below && i < below + n) y[i - below] = sub[i]; \
+    else if (leaves) leaves[i < below ? i : i - n] = sub[i]; } } \
+extern "C" __global__ void ovl_fill_##S(const u64* src, u64 nd, u64 no, const T* dv, const T* ov, const T* fv, u64 m, T* out) { \
+  LOOP(k, m) { u64 s = src[k]; out[k] = s < nd ? dv[s] : s < nd + no ? ov[s - nd] : fv[s - nd - no]; } }
+OVERLAP(s, float)
+OVERLAP(d, double)
+OVERLAP(c, cx<float>)
+OVERLAP(z, cx<double>)
 "#;
 
 fn source() -> &'static str {
@@ -1673,4 +1694,21 @@ impl<T: Scalar> DevLu<T> {
         };
         cuda.result(r)
     }
+}
+
+/// Launches the overlap kernel `name` (`ovl_restrict`, `ovl_prolong`, or `ovl_fill`) for `T`
+/// over `m` entries.
+///
+/// # Safety
+///
+/// As [`launch`]: `args` match the kernel, and the addresses hold the entries it touches.
+pub(crate) unsafe fn overlap_kernel<T: Scalar>(
+    cuda: &Cuda,
+    name: &str,
+    m: usize,
+    args: &[KernelArg],
+) -> Result<()> {
+    let s = kernels_for::<T>()?;
+    // SAFETY: the caller's.
+    unsafe { launch(cuda, MODULE, source(), &format!("{name}_{s}"), m, args) }
 }

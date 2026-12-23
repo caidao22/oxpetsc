@@ -53,6 +53,9 @@ template <class R> struct cx { R re, im; };
 template <class R> __device__ __forceinline__ cx<R> operator+(cx<R> a, cx<R> b) {
   cx<R> c; c.re = a.re + b.re; c.im = a.im + b.im; return c;
 }
+template <class R> __device__ __forceinline__ cx<R> operator-(cx<R> a, cx<R> b) {
+  cx<R> c; c.re = a.re - b.re; c.im = a.im - b.im; return c;
+}
 template <class R> __device__ __forceinline__ cx<R> operator*(cx<R> a, cx<R> b) {
   cx<R> c; c.re = a.re * b.re - a.im * b.im; c.im = a.re * b.im + a.im * b.re; return c;
 }
@@ -149,6 +152,8 @@ extern "C" __global__ void maxpy_##S(T* y, int k, int first, MaxpyArgs<R> p, u64
 extern "C" __global__ void pmult_##S(T* w, const T* x, const T* y, u64 n) { LOOP(i, n) w[i] = x[i] * y[i]; } \
 extern "C" __global__ void gather_##S(const T* x, const u64* idx, u64 n, T* out) { LOOP(i, n) out[i] = x[idx[i]]; } \
 extern "C" __global__ void scatter_##S(const T* in, const u64* idx, u64 n, T* out) { LOOP(i, n) out[idx[i]] = in[i]; } \
+extern "C" __global__ void radd_##S(const T* in, const u64* roots, const u64* ptr, const u64* pos, u64 n, T* y) { \
+  LOOP(u, n) { u64 r = roots[u]; T v = y[r]; for (u64 p = ptr[u]; p < ptr[u + 1]; p++) v = v + in[pos[p]]; y[r] = v; } } \
 extern "C" __global__ void pdiv_##S(T* w, const T* x, const T* y, u64 n) { LOOP(i, n) w[i] = x[i] / y[i]; } \
 extern "C" __global__ void dots1_##S(const T* x, int k, DotArgs p, u64 n, T* part) { dots_k<1>(x, k, p, n, part); } \
 extern "C" __global__ void dots2_##S(const T* x, int k, DotArgs p, u64 n, T* part) { dots_k<2>(x, k, p, n, part); } \
@@ -510,7 +515,7 @@ impl<T: Copy + Default + 'static> DeviceArray<T> {
     ///
     /// `Device` if the copy fails.
     #[track_caller]
-    pub(crate) unsafe fn copy_in(&mut self, at: usize, src: u64, len: usize) -> Result<()> {
+    pub unsafe fn copy_in(&mut self, at: usize, src: u64, len: usize) -> Result<()> {
         assert!(
             at + len <= self.len,
             "a copy past the end of a device array"

@@ -395,11 +395,12 @@ HIGHLIGHTS = [
     ("Multigrid on refined meshes", "ex12, ex17 whole runs vs PCMG on DMPlex", 3.3, 9.1, PINK),
     ("Finite volumes", "ex11 shallow water, whole runs", 3.6, 7.7, ORANGE),
     ("p-multigrid", "P2 and Q2 whole runs vs GAMG", 2.2, 7.7, PINK),
-    ("Nonlinear solves on the GPU", "ex19 whole runs vs C's CUDA build", 1.8, 4.0, TEAL),
+    ("Nonlinear solves on the GPU", "ex19 whole runs vs C's CUDA build", 1.8, 5.9, TEAL),
+    ("ILU and Schwarz on the GPU", "ex2 whole runs vs C's CUDA build", 1.9, 3.7, TEAL),
     ("Smoothed aggregation on the GPU", "ex2 whole runs vs GAMG", 2.2, 3.2, TEAL),
     ("Stokes", "ex62 whole runs, velocity on multigrid vs GAMG", 1.6, 2.9, BLUE),
     ("Jacobians on the CPU", "ex19: AD vs C's finite differences", 2.0, 2.9, AMBER),
-    ("Geometric multigrid on the GPU", "ex29 whole runs vs PCMG", 1.7, 2.2, TEAL),
+    ("Geometric multigrid on the GPU", "ex29 whole runs vs PCMG", 1.8, 2.1, TEAL),
     ("Krylov solves on the CPU", "ex2: the same algorithms, on par", 0.96, 1.08, MUTED),
 ]
 

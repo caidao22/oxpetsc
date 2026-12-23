@@ -6,6 +6,8 @@ use oxpetsc_core::{GlobalIndex, LocalIndex, ReduceOp, Result, Scalar, ensure, lo
 use oxpetsc_vec::{Layout, Sf};
 use std::ops::Range;
 use std::sync::Arc;
+#[cfg(feature = "cuda")]
+use {oxpetsc_vec::Vector, oxpetsc_vec::cuda::KernelArg};
 
 /// A process's overlapping subdomain of a square distributed matrix: its owned rows grown by
 /// `levels` steps of the matrix graph (PETSc's `MatIncreaseOverlap`), and the submatrix on
@@ -29,6 +31,27 @@ pub struct Overlap<T: Scalar> {
     layout: Arc<Layout>,
     patterns: (u64, u64),
     garray: Vec<GlobalIndex>,
+    // The leaves and message buffers of restrictions and prolongations in CUDA memory.
+    #[cfg(feature = "cuda")]
+    device: std::sync::Mutex<Option<DeviceLeaves<T>>>,
+    // The subdomain matrix in CUDA memory, made on first use.
+    #[cfg(feature = "cuda")]
+    sub: Option<DeviceSub<T>>,
+}
+
+#[cfg(feature = "cuda")]
+struct DeviceLeaves<T> {
+    leaves: oxpetsc_vec::cuda::DeviceArray<T>,
+    buffers: oxpetsc_vec::SfDeviceBuffers<T>,
+}
+
+/// The subdomain matrix on one process in CUDA memory, the sources of its values, and the
+/// fetched rows' values.
+#[cfg(feature = "cuda")]
+struct DeviceSub<T: Scalar> {
+    matrix: CsrMat<T>,
+    src: oxpetsc_vec::cuda::DeviceArray<u64>,
+    fetched: oxpetsc_vec::cuda::DeviceArray<T>,
 }
 
 impl<T: Scalar> Overlap<T> {
@@ -140,6 +163,10 @@ impl<T: Scalar> Overlap<T> {
             layout,
             patterns: a.pattern_ids(),
             garray: garray.to_vec(),
+            #[cfg(feature = "cuda")]
+            device: std::sync::Mutex::new(None),
+            #[cfg(feature = "cuda")]
+            sub: None,
         };
         let fetched = std::mem::take(&mut overlap.remote.vals);
         overlap.fill(a, &fetched);
@@ -166,7 +193,100 @@ impl<T: Scalar> Overlap<T> {
         let _e = log_event!("MatCreateSubMats");
         let fetched = self.remote.refetch(a)?;
         self.fill(a, &fetched);
+        #[cfg(feature = "cuda")]
+        {
+            self.sub = None;
+        }
         Ok(())
+    }
+
+    /// As [`Overlap::update`], for a matrix in CUDA memory: the subdomain matrix there
+    /// ([`Overlap::device_matrix`]) takes the values on the device, and only the fetched rows'
+    /// values pass through the host. [`Overlap::matrix`] keeps the values of the last host
+    /// update. Collective.
+    ///
+    /// # Errors
+    ///
+    /// As [`Overlap::update`], and `Device` if a copy or kernel fails.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    pub fn update_device(&mut self, a: &CsrMat<T>) -> Result<()> {
+        if self.sub.is_none() {
+            return self.update(a);
+        }
+        let same = a.rows().same(&self.layout)
+            && a.pattern_ids() == self.patterns
+            && a.garray() == self.garray.as_slice();
+        if a.comm().all_reduce(u64::from(!same), ReduceOp::Max)? > 0 {
+            *self = Overlap::new(a, self.levels)?;
+            return Ok(());
+        }
+        let _e = log_event!("MatCreateSubMats");
+        let fetched = self.remote.refetch(a)?;
+        let sub = self.sub.as_mut().expect("checked above");
+        sub.fetched.copy_from_host(&fetched)?;
+        let Some(cuda) = a.comm().device().cuda().cloned() else {
+            oxpetsc_core::bail!(Unsupported, "the matrix's communicator has no CUDA device");
+        };
+        let (src, fv) = (sub.src.ptr(), sub.fetched.ptr());
+        a.with_device_blocks(|d, o| {
+            sub.matrix.with_device_values_mut(|out, _| {
+                // SAFETY: ovl_fill_S reads the m sources, each below nd + no + the fetched
+                // values, and writes the m values of the subdomain matrix.
+                unsafe {
+                    crate::cuda::overlap_kernel::<T>(
+                        &cuda,
+                        "ovl_fill",
+                        out.nnz,
+                        &[
+                            KernelArg::U64(src),
+                            KernelArg::U64(d.nnz as u64),
+                            KernelArg::U64(o.nnz as u64),
+                            KernelArg::U64(d.values),
+                            KernelArg::U64(o.values),
+                            KernelArg::U64(fv),
+                            KernelArg::U64(out.nnz as u64),
+                            KernelArg::U64(out.values),
+                        ],
+                    )
+                }
+            })
+        })
+    }
+
+    /// The subdomain matrix in CUDA memory, as a matrix on one process with the device of
+    /// `comm`, made from [`Overlap::matrix`] on first use. Its pattern stays while
+    /// [`Overlap::update_device`] keeps the subdomain.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if a copy fails.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    pub fn device_matrix(&mut self, comm: &oxpetsc_core::Comm) -> Result<&CsrMat<T>> {
+        if self.sub.is_none() {
+            let Some(cuda) = comm.device().cuda() else {
+                oxpetsc_core::bail!(Unsupported, "the communicator has no CUDA device");
+            };
+            let serial = oxpetsc_core::Comm::serial().with_device(comm.device().clone());
+            let m = self.indices.len();
+            let layout = Layout::from_local(&serial, m)?;
+            let empty = Csr::from_parts(m, 0, vec![0; m + 1], Vec::new(), Vec::new());
+            let matrix = CsrMat::from_blocks(
+                layout.clone(),
+                layout,
+                self.matrix.clone(),
+                empty,
+                Vec::new(),
+            )?;
+            let src: Vec<u64> = self.src.iter().map(|&s| s as u64).collect();
+            self.sub = Some(DeviceSub {
+                matrix,
+                src: oxpetsc_vec::cuda::DeviceArray::from_host(cuda, &src)?,
+                fetched: oxpetsc_vec::cuda::DeviceArray::zeros(cuda, self.remote.vals.len())?,
+            });
+        }
+        Ok(&self.sub.as_ref().expect("made above").matrix)
     }
 
     /// Copies the values of the subdomain matrix from `a` and the fetched rows.
@@ -248,14 +368,138 @@ impl<T: Scalar> Overlap<T> {
         Ok(())
     }
 
+    /// As [`Overlap::restrict`], with `x` and `out` in CUDA memory: `out` holds the subdomain's
+    /// entries, on a layout of their number.
+    ///
+    /// # Errors
+    ///
+    /// As [`Overlap::restrict`], and `Unsupported` if a vector is not in CUDA memory, `Device`
+    /// if a copy or kernel fails.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    pub fn restrict_device(&self, x: &Vector<T>, out: &mut Vector<T>, ghosts: bool) -> Result<()> {
+        self.check_sizes(x.layout().local_size(), out.layout().local_size())?;
+        let mut guard = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        let leaves = if ghosts {
+            let d = self.device_leaves(&mut guard, x)?;
+            let pending = self.sf.bcast_device_begin(x, &mut d.buffers)?;
+            pending.end(&mut d.leaves)?;
+            d.leaves.ptr()
+        } else {
+            0
+        };
+        let (Some(cuda), Some(src), Some(dst)) = (
+            x.comm().device().cuda().cloned(),
+            x.device_ptr(),
+            out.device_ptr_mut(),
+        ) else {
+            oxpetsc_core::bail!(
+                Unsupported,
+                "a device restriction needs vectors in CUDA memory"
+            );
+        };
+        let m = self.indices.len();
+        // SAFETY: ovl_restrict_S(x, leaves, below, n, m, out) reads the n owned entries of x and
+        // the m - n leaves, and writes the m entries of out.
+        unsafe {
+            crate::cuda::overlap_kernel::<T>(
+                &cuda,
+                "ovl_restrict",
+                m,
+                &[
+                    KernelArg::U64(src),
+                    KernelArg::U64(leaves),
+                    KernelArg::U64(self.owned.start as u64),
+                    KernelArg::U64(self.owned.len() as u64),
+                    KernelArg::U64(m as u64),
+                    KernelArg::U64(dst),
+                ],
+            )
+        }
+    }
+
+    /// As [`Overlap::prolong`], with `sub` and `y` in CUDA memory.
+    ///
+    /// # Errors
+    ///
+    /// As [`Overlap::restrict_device`].
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    pub fn prolong_device(&self, sub: &Vector<T>, y: &mut Vector<T>, ghosts: bool) -> Result<()> {
+        self.check_sizes(y.layout().local_size(), sub.layout().local_size())?;
+        let mut guard = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        let leaves = if ghosts {
+            self.device_leaves(&mut guard, y)?.leaves.ptr()
+        } else {
+            0
+        };
+        let (Some(cuda), Some(src), Some(dst)) = (
+            y.comm().device().cuda().cloned(),
+            sub.device_ptr(),
+            y.device_ptr_mut(),
+        ) else {
+            oxpetsc_core::bail!(
+                Unsupported,
+                "a device prolongation needs vectors in CUDA memory"
+            );
+        };
+        let m = self.indices.len();
+        // SAFETY: ovl_prolong_S(sub, below, n, m, y, leaves) reads the m entries of sub and
+        // writes the n owned entries of y and the m - n leaves.
+        unsafe {
+            crate::cuda::overlap_kernel::<T>(
+                &cuda,
+                "ovl_prolong",
+                m,
+                &[
+                    KernelArg::U64(src),
+                    KernelArg::U64(self.owned.start as u64),
+                    KernelArg::U64(self.owned.len() as u64),
+                    KernelArg::U64(m as u64),
+                    KernelArg::U64(dst),
+                    KernelArg::U64(leaves),
+                ],
+            )?;
+        }
+        if ghosts {
+            let d = guard.as_mut().expect("made above");
+            self.sf.reduce_add_device(&d.leaves, y, &mut d.buffers)?;
+        }
+        Ok(())
+    }
+
+    /// The device leaves, made on first use on the device of `v`.
+    #[cfg(feature = "cuda")]
+    fn device_leaves<'a>(
+        &self,
+        slot: &'a mut Option<DeviceLeaves<T>>,
+        v: &Vector<T>,
+    ) -> Result<&'a mut DeviceLeaves<T>> {
+        if slot.is_none() {
+            let Some(cuda) = v.comm().device().cuda() else {
+                oxpetsc_core::bail!(Unsupported, "the vector's communicator has no CUDA device");
+            };
+            *slot = Some(DeviceLeaves {
+                leaves: oxpetsc_vec::cuda::DeviceArray::zeros(cuda, self.sf.nleaves())?,
+                buffers: Default::default(),
+            });
+        }
+        Ok(slot.as_mut().expect("set above"))
+    }
+
     #[track_caller]
     fn check(&self, owned: &[T], sub: &[T]) -> Result<()> {
+        self.check_sizes(owned.len(), sub.len())
+    }
+
+    #[track_caller]
+    fn check_sizes(&self, owned: usize, sub: usize) -> Result<()> {
         ensure!(
-            owned.len() == self.owned.len() && sub.len() == self.indices.len(),
+            owned == self.owned.len() && sub == self.indices.len(),
             Incompatible,
             "{} owned and {} subdomain values for {} owned rows and {} subdomain rows",
-            owned.len(),
-            sub.len(),
+            owned,
+            sub,
             self.owned.len(),
             self.indices.len()
         );

@@ -10,6 +10,8 @@ pub mod boomeramg;
 mod cg;
 #[cfg(feature = "faer")]
 mod direct;
+#[cfg(feature = "cuda")]
+mod factor_cuda;
 mod fieldsplit;
 mod gmres;
 mod ksp;

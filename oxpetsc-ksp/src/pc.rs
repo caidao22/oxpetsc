@@ -107,6 +107,29 @@ pub trait LocalPc<T: Scalar>: Send + Sync {
             layout.space()
         )
     }
+    /// Builds the preconditioner from `a` for [`LocalPc::apply_vectors`] on vectors of
+    /// `layout`, in CUDA memory, in place of `setup` and `setup_vectors`. Preconditioners that
+    /// compute on the device skip the host's work; the default runs both.
+    ///
+    /// # Errors
+    ///
+    /// As [`LocalPc::setup`] and [`LocalPc::setup_vectors`].
+    #[track_caller]
+    fn setup_device(&mut self, a: &Csr<T>, layout: &Arc<Layout>) -> Result<()> {
+        self.setup(a)?;
+        self.setup_vectors(layout)
+    }
+    /// As [`LocalPc::setup_device`], from the diagonal block of `pmat`. Preconditioners that
+    /// keep an analysis of the block's pattern read its values in CUDA memory, without a host
+    /// copy; the default takes [`CsrMat::diag_block`].
+    ///
+    /// # Errors
+    ///
+    /// As [`LocalPc::setup_device`].
+    #[track_caller]
+    fn setup_device_block(&mut self, pmat: &CsrMat<T>) -> Result<()> {
+        self.setup_device(pmat.diag_block(), pmat.rows())
+    }
     /// Computes `y = B x` on the process's part of the vectors, in their memory.
     ///
     /// # Errors
@@ -428,10 +451,11 @@ impl<T: Scalar> Pc<T> for BlockPc<T> {
         );
         let _e = log_event!("PCSetUp");
         self.layout = None;
-        let mut result = self.local.setup(pmat.diag_block());
-        if result.is_ok() && on_device(pmat.rows()) {
-            result = self.local.setup_vectors(pmat.rows());
-        }
+        let result = if on_device(pmat.rows()) {
+            self.local.setup_device_block(pmat)
+        } else {
+            self.local.setup(pmat.diag_block())
+        };
         pmat.comm().all_ok(result)?;
         self.layout = Some(pmat.rows().clone());
         Ok(())
@@ -560,6 +584,9 @@ impl<T: Scalar> LocalPc<T> for Jacobi<T> {
 /// point reads each column index and each value of the solution once per point instead of once
 /// per row. The analysis of the pattern is kept while the matrix keeps its
 /// [`Csr::pattern_id`].
+///
+/// For vectors in CUDA memory ([`LocalPc::setup_device`]), the factorization and the solves run
+/// on the device, rows in parallel by levels, rows with the same columns together.
 #[derive(Clone, Debug)]
 pub struct Ilu0<T> {
     factors: Factors<T>,
@@ -567,6 +594,31 @@ pub struct Ilu0<T> {
     // its transpose.
     other: Factors<T>,
     flops: f64,
+    // The factors in CUDA memory, after setup_device. Clones leave them out.
+    #[cfg(feature = "cuda")]
+    device: OnDevice<crate::factor_cuda::DeviceIlu<T>>,
+}
+
+/// State in CUDA memory, which clones leave out.
+#[cfg(feature = "cuda")]
+pub(crate) struct OnDevice<D>(pub(crate) Option<D>);
+
+#[cfg(feature = "cuda")]
+impl<D> Clone for OnDevice<D> {
+    fn clone(&self) -> Self {
+        OnDevice(None)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl<D> std::fmt::Debug for OnDevice<D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "OnDevice({})",
+            if self.0.is_some() { "set" } else { "none" }
+        )
+    }
 }
 
 /// The factors for one pattern.
@@ -657,6 +709,8 @@ impl<T: Scalar> Ilu0<T> {
             factors: Factors::new(),
             other: Factors::new(),
             flops: 0.0,
+            #[cfg(feature = "cuda")]
+            device: OnDevice(None),
         }
     }
 }
@@ -915,6 +969,65 @@ impl<T: Scalar> LocalPc<T> for Ilu0<T> {
         }
         // Flops of the solves without the unit diagonal of L.
         self.flops = (2 * (a.nnz() - n) + n) as f64;
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    fn setup_device(&mut self, a: &Csr<T>, layout: &Arc<Layout>) -> Result<()> {
+        let n = a.nrows();
+        ensure!(
+            a.ncols() == n && layout.local_size() == n,
+            Incompatible,
+            "ILU needs a square matrix with the vectors' size, not {}x{} for {}",
+            n,
+            a.ncols(),
+            layout.local_size()
+        );
+        let Some(cuda) = layout.comm().device().cuda() else {
+            bail!(Unsupported, "the layout's communicator has no CUDA device");
+        };
+        let slot = &mut self.device.0;
+        if slot.as_ref().map(|d| d.pattern()) != Some(a.pattern_id()) {
+            *slot = None;
+            *slot = Some(crate::factor_cuda::DeviceIlu::new(cuda, a)?);
+        }
+        slot.as_mut().expect("set above").factor(a)?;
+        self.flops = (2 * (a.nnz() - n) + n) as f64;
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    fn setup_device_block(&mut self, pmat: &CsrMat<T>) -> Result<()> {
+        let pattern = pmat.pattern_ids().0;
+        let Some(d) = self.device.0.as_mut().filter(|d| d.pattern() == pattern) else {
+            return self.setup_device(pmat.diag_block(), pmat.rows());
+        };
+        let (n, nnz) = pmat.with_device_blocks(|diag, _| {
+            // SAFETY: the block holds the values of the analyzed pattern on the device.
+            unsafe { d.factor_device(diag.values)? };
+            Ok((diag.nrows, diag.nnz))
+        })?;
+        self.flops = (2 * (nnz - n) + n) as f64;
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    fn apply_vectors(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        let Some(d) = &self.device.0 else {
+            bail!(
+                ArgWrong,
+                "the preconditioner is not set up for vectors in CUDA memory"
+            );
+        };
+        let (Some(src), Some(dst)) = (x.device_ptr(), y.device_ptr_mut()) else {
+            bail!(Unsupported, "the vectors are not in CUDA memory");
+        };
+        // SAFETY: both vectors hold the n entries of the factored matrix in CUDA memory.
+        unsafe { d.apply(src, dst)? };
+        log::add_flops(self.flops);
         Ok(())
     }
 
