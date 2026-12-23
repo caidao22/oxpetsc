@@ -258,6 +258,9 @@ Changes that users see. oxpetsc has not had a release yet.
   keeps the matching across setups while it suits the values. `-pc_matching none|auto|always`
   (and `-sub_pc_matching`), `auto` by default: only for weak or missing diagonal entries.
 - `LocalPc::pivots`: whether a local preconditioner exchanges rows itself.
+- Multigrid keeps what it built (Galerkin products, aggregates, levels below a hierarchy,
+  Gauss-Seidel colorings) for two matrix patterns, so adjoints that alternate a Jacobian and
+  its transpose (revolve, cams) rebuild nothing on each switch.
 - BoomerAMG runs in CUDA memory when hypre is built with CUDA: setup and solves on the device,
   with hypre's GPU defaults (PMIS coarsening, l1-Jacobi). `boomeramg::Config::coarsening` and
   `smoother` are now `Option`s, `None` for the default of the memory. Settings hypre does not

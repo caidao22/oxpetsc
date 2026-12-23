@@ -635,6 +635,9 @@ G1 and G2 come before M3.
   is the same to the bit. Multigrid keeps its Galerkin products across setups, as PETSc's
   `MAT_REUSE_MATRIX` does: the values-only product takes 0.33 to 0.53 of the time of a full
   one (ex19, ex17), and SA's second setup on ex17's P2 cube 8.6 seconds instead of 17.6.
+  It keeps what it built (products, aggregates and transfers, levels below a hierarchy,
+  Gauss-Seidel colorings) for two finest patterns, so adjoints with recomputed steps
+  (revolve, cams), which alternate `J` and `J^T`, rebuild nothing on each switch.
 - p-multigrid (decision 21, `-pc_type mg` on P2): P2, then P1, then smoothed aggregation from
   the Galerkin P1 operator, 4 to 5 levels with operator complexity 1.06 to 1.21. On ex12 and
   ex17 P2 (`scripts/bench.py ex12|ex17`, `CONFIGS=cg+pmg|elas+pmg`, `arch-leapfrog-double-opt`
@@ -804,6 +807,8 @@ G1 and G2 come before M3.
     and preconditioner on `σI − Jᵀ`, so every solver, including later external ones and the
     GPU path, works in adjoints without transpose code of its own. The reverse sweep recomputes
     `J` and the preconditioner at each step anyway, so the transpose is the only added cost.
+    Preconditioners keep their analyses for two patterns (factors, ILU(0), matchings,
+    multigrid), so recomputed steps that alternate `J` and `J^T` recompute values only.
     C offers the same as `-ksp_use_explicittranspose`; here it is the only way.
     A checkpoint holds either the state, from which the reverse sweep reruns a segment to
     rebuild its tape, or the step's stage values, which spare it the rerun. Schedules implement a trait; M3 has store-all, revolve, and CAMS

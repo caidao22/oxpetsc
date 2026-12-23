@@ -370,9 +370,78 @@ pub struct Mg<T: Scalar> {
     // Smoothed aggregation below the hierarchy (`Config::aggregate_coarse`).
     below: Option<Below<T>>,
     state: Option<State<T>>,
+    // The finest operator's block patterns, and what was built for one other pattern.
+    pattern: Option<(u64, u64)>,
+    spare: Option<Spare<T>>,
+}
+
+/// What a setup built that depends on the finest operator's pattern, kept for a second pattern:
+/// solvers that alternate between a matrix and its transpose, as adjoints with recomputed
+/// steps do, then keep both.
+struct Spare<T: Scalar> {
+    pattern: (u64, u64),
+    products: Vec<(Product<T>, Product<T>)>,
+    below: Option<Below<T>>,
+    // The levels, for their Gauss-Seidel colorings.
+    state: Option<State<T>>,
+    aggregated: Option<Aggregate<T>>,
+}
+
+/// Smoothed aggregation's build for a pattern.
+struct Aggregate<T: Scalar> {
+    built: Aggregated<T>,
+    #[allow(clippy::type_complexity)]
+    transfers: Option<(usize, Vec<(Arc<CsrMat<T>>, Arc<CsrMat<T>>)>)>,
+    state_transfer: Option<StateTransfer<T>>,
 }
 
 impl<T: Scalar> Mg<T> {
+    /// Puts aside what was built for the last pattern and takes back what was built for
+    /// `pattern`, if anything.
+    fn switch_pattern(&mut self, pattern: (u64, u64)) {
+        if self.pattern == Some(pattern) {
+            return;
+        }
+        if let Some(old) = self.pattern {
+            let aggregated = match &mut self.source {
+                Source::Aggregation(sa) => Some(Aggregate {
+                    built: Aggregated {
+                        key: sa.key.take(),
+                        null: std::mem::take(&mut sa.null),
+                    },
+                    transfers: self.transfers.take(),
+                    state_transfer: self.state_transfer.take(),
+                }),
+                _ => None,
+            };
+            let current = Spare {
+                pattern: old,
+                products: std::mem::take(&mut self.products),
+                below: self.below.take(),
+                state: self.state.take(),
+                aggregated,
+            };
+            if let Some(s) = self.spare.take().filter(|s| s.pattern == pattern) {
+                self.products = s.products;
+                self.below = s.below;
+                self.state = s.state;
+                if let (Source::Aggregation(sa), Some(a)) = (&mut self.source, s.aggregated) {
+                    *sa = a.built;
+                    self.transfers = a.transfers;
+                    self.state_transfer = a.state_transfer;
+                }
+            }
+            self.spare = Some(current);
+        }
+        self.pattern = Some(pattern);
+    }
+
+    /// Forgets what was built for other interpolations.
+    fn forget_patterns(&mut self) {
+        self.pattern = None;
+        self.spare = None;
+    }
+
     /// Multigrid with `config`, which [`Config::check`] checks at setup. It needs
     /// interpolations from [`Mg::set_hierarchy`] or [`Mg::set_interpolations`].
     pub fn new(config: Config) -> Self {
@@ -387,6 +456,8 @@ impl<T: Scalar> Mg<T> {
             near_null: None,
             below: None,
             state: None,
+            pattern: None,
+            spare: None,
         }
     }
 
@@ -394,6 +465,7 @@ impl<T: Scalar> Mg<T> {
     pub fn set_hierarchy(&mut self, hierarchy: Arc<dyn Hierarchy<T>>) -> &mut Self {
         self.source = Source::Hierarchy(hierarchy);
         self.transfers = None;
+        self.forget_patterns();
         self
     }
 
@@ -401,6 +473,7 @@ impl<T: Scalar> Mg<T> {
     pub fn set_interpolations(&mut self, interpolations: Vec<CsrMat<T>>) -> &mut Self {
         self.source = Source::Matrices(interpolations);
         self.transfers = None;
+        self.forget_patterns();
         self
     }
 
@@ -414,6 +487,7 @@ impl<T: Scalar> Mg<T> {
             null: Vec::new(),
         });
         self.transfers = None;
+        self.forget_patterns();
         self
     }
 
@@ -632,6 +706,7 @@ impl<T: Scalar> Pc<T> for Mg<T> {
         );
         self.config.check()?;
         let _e = log_event!("PCSetUp");
+        self.switch_pattern(pmat.pattern_ids());
         // Gauss-Seidel smoothers keep their colorings in CUDA memory on the same patterns.
         let mut previous: Vec<Option<GaussSeidel<T>>> = match self.state.take() {
             Some(s) => s
@@ -1071,4 +1146,61 @@ fn cycle<T: Scalar>(
     level
         .smoother
         .smooth(&level.a, b, x, false, &mut here[0].smooth)
+}
+
+// The coarse LU needs faer.
+#[cfg(all(test, feature = "faer"))]
+mod tests {
+    use super::*;
+    use oxpetsc_core::Comm;
+    use oxpetsc_mat::MatBuilder;
+
+    /// A 2-D convection-diffusion operator on an `m` by `m` grid: not symmetric.
+    fn convection(m: i64) -> CsrMat<f64> {
+        let layout = Layout::from_global(&Comm::serial(), m * m).unwrap();
+        let mut b = MatBuilder::<f64>::square(&layout);
+        for row in 0..m * m {
+            let (i, j) = (row / m, row % m);
+            b.add(row, row, 4.0).unwrap();
+            for (r, c, v) in [
+                (i - 1, j, -1.3),
+                (i + 1, j, -0.7),
+                (i, j - 1, -1.2),
+                (i, j + 1, -0.8),
+            ] {
+                if (0..m).contains(&r) && (0..m).contains(&c) {
+                    b.add(row, r * m + c, v).unwrap();
+                }
+            }
+        }
+        b.assemble().unwrap()
+    }
+
+    fn interpolation(mg: &Mg<f64>) -> Arc<CsrMat<f64>> {
+        mg.transfers.as_ref().unwrap().1[0].0.clone()
+    }
+
+    #[test]
+    fn keeps_what_two_patterns_built() -> Result<()> {
+        // A matrix and its transpose, alternately, as adjoints with recomputed steps solve.
+        let a = convection(40);
+        let at = a.transpose()?;
+        let mut mg = Mg::<f64>::new(Config::default());
+        mg.set_aggregation();
+        mg.setup(&a)?;
+        let pa = interpolation(&mg);
+        mg.setup(&at)?;
+        let pt = interpolation(&mg);
+        assert!(!Arc::ptr_eq(&pa, &pt));
+        mg.setup(&a)?;
+        assert!(Arc::ptr_eq(&interpolation(&mg), &pa));
+        mg.setup(&at)?;
+        assert!(Arc::ptr_eq(&interpolation(&mg), &pt));
+        // New values on a kept pattern keep its build.
+        let mut a2 = a.clone();
+        a2.shift(1.0)?;
+        mg.setup(&a2)?;
+        assert!(Arc::ptr_eq(&interpolation(&mg), &pa));
+        Ok(())
+    }
 }
