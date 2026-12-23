@@ -26,7 +26,7 @@ configuration.
 
 ## Faster than C PETSc
 
-<p align="center"><img src="docs/img/highlights.svg" width="100%" alt="Speedup over C PETSc by area: Jacobians on the GPU 14 to 50 times, finite element residuals 3.3 to 25, finite element Jacobians 1.4 to 12, multigrid on refined meshes 3.3 to 9.1, finite volumes 3.6 to 7.7, p-multigrid 2.2 to 7.7, nonlinear solves on the GPU 1.8 to 5.9, ILU and Schwarz on the GPU 1.9 to 3.7, smoothed aggregation on the GPU 2.2 to 3.2, Stokes 1.6 to 2.9, Jacobians on the CPU 2.0 to 2.9, geometric multigrid on the GPU 1.8 to 2.1, Krylov solves on the CPU on par"></p>
+<p align="center"><img src="docs/img/highlights.svg" width="100%" alt="Speedup over C PETSc by area: Jacobians on the GPU 14 to 50 times, finite element residuals 3.3 to 25, direct solvers on the GPU 9.6 to 24, finite element Jacobians 1.4 to 12, multigrid on refined meshes 3.3 to 9.1, finite volumes 3.6 to 7.7, p-multigrid 2.2 to 7.7, nonlinear solves on the GPU 1.8 to 5.9, ILU and Schwarz on the GPU 1.9 to 3.7, smoothed aggregation on the GPU 2.2 to 3.2, Stokes 1.6 to 2.9, Jacobians on the CPU 2.0 to 2.9, geometric multigrid on the GPU 1.8 to 2.1, Krylov solves on the CPU on par"></p>
 
 Every number is measured against an optimized C PETSc running PETSc's own tutorials on the
 same machine, with the same answers: `make compare-full` checks iteration counts and norms in
@@ -134,8 +134,9 @@ this figure from its logs.
   multigrid (ex29), whole runs take 0.46 to 0.59 of C's time, the setup 0.39 to 0.54, and the
   solve 0.69 to 0.72 with V-cycles and 0.36 to 0.38 with W-cycles. Smoothed aggregation against
   GAMG on ex2: whole runs 0.31 to 0.45, setup 0.17 to 0.29, solve 0.59 to 0.63. ILU(0) and
-  additive Schwarz on ex2: whole runs 0.27 to 0.53, preconditioner 0.20 to 0.46. LU by
-  cuDSS: setup 0.15 of C's time, solves 0.47 to 0.73. hypre's BoomerAMG on the GPU: whole runs
+  additive Schwarz on ex2: whole runs 0.27 to 0.53, preconditioner 0.20 to 0.46. LU and
+  Cholesky by our own supernodal kernels: whole runs 0.04 to 0.10 of C's time, solves 0.07 to
+  0.34, and 0.40 to 0.56 of cuDSS's. hypre's BoomerAMG on the GPU: whole runs
   0.73 to 0.80, setup 0.68 to 0.85. Multigrid with multicolor Gauss-Seidel against C's SOR
   (which runs on the CPU): whole runs 0.52 to 0.57, solves 0.07 to 0.09. ex19 with its
   residual, AD Jacobian, and matrix assembly on the GPU: whole runs 0.25 to 0.55 of C's time,
@@ -282,7 +283,8 @@ the CUDA `lib64` directory on `LD_LIBRARY_PATH`.
   multicolor there.
 - Block Jacobi and additive Schwarz run on the device with ILU(0), LU, or Cholesky blocks.
   ILU(0) factors and solves there, the rows of a point together. LU and Cholesky factor and
-  solve there by NVIDIA's cuDSS when it loads (`CUDSS_DIR`), or factor on the host with faer. Schwarz keeps its subdomain matrices on the device.
+  solve there by supernodal kernels of our own, or by NVIDIA's cuDSS on request
+  (`CUDSS_DIR`). Schwarz keeps its subdomain matrices on the device.
 - With a hypre built with CUDA, BoomerAMG sets up and solves on the device.
 - Pointwise residuals run on the device with their AD Jacobians and products, bit for bit as
   on the CPU. The residual lives in a file of its own, which the program includes as a module

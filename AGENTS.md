@@ -133,8 +133,10 @@ selects the launcher.
   level-scheduled kernels of our own (`factor_cuda.rs`), rows of a point together, refactoring
   from the device block; Schwarz builds its subdomain matrix on the device. ex2 with ILU or
   Schwarz: totals 0.27 to 0.53 of C's CUDA build, PCApply 0.20 to 0.46; ex19 with ILU 0.17 to
-  0.24. LU and Cholesky factor and solve on the device by NVIDIA's cuDSS (decision 29,
-  `CUDSS_DIR`): LU setup 0.15 of C's time, solves 0.47 to 0.73.
+  0.24. LU and Cholesky factor and solve on the device by supernodal kernels of our own
+  (decision 32; the default, `-pc_factor_mat_solver_type oxpetsc`; LU pivots
+  statically): whole runs 0.04 to 0.10 of C's time, solves 0.07 to 0.34, setup 0.53 to 0.56
+  and solves 0.40 to 0.56 of cuDSS's (decision 29, `CUDSS_DIR`, on request).
 - The rest of the solvers run on the GPU too: BoomerAMG through hypre's CUDA path (decision
   30; ex2 matches PCHYPRE's GPU runs in 108 configurations, totals 0.73 to 0.80, setup 0.68 to
   0.85) and multigrid's Gauss-Seidel as multicolor sweeps (decision 31; ex29 within one

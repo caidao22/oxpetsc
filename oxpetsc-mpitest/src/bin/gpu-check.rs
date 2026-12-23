@@ -14,7 +14,7 @@ use oxpetsc::{
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-// The library of direct solves in CUDA memory: faer or cuDSS.
+// The library of direct solves in CUDA memory: faer, cuDSS, or ours.
 static LIBRARY: AtomicU8 = AtomicU8::new(0);
 
 /// A direct solve by the library that `LIBRARY` selects.
@@ -22,14 +22,15 @@ fn direct<T: Scalar>(kind: Factorization) -> Box<Direct<T>> {
     let mut config = DirectConfig::default();
     config.solver = Some(match LIBRARY.load(Ordering::Relaxed) {
         1 => FactorSolver::Cudss,
+        2 => FactorSolver::Oxpetsc,
         _ => FactorSolver::Faer,
     });
     Box::new(Direct::with_config(kind, config))
 }
 
-/// The libraries to check direct solves with: faer, and cuDSS when it loads.
+/// The libraries to check direct solves with: faer, ours, and cuDSS when it loads.
 fn libraries() -> Vec<u8> {
-    let mut v = vec![0];
+    let mut v = vec![0, 2];
     if oxpetsc::cudss::api().is_ok() {
         v.push(1);
     }
@@ -487,6 +488,68 @@ fn local_solvers(host: &Comm, gpu: &Comm) -> Result<()> {
     Ok(())
 }
 
+/// Our Cholesky in CUDA memory agrees with faer's on the host, on grids with supernodes wider
+/// than a piece, after new values too, and finds a matrix that is not positive definite.
+fn big_cholesky(host: &Comm, gpu: &Comm) -> Result<()> {
+    // The 5-point grid, then the 25-point box, whose separators are wider.
+    for kind in 0..2 {
+        let mut outs = Vec::new();
+        for comm in [host, gpu] {
+            let mut a = if kind == 0 {
+                grid_matrix(comm, 120, 90, 0.0)?
+            } else {
+                let (m, n) = (70_i64, 60_i64);
+                let layout = Layout::from_global(comm, m * n)?;
+                let mut b = MatBuilder::<f64>::square(&layout);
+                for row in layout.start()..layout.end() {
+                    let (i, j) = (row / n, row % n);
+                    for (di, dj) in (-2..=2_i64).flat_map(|d| (-2..=2_i64).map(move |e| (d, e))) {
+                        let (r, c) = (i + di, j + dj);
+                        if (0..m).contains(&r) && (0..n).contains(&c) {
+                            let v = if di == 0 && dj == 0 {
+                                25.0 + 0.01 * j as f64
+                            } else {
+                                -1.0
+                            };
+                            b.add(row, r * n + c, v)?;
+                        }
+                    }
+                }
+                b.assemble()?
+            };
+            let layout = a.rows().clone();
+            let x = Vector::from_vec(&layout, local_values(&layout, 2.0))?;
+            let mut y = Vector::new(&layout);
+            let mut config = DirectConfig::default();
+            config.solver = Some(FactorSolver::Oxpetsc);
+            let mut pc = BlockPc::new(Box::new(Direct::<f64>::with_config(
+                Factorization::Cholesky,
+                config,
+            )));
+            let mut out = Vec::new();
+            for shift in [0.0, 0.5] {
+                a.shift(shift)?;
+                pc.setup(&a)?;
+                pc.apply(&x, &mut y)?;
+                out.extend_from_slice(&y.host_view());
+            }
+            outs.push(out);
+            if comm.device().cuda().is_some() {
+                a.shift(-30.0)?;
+                let err = pc.setup(&a).expect_err("the matrix is indefinite");
+                assert_eq!(err.kind(), oxpetsc::ErrorKind::ZeroPivot, "{err}");
+            }
+        }
+        for (a, b) in outs[0].iter().zip(&outs[1]) {
+            assert!(
+                (a - b).abs() <= 1e-10 * (1.0 + a.abs()),
+                "matrix {kind}: {a} {b}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// ILU(0), Cholesky, and LU in CUDA memory agree with the host's to rounding, for scalar type
 /// `T`, on a Hermitian grid matrix (Hermitian for complex `T`).
 fn typed_solvers<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
@@ -870,6 +933,7 @@ fn main() -> Result<()> {
     point_functions(world, &gpu)?;
     let its = solve(world, &gpu)?;
     let libraries = libraries();
+    big_cholesky(world, &gpu)?;
     for &library in &libraries {
         LIBRARY.store(library, Ordering::Relaxed);
         local_solvers(world, &gpu)?;
@@ -897,7 +961,7 @@ fn main() -> Result<()> {
             "gpu-check: ok on {} processes, cg iterations {its}, with aggregation {mg:?}, \
              singular {neumann}, gauss-seidel {gs:?}, gpu-aware MPI {aware}, cuDSS {}",
             world.size(),
-            libraries.len() > 1
+            libraries.len() > 2
         );
     }
     env.finalize()

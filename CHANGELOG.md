@@ -248,6 +248,11 @@ Changes that users see. oxpetsc has not had a release yet.
 - Additive Schwarz keeps its subdomain matrix in CUDA memory (`Overlap::update_device`,
   `Overlap::device_matrix`).
 - With faer, LU in CUDA memory orders columns by nested dissection.
+- LU and Cholesky in CUDA memory by kernels of our own (`-pc_factor_mat_solver_type oxpetsc`):
+  supernodal factorization and level-scheduled solves on the device over a host analysis.
+  The default for both, cuDSS on request; LU pivots statically (tiny pivots raised to `sqrt(eps)` times the
+  largest entry).
+- Nested dissection runs on threads, with the same ordering for any thread count.
 - BoomerAMG runs in CUDA memory when hypre is built with CUDA: setup and solves on the device,
   with hypre's GPU defaults (PMIS coarsening, l1-Jacobi). `boomeramg::Config::coarsening` and
   `smoother` are now `Option`s, `None` for the default of the memory. Settings hypre does not

@@ -1099,7 +1099,8 @@ G1 and G2 come before M3.
 28. **Decided: ILU(0) and triangular solves in CUDA memory by kernels of our own** (2026-12-22).
     Block Jacobi and additive Schwarz run with `-device cuda`, their subdomain solvers on the
     device (`LocalPc::setup_device`). ILU(0) factors and solves there. LU and Cholesky use
-    cuDSS (decision 29), or factor on the host with faer and solve on the device, the factors
+    our supernodal kernels (decision 32) or cuDSS (decision 29), or factor on the host with
+    faer and solve on the device, the factors
     copied as rows. The kernels (`factor_cuda.rs`):
     - Rows are sorted by level (computed on the host), each level padded to whole warps. Warps
       claim 32 rows at a time from a counter, so a row waits only on rows claimed before it,
@@ -1136,7 +1137,7 @@ G1 and G2 come before M3.
     `-device cuda`, cuDSS analyzes, factors, and solves on the device
     (`-pc_factor_mat_solver_type cudss`, PETSc's name) when `libcudss.so.1` loads at run time
     (`CUDSS_DIR` or the loader's path). oxpetsc does not link it, so builds need nothing. It
-    is the default when it loads.
+    was the default until decision 32.
     - A new pattern is analyzed (the reordering on host threads, `-pc_factor_threads`,
       by default the cores over the processes on the node); new values on the same pattern
       refactor. The values come from the matrix's device block, without host copies.
@@ -1196,6 +1197,44 @@ G1 and G2 come before M3.
     build does (it has no device SOR), and Jacobi-like relaxations (l1-Jacobi), which are
     Chebyshev's job. A single-block launch for small levels, to save launches, made no
     difference in wall time.
+
+32. **Decided: LU and Cholesky in CUDA memory by kernels of our own** (2026-12-22),
+    `-pc_factor_mat_solver_type oxpetsc` (`supernodal_cuda.rs`), the default for both.
+    The host orders by our nested dissection (on threads, the same ordering for any count) and
+    takes faer's supernodal symbolic factorization, of `A` or, for LU, of `A + A^T`; the device
+    factors and solves.
+    - Supernodes are dense column-major panels, cut into pieces of up to 32 columns. Each step
+      updates 32-row tiles (one block per tile: every descendant's contribution at the
+      supernode's first step, left-looking; the earlier pieces of the same supernode,
+      right-looking), then factors the step's pieces: a warp for up to 8 columns, else a
+      block for the diagonal block and blocks of 256 rows below it. One block owns a tile and
+      adds in a fixed order, so factors repeat bit for bit.
+    - LU keeps a `U^T` panel beside `L` with the same pattern. Pivots are static: one below
+      `sqrt(eps)` times the largest entry is raised to it, without row exchanges, as
+      SuperLU_DIST does; Krylov iterations correct the perturbation. Cholesky reports a pivot
+      that is not positive as `ZeroPivot`.
+    - The cost of static pivots: on a 40x30 grid whose even rows have zero diagonals, GMRES
+      converges in 3 iterations, but the true residual stops at 2.5e-8 of the first, since
+      the raised pivots make the factors ill-conditioned. cuDSS gets 2e-14 in one iteration
+      from its matching, a row permutation that puts large entries on the diagonal before it
+      factors; without matching it stops at 1.5e-2 in 6, with or without its pivoting within
+      blocks. A threshold of 1e-4 times the largest entry gave us 4e-12 in 6 iterations.
+    - Solves go by levels of the supernode tree: a warp per narrow supernode, a block with a
+      shared diagonal tile per wide one, and the updates from rows outside a supernode as row
+      products over copies of the panel rows.
+    - On ex2 at 1000x1000 and 2000x2000, against cuDSS: setup 0.53 to 0.56 of its time,
+      KSPSolve 0.40 to 0.56 (Cholesky at 1000x1000: setup 0.55 s against 1.03 s, KSPSolve
+      22 ms against 55 ms). Cholesky's setup at 1000x1000: nested dissection 0.19 s on 16
+      threads (0.42 s on one), symbolic 0.16 s, plan 0.12 s, numeric 0.1 s.
+
+    LU defaults to ours too: cuDSS's pivoting is also local and perturbs tiny pivots (its edge
+    on zero diagonals is its matching), and C's native LU does not pivot at all. The
+    alternatives were cuDSS (decision 29, on request), a refactorization by cuDSS when a pivot
+    was raised, and faer's factors solved on the device, whose solves (44 ms per application on
+    the same matrix) serialize along the dense separators. The tile updates still dominate the factorization (63 ms of Cholesky's kernel
+    time): each tile of a large supernode scans the whole descendant list of its piece. Lists
+    per tile, and multi-block solves of the root supernodes (2 ms per application), are left
+    for later.
 
 ## 15. GPUs
 
@@ -1581,10 +1620,11 @@ with `-device cuda`, with ILU(0), LU, or Cholesky on the blocks. C factors ILU(0
   PCApply 0.20 to 0.46, PCSetUp 0.28 to 0.57 (0.29 to 0.55, 0.27 to 0.56, 0.24 to 0.51, and
   0.24 to 0.41 before the grouped units, contracted multiply-adds, and setups from device
   blocks).
-- Direct solves, one process, 1000x1000 (C factors on the host and solves with `SpSV`): with
-  cuDSS (decision 29), LU sets up in 0.15 of C's time and solves in 0.47 to 0.73; with faer,
-  LU solves took 0.73 of C's time and setup 2.3 times, Cholesky solves 1.17 times and setup
-  0.26.
+- Direct solves, one process (`CONFIGS="cg+chol gmres+lu"`, 1000x1000 and 2000x2000): with our
+  kernels (decision 32), whole runs take 0.04 to 0.10 of C's time, PCSetUp 0.03 to 0.08,
+  KSPSolve 0.07 to 0.34 (C factors on the host and solves with `SpSV`). With cuDSS (decision
+  29), LU set up in 0.15 of C's time and solved in 0.47 to 0.73; with faer, LU solves took
+  0.73 of C's time and setup 2.3 times, Cholesky solves 1.17 times and setup 0.26.
 - ex19 with Newton and ILU(0) on 193x193 to 769x769 grids (`CONFIGS="newton+ilu newton+mg"`):
   totals 0.17 to 0.24 of C's time; with multigrid 0.24 to 0.54.
 

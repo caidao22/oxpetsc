@@ -62,7 +62,7 @@ Direct solves (LU, Cholesky):
 
 | Option | Values | Default | Description |
 | --- | --- | --- | --- |
-| `-pc_factor_mat_solver_type` | `(faer\|cudss)` | `cudss in CUDA memory when it loads, else faer` | library that factors |
+| `-pc_factor_mat_solver_type` | `(faer\|cudss\|oxpetsc)` | `oxpetsc in CUDA memory` | library that factors |
 | `-pc_factor_cudss_deterministic` | `bool` | `true` | cuDSS factors and solves that repeat bit for bit |
 | `-pc_factor_threads` | `int` | `the cores over the processes on the node` | host threads of the reordering in CUDA memory |
 

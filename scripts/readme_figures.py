@@ -391,6 +391,8 @@ HIGHLIGHTS = [
     ("Jacobians on the GPU", "ex19: AD on the device vs C's finite differences", 14, 50, AMBER),
     ("Finite element residuals", "ex12, ex17, ex45; simplices, quads, hexes, P1 to Q2", 3.3, 25,
      VIOLET),
+    ("Direct solvers on the GPU", "ex2 LU and Cholesky whole runs vs C's CUDA build", 9.6, 24,
+     TEAL),
     ("Finite element Jacobians", "AD vs C's hand-written pointwise Jacobians", 1.4, 12, VIOLET),
     ("Multigrid on refined meshes", "ex12, ex17 whole runs vs PCMG on DMPlex", 3.3, 9.1, PINK),
     ("Finite volumes", "ex11 shallow water, whole runs", 3.6, 7.7, ORANGE),

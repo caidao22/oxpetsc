@@ -85,6 +85,8 @@ EXAMPLES = {
             ("gmres+jac", "-pc_type jacobi"),
             ("gmres+none", "-pc_type none"),
             ("cg+sa", "-ksp_type cg -pc_type sa", "-ksp_type cg -pc_type gamg"),
+            ("cg+chol", "-ksp_type cg -pc_type cholesky"),
+            ("gmres+lu", "-pc_type lu -pc_factor_mat_solver_type oxpetsc", "-pc_type lu"),
         ],
         "gpu_events": ["KSPSolve", "PCSetUp", "PCApply", "MatMult", "VecMDot", "VecNorm"],
         "gpu_grids": [("1000x1000", "-m 1000 -n 1000 -ksp_max_it 300"),

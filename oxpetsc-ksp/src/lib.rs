@@ -22,6 +22,8 @@ mod null_space;
 #[cfg(feature = "faer")]
 mod order;
 mod pc;
+#[cfg(all(feature = "cuda", feature = "faer"))]
+mod supernodal_cuda;
 
 pub use asm::{Asm, AsmConfig, AsmType};
 #[cfg(feature = "hypre")]

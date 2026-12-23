@@ -379,6 +379,7 @@ fn plain<T: 'static>() -> bool {
     Kind::of::<T>().is_some()
         || [
             TypeId::of::<i32>(),
+            TypeId::of::<u32>(),
             TypeId::of::<i64>(),
             TypeId::of::<u64>(),
             TypeId::of::<usize>(),
