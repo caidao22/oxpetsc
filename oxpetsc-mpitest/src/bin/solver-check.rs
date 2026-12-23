@@ -2,8 +2,9 @@
 //! solves. Run it with any number of processes.
 
 use oxpetsc::{
-    BlockPc, ConvergedReason, Env, ErrorKind, GlobalIndex, Ilu0, InsertMode, Ksp, KspType, Layout,
-    MatBuilder, NormType, Result, Sf, SinglePrecision, Transposer, Vector,
+    Asm, AsmConfig, AsmType, BlockPc, ConvergedReason, Env, ErrorKind, GlobalIndex, Ilu0,
+    InsertMode, Ksp, KspType, Layout, MatBuilder, NormType, Overlap, Pc, Result, Sf,
+    SinglePrecision, Transposer, Vector,
 };
 
 fn main() -> Result<()> {
@@ -147,6 +148,9 @@ fn main() -> Result<()> {
         e.norm(NormType::Two)
     };
     let options = env.options();
+    let local_m = |f: &dyn Fn(GlobalIndex) -> f64| -> Vec<f64> {
+        (layout.start()..layout.end()).map(f).collect()
+    };
 
     // Jacobi does not depend on the process count, so neither do the CG iterations.
     options.set("cg_pc_type", Some("jacobi"));
@@ -172,6 +176,79 @@ fn main() -> Result<()> {
         let info = ksp.solve(&a, &rhs, &mut x)?;
         assert_eq!(info.reason, ConvergedReason::ConvergedRtol);
         assert!(error(&x)? < tol, "single {single}: {}", error(&x)?);
+    }
+
+    // Overlapping subdomains of the 1-D Laplacian: the owned rows and `k` more on each side,
+    // with the tridiagonal matrix on them.
+    for k in [0, 1, 2] {
+        let mut o = Overlap::new(&a, k)?;
+        let lo = (layout.start() - k as GlobalIndex).max(0);
+        let hi = (layout.end() + k as GlobalIndex).min(m);
+        assert_eq!(o.indices(), (lo..hi).collect::<Vec<_>>().as_slice());
+        assert_eq!(o.indices()[o.owned()][0], layout.start());
+        let tridiagonal = |o: &Overlap<f64>, s: f64| {
+            let sub = o.matrix();
+            (0..sub.nrows()).all(|i| {
+                let (c, v) = sub.row(i);
+                c.iter()
+                    .zip(v)
+                    .all(|(&j, &x)| x == s * if j as usize == i { 2.0 } else { -1.0 })
+                    && c.len() == 1 + usize::from(i > 0) + usize::from(i + 1 < sub.nrows())
+            })
+        };
+        assert!(tridiagonal(&o, 1.0));
+        // New values fetch only values and keep the pattern.
+        let id = o.matrix().pattern_id();
+        let mut a3 = a.clone();
+        a3.scale(3.0);
+        o.update(&a3)?;
+        assert_eq!(o.matrix().pattern_id(), id);
+        assert!(tridiagonal(&o, 3.0));
+        // Restriction gathers neighbors' entries; prolongation adds each overlap entry back.
+        let mut sub = vec![0.0; o.indices().len()];
+        o.restrict(u.as_slice(), &mut sub, true)?;
+        assert!(sub.iter().zip(o.indices()).all(|(&s, &g)| s == g as f64));
+        let mut count = Vector::new(&layout);
+        o.prolong(&vec![1.0; sub.len()], count.as_mut_slice(), true)?;
+        let covered = |g: GlobalIndex| {
+            let r = layout.ranges();
+            (0..size)
+                .filter(|&p| r[p] < r[p + 1])
+                .filter(|&p| g + k as GlobalIndex >= r[p] && g < r[p + 1] + k as GlobalIndex)
+                .count() as f64
+        };
+        assert_eq!(count.as_slice(), local_m(&covered).as_slice());
+    }
+
+    // ASM with every subdomain the whole matrix: ILU(0) of a tridiagonal matrix is exact, so
+    // the restricted version is the inverse and basic is `size` times it.
+    for (ty, scale) in [(AsmType::Restrict, 1.0), (AsmType::Basic, size as f64)] {
+        let mut config = AsmConfig::default();
+        config.overlap = m as usize;
+        config.ty = ty;
+        let mut asm = Asm::new(config, Box::new(Ilu0::new()));
+        asm.setup(&a)?;
+        asm.apply(&rhs, &mut x)?;
+        x.scale(1.0 / scale);
+        assert!(error(&x)? < 1e-10, "{ty:?}: {}", error(&x)?);
+    }
+    // Through the options, with the default overlap of 1: no more iterations than block
+    // Jacobi, and the same on one process.
+    let mut iterations = Vec::new();
+    for pc in ["bjacobi", "asm"] {
+        options.set("ovl_pc_type", Some(pc));
+        let mut ksp = Ksp::new(world);
+        ksp.set_options_prefix("ovl_").set_rtol(1e-10)?;
+        ksp.set_from_options(options)?;
+        x.set(0.0);
+        let info = ksp.solve(&a, &rhs, &mut x)?;
+        assert_eq!(info.reason, ConvergedReason::ConvergedRtol);
+        assert!(error(&x)? < 1e-6);
+        iterations.push(info.iterations);
+    }
+    assert!(iterations[1] <= iterations[0], "{iterations:?}");
+    if size == 1 {
+        assert_eq!(iterations[0], iterations[1]);
     }
 
     // A zero pivot on one process is an error on all.

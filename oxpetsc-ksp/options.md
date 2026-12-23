@@ -19,9 +19,9 @@ Preconditioner (PC):
 
 | Option | Values | Default | Description |
 | --- | --- | --- | --- |
-| `-pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky\|boomeramg\|mg\|sa\|fieldsplit)` | `ilu on one process, bjacobi on more` | preconditioner |
+| `-pc_type` | `(none\|jacobi\|ilu\|bjacobi\|asm\|lu\|cholesky\|boomeramg\|mg\|sa\|fieldsplit)` | `ilu on one process, bjacobi on more` | preconditioner |
 | `-pc_precision` | `(same\|single)` | `same` | precision of the preconditioner inside the solve |
-| `-sub_pc_type` | `(none\|jacobi\|ilu\|bjacobi\|lu\|cholesky\|boomeramg\|mg\|sa\|fieldsplit)` | `ilu` | block preconditioner of bjacobi |
+| `-sub_pc_type` | `(none\|jacobi\|ilu\|bjacobi\|asm\|lu\|cholesky\|boomeramg\|mg\|sa\|fieldsplit)` | `ilu` | block preconditioner of bjacobi and asm |
 | `-sub_pc_precision` | `(same\|single)` | `the -pc_precision value` | precision of the block preconditioner |
 
 BoomerAMG:
@@ -50,6 +50,13 @@ BoomerAMG:
 | `-boomeramg_outer_weight` | `real` | `1` | outer weight of hybrid symmetric smoothers |
 | `-boomeramg_components` | `int` | `1` | unknowns per point, coarsened separately |
 | `-boomeramg_print_level` | `int` | `0` | hypre statistics (0 none, 1 setup, 3 also cycles) |
+
+Additive Schwarz (ASM):
+
+| Option | Values | Default | Description |
+| --- | --- | --- | --- |
+| `-pc_asm_overlap` | `int` | `1` | steps of the matrix graph in the overlap |
+| `-pc_asm_type` | `(basic\|restrict\|interpolate\|none)` | `restrict` | restriction and prolongation |
 
 Multigrid (MG):
 

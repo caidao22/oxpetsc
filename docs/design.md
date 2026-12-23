@@ -194,7 +194,7 @@ SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
 | M3 | time integrators with discrete adjoints (decision 10); models for SNES and TS (decision 11) | `ex20adj`, then `ex5adj`, match C PETSc's gradients |
 | M4 | sparse direct solvers through faer (done); unstructured simplicial meshes from Gmsh, P1 and P2 Lagrange, models at quadrature points (decision 12) | `-pc_type lu` and `cholesky` match C PETSc; SNES ex12, ex17, and TS ex45 match C PETSc on DMPlex |
-| M5 | hypre's BoomerAMG (done); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid (done, decision 21), null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals and hexahedra (done, section 16, choices 16 to 18), finite volumes (done, decision 22), field split with mixed spaces (done, decision 23), and uniform refinement of Gmsh meshes with geometric multigrid on its levels (done, decision 24) | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); ex12, ex17, and ex45 match on quadrilaterals and hexahedra (done); TS ex11 matches on Gmsh meshes (done); SNES ex62 (Stokes) matches (done); ex12, ex17, and ex62 match PCMG on refined DMPlex meshes (done); the rest to be planned |
+| M5 | hypre's BoomerAMG (done); additive Schwarz (done, decision 27); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid (done, decision 21), null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals and hexahedra (done, section 16, choices 16 to 18), finite volumes (done, decision 22), field split with mixed spaces (done, decision 23), and uniform refinement of Gmsh meshes with geometric multigrid on its levels (done, decision 24) | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); ex12, ex17, and ex45 match on quadrilaterals and hexahedra (done); TS ex11 matches on Gmsh meshes (done); SNES ex62 (Stokes) matches (done); ex12, ex17, and ex62 match PCMG on refined DMPlex meshes (done); the rest to be planned |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
 | G3 | step 3 of section 15: multigrid in CUDA memory (decision 19), GPU-aware MPI, residuals, AD Jacobians and products on the device (decision 20; done); assembly on the device (done); fused smoother steps (done; CUDA Graphs not done) | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device (done) |
@@ -731,6 +731,21 @@ G1 and G2 come before M3.
   on a loaded machine, fall inside the ranges. Before shared entities were owned by a hash
   (choice 22), rank 0 of 4 held 4.2 times rank 3's rows: totals up to 0.44 (ex12) and 0.38
   (ex17), ex62's PCSetUp up to 1.73.
+- Additive Schwarz (decision 27, `-pc_type asm`): ex2 matches PCASM in 63 more configurations
+  (225) and ex19 in 18 more (279), on 1, 2, and 4 processes, with every `-pc_asm_type`,
+  overlaps 0 to 3, and ILU, LU, and Cholesky on the subdomains. Iteration counts and error
+  norms agree to all printed digits.
+- Timing on ex2 (`CONFIGS="gmres+asm asm+lu" scripts/bench.py ex2`, `arch-leapfrog-double-opt`,
+  300x300 and 1000x1000, 1, 2, and 4 processes). With ILU on the subdomains, whole runs take
+  0.92 to 0.96 of C's time, PCSetUp 0.61 to 0.64 on 2 and 4 processes, and PCApply 0.79 to
+  0.94. With LU, PCSetUp takes 0.49 to 0.65 on 1000x1000, but PCApply takes 1.7 to 2.1 times
+  C's (faer's LU solves), so whole runs take 0.53 to 1.49.
+- The reference builds must not use `-march=native`: it turns on PETSc's AVX-512 MatMult
+  kernel (`--with-avx512-kernels` defaults to on), which gathers every row, and this CPU's
+  Downfall (GDS) microcode mitigation slows gathers, so MatMult on ex2 took 4.1 times as long.
+  For the same reason oxpetsc builds for baseline x86-64: `-C target-cpu=native` makes LLVM
+  emit gathers and ex19's MatMult 4 times slower, and `x86-64-v3`, `opt-level = 2`, and fat LTO
+  were no faster than the default `opt-level = 3` (O2 was 4 to 19 percent slower).
 
 ## 14. Decisions
 
@@ -1067,6 +1082,18 @@ G1 and G2 come before M3.
     C's native LU is, which is left for later. The alternatives were a partitioner-based
     dissection (METIS-like multilevel bisection), which fills less on irregular meshes but is
     far more code, and leaving AMD.
+27. **Decided: additive Schwarz over an `Overlap` in oxpetsc-mat** (2026-12-22). `Overlap`
+    grows each process's rows by levels of the matrix graph (PETSc's `MatIncreaseOverlap`),
+    fetches the rows owned elsewhere with the sparse products' remote-row exchange, and holds
+    the submatrix in increasing global order, as PCASM sorts it, so ILU on a subdomain matches
+    C's. A star forest restricts to the subdomain and adds back to the owners. New values with
+    the same patterns are refetched into the same subdomain pattern, so the local
+    factorization keeps its analysis. `Asm` takes one subdomain per process and any block
+    preconditioner (`-sub_pc_type`), with PETSc's `-pc_asm_overlap` (default 1) and
+    `-pc_asm_type` (default `restrict`). Several subdomains per process, the multiplicative
+    local type, and subdomains from `Da` or the mesh were left for later. The alternative was
+    keeping the overlap private to the preconditioner, which multigrid Schwarz smoothers could
+    not reuse.
 
 ## 15. GPUs
 

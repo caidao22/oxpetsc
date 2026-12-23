@@ -64,6 +64,13 @@ configs=(
   "-ksp_type fgmres -ksp_initial_guess_nonzero"
   "-pc_type bjacobi -sub_pc_type lu"
   "-ksp_type cg -pc_type bjacobi -sub_pc_type cholesky"
+  "-pc_type asm"
+  "-pc_type asm -pc_asm_overlap 2"
+  "-pc_type asm -pc_asm_type basic"
+  "-pc_type asm -pc_asm_type interpolate"
+  "-pc_type asm -pc_asm_type none"
+  "-ksp_type cg -pc_type asm -pc_asm_type basic -sub_pc_type cholesky"
+  "-pc_type asm -sub_pc_type lu -pc_asm_overlap 3"
 )
 if [[ $GPU == 1 ]]; then
   configs=(

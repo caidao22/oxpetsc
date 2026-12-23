@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 /// Rows of a matrix owned by other processes, with global column indices, and the exchange
 /// that fetched them.
-struct RemoteRows<T> {
-    ptr: Vec<usize>,
-    cols: Vec<GlobalIndex>,
-    vals: Vec<T>,
+pub(crate) struct RemoteRows<T> {
+    pub(crate) ptr: Vec<usize>,
+    pub(crate) cols: Vec<GlobalIndex>,
+    pub(crate) vals: Vec<T>,
     // The ranks that ask this process for rows, with the rows they ask.
     asks: Vec<(usize, usize)>,
     asked: Vec<Vec<GlobalIndex>>,
@@ -34,7 +34,7 @@ fn device_of<T: Scalar>(comm: &oxpetsc_core::Comm) -> Option<&Arc<oxpetsc_core::
 
 impl<T: Scalar> RemoteRows<T> {
     /// Fetches the rows `rows` of `b`, increasing and owned by other processes. Collective.
-    fn fetch(b: &CsrMat<T>, rows: &[GlobalIndex]) -> Result<Self> {
+    pub(crate) fn fetch(b: &CsrMat<T>, rows: &[GlobalIndex]) -> Result<Self> {
         let comm = b.comm();
         let layout = b.rows();
         let size = comm.size();
@@ -145,7 +145,7 @@ impl<T: Scalar> RemoteRows<T> {
     }
 
     /// The values of the same rows of `b`, whose pattern is unchanged. Collective.
-    fn refetch(&mut self, b: &CsrMat<T>) -> Result<Vec<T>> {
+    pub(crate) fn refetch(&mut self, b: &CsrMat<T>) -> Result<Vec<T>> {
         let rstart = b.rows().start();
         #[cfg(feature = "cuda")]
         if let Some(cuda) = device_of::<T>(b.comm()).filter(|_| !b.on_host()) {

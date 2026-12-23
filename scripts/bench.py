@@ -41,6 +41,7 @@ GPU = os.environ.get("GPU") == "1"
 HYPRE = os.environ.get("HYPRE") == "1"
 PROCS = [int(p) for p in os.environ.get("PROCS", "1" if GPU else "1 2 4").split()]
 CONFIGS = os.environ.get("CONFIGS", "").split()  # only these configurations, if given
+GRIDS = os.environ.get("GRIDS", "").split()  # only these grids, if given
 GPU_TIME = ["-log_view_gpu_time"] if os.environ.get("GPU_TIME") == "1" else []
 # hypre's BoomerAMG defaults, which oxpetsc keeps, in PCHYPRE's options.
 HYPRE_DEFAULTS = ("-pc_type hypre -pc_hypre_boomeramg_coarsen_type HMIS "
@@ -63,11 +64,13 @@ GMG_C = "-pc_mg_galerkin pmat -mg_levels_pc_type pbjacobi"
 EXAMPLES = {
     "ex2": {
         "source": "src/ksp/ksp/tutorials/ex2.c",
-        "events": ["KSPSolve", "MatMult", "PCApply", "VecMDot", "VecMAXPY", "VecNorm"],
+        "events": ["KSPSolve", "MatMult", "PCSetUp", "PCApply", "VecMDot", "VecMAXPY", "VecNorm"],
         "configs": [
             ("gmres+ilu", ""),
             ("cg+jacobi", "-ksp_type cg -pc_type jacobi"),
             ("gmres+none", "-pc_type none"),
+            ("gmres+asm", "-pc_type asm"),
+            ("asm+lu", "-pc_type asm -sub_pc_type lu"),
         ],
         "grids": [("300x300", "-m 300 -n 300"), ("1000x1000", "-m 1000 -n 1000 -ksp_max_it 300")],
         "iterations": r"iterations (\d+)",
@@ -411,6 +414,8 @@ def main():
         configs, grids = ex["hypre_configs"], ex["hypre_grids"]
     if CONFIGS:
         configs = [c for c in configs if c[0] in CONFIGS]
+    if GRIDS and isinstance(grids, list):
+        grids = [g for g in grids if g[0] in GRIDS]
     c_opts = ex.get("c_opts", "").split()
     # One linear solve to -ksp_rtol 1e-8 leaves the function norm near 1e-8 of the first, so
     # with the default -snes_rtol 1e-8 roundoff decided whether Newton took a second step.

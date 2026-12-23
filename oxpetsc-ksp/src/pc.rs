@@ -138,6 +138,9 @@ pub enum PcType {
     Ilu,
     /// A local preconditioner on the diagonal block of each process (`-sub_pc_type`).
     BJacobi,
+    /// Additive Schwarz: overlapping subdomains, one per process, each solved by a local
+    /// preconditioner (`-sub_pc_type`, [`Asm`](crate::Asm)).
+    Asm,
     /// Sparse LU, an exact solve, from faer (feature `faer`). Needs one process.
     Lu,
     /// Sparse Cholesky of a Hermitian positive definite matrix, from faer (feature `faer`).
@@ -160,6 +163,7 @@ oxpetsc_core::option_choices!(PcType {
     "jacobi" => PcType::Jacobi,
     "ilu" => PcType::Ilu,
     "bjacobi" => PcType::BJacobi,
+    "asm" => PcType::Asm,
     "lu" => PcType::Lu,
     "cholesky" => PcType::Cholesky,
     "boomeramg" => PcType::BoomerAmg,
@@ -202,6 +206,7 @@ pub(crate) struct PcConfig {
     sub_ty: Option<PcType>,
     sub_precision: Option<Precision>,
     amg: Option<crate::boomeramg::Config>,
+    asm: Option<crate::AsmConfig>,
     mg: Option<crate::mg::Config>,
     // The options and prefix the field solvers read at setup.
     split: Option<(crate::fieldsplit::Config, oxpetsc_core::Options, String)>,
@@ -222,10 +227,15 @@ impl PcConfig {
         let mut config = PcConfig {
             ty,
             amg: None,
+            asm: None,
             mg: None,
             split: None,
             precision: opts.read_optional("pc_precision", "same", precision)?,
-            sub_ty: sub.read_optional("pc_type", "ilu", "block preconditioner of bjacobi")?,
+            sub_ty: sub.read_optional(
+                "pc_type",
+                "ilu",
+                "block preconditioner of bjacobi and asm",
+            )?,
             sub_precision: sub.read_optional(
                 "pc_precision",
                 "the -pc_precision value",
@@ -235,6 +245,9 @@ impl PcConfig {
         match ty {
             Some(PcType::BoomerAmg) => {
                 config.amg = Some(crate::boomeramg::Config::default().read(opts)?);
+            }
+            Some(PcType::Asm) => {
+                config.asm = Some(crate::AsmConfig::default().read(opts)?);
             }
             Some(PcType::Mg | PcType::Sa) => {
                 config.mg = Some(crate::mg::Config::default().read(opts)?);
@@ -293,6 +306,19 @@ impl PcConfig {
                     Unsupported,
                     "pc_type {name} needs one process; use pc_type bjacobi with sub_pc_type {name}"
                 )
+            }
+            PcType::Asm => {
+                let ty = self.sub_ty.unwrap_or(PcType::Ilu);
+                ensure!(
+                    !matches!(ty, PcType::BJacobi | PcType::Asm),
+                    Options,
+                    "sub_pc_type cannot be bjacobi or asm"
+                );
+                let local = local_in(ty, self.sub_precision.unwrap_or(precision))?;
+                return Ok(Built::Other(Box::new(crate::Asm::new(
+                    self.asm.unwrap_or_default(),
+                    local,
+                ))));
             }
             PcType::BJacobi => {
                 let ty = self.sub_ty.unwrap_or(PcType::Ilu);
@@ -368,6 +394,7 @@ fn local<T: Scalar>(ty: PcType) -> Result<Box<dyn LocalPc<T>>> {
             Unsupported,
             "pc_type boomeramg needs oxpetsc built with the hypre feature"
         ),
+        PcType::Asm => bail!(Unsupported, "asm is not a block preconditioner"),
         PcType::Mg => bail!(Unsupported, "mg is not a block preconditioner"),
         PcType::Sa => bail!(Unsupported, "sa is not a block preconditioner"),
         PcType::FieldSplit => bail!(Unsupported, "fieldsplit is not a block preconditioner"),

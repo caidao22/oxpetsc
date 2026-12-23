@@ -13,6 +13,7 @@ mod fd_coloring;
 mod gauss_seidel;
 mod node_blocks;
 mod operator;
+mod overlap;
 mod product;
 mod transpose;
 
@@ -25,5 +26,6 @@ pub use fd_coloring::{FdColoring, FdStep, VectorFn};
 pub use gauss_seidel::GaussSeidel;
 pub use node_blocks::NodeBlocks;
 pub use operator::Operator;
+pub use overlap::Overlap;
 pub use product::Product;
 pub use transpose::Transposer;

@@ -5,6 +5,7 @@
 //!
 #![doc = include_str!("../options.md")]
 
+mod asm;
 pub mod boomeramg;
 mod cg;
 #[cfg(feature = "faer")]
@@ -18,6 +19,7 @@ mod null_space;
 mod order;
 mod pc;
 
+pub use asm::{Asm, AsmConfig, AsmType};
 #[cfg(feature = "hypre")]
 pub use boomeramg::BoomerAmg;
 #[cfg(feature = "faer")]
@@ -43,6 +45,13 @@ mod tests {
         crate::pc::PcConfig::read(&hypre.with_prefix("")).unwrap();
         let amg = hypre.table(&["BoomerAMG"]);
         table.push_str(amg.trim_start_matches("# Options\n"));
+        let asm = oxpetsc_core::Options::new();
+        asm.parse_str("-pc_type asm");
+        crate::pc::PcConfig::read(&asm.with_prefix("")).unwrap();
+        table.push_str(
+            asm.table(&["Additive Schwarz (ASM)"])
+                .trim_start_matches("# Options\n"),
+        );
         let mg = oxpetsc_core::Options::new();
         mg.parse_str("-pc_type mg");
         crate::pc::PcConfig::read(&mg.with_prefix("")).unwrap();

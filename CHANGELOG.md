@@ -24,6 +24,10 @@ Changes that users see. oxpetsc has not had a release yet.
   `CsrMat::set_block` and `CsrMat::zero_entries` change owned entries in place, keeping the
   pattern, as for a Jacobian filled by hand.
 - CG, GMRES, and FGMRES; no preconditioner, Jacobi, ILU(0), and block Jacobi.
+- Additive Schwarz (`-pc_type asm`, PETSc's PCASM): one subdomain per process grown by
+  `-pc_asm_overlap` steps of the matrix graph, `-pc_asm_type (basic|restrict|interpolate|none)`,
+  and any block preconditioner on the subdomain (`-sub_pc_type`). `Overlap` gives the
+  subdomain, its matrix, and its restriction and prolongation to other code.
 - Null spaces of singular operators (`NullSpace`: the constants, vectors, or both).
   `Ksp::set_null_space` removes one from each preconditioned vector of CG and GMRES, as PETSc
   does, and `Ksp::set_transpose_null_space` from the right-hand side. SNES takes it from the
