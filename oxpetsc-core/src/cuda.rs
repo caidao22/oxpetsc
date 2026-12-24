@@ -127,6 +127,39 @@ impl Cuda {
         self.ctx.ordinal()
     }
 
+    /// The most shared memory a block can take by opt-in, in bytes.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if the driver fails.
+    #[track_caller]
+    pub fn max_shared(&self) -> Result<usize> {
+        use cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN as A;
+        Ok(self.result(self.ctx.attribute(A))? as usize)
+    }
+
+    /// The multiprocessors of the device.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if the driver fails.
+    #[track_caller]
+    pub fn multiprocessors(&self) -> Result<usize> {
+        use cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT as A;
+        Ok(self.result(self.ctx.attribute(A))? as usize)
+    }
+
+    /// The device memory free now, in bytes.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if the driver fails.
+    #[track_caller]
+    pub fn free_memory(&self) -> Result<usize> {
+        self.ctx.bind_to_thread().map_err(device_error)?;
+        Ok(self.result(cudarc::driver::result::mem_get_info())?.0)
+    }
+
     /// The device's UUID, which names the physical GPU across processes.
     ///
     /// # Errors

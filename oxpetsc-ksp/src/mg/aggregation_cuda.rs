@@ -38,33 +38,70 @@ __device__ __forceinline__ u64 priority(gidx g) {
   return z ^ (z >> 31);
 }
 
+// Sorts the pairs by target: a shell sort, since insertion sorts take time quadratic in the
+// node's entries.
+__device__ void sort_pairs(gidx* t, double* w, idx n) {
+  idx h = 1;
+  while (h < n / 3) h = 3 * h + 1;
+  for (; h > 0; h /= 3)
+    for (idx a = h; a < n; a++) {
+      gidx x = t[a]; double y = w[a]; idx b = a;
+      while (b >= h && t[b - h] > x) { t[b] = t[b - h]; w[b] = w[b - h]; b -= h; }
+      t[b] = x; w[b] = y;
+    }
+}
+
+// Merges the rows' runs h[j]..e[j] of columns c, which map increasing to the nodes below
+// limit, into couplings at q: each node once, with the squares of its entries summed.
+#define MAXR 8
+#define NOLIMIT 0x7fffffffffffffffLL
+template <typename T, typename F>
+__device__ idx merge_runs(idx k, idx* h, const idx* e, const idx* c, const T* v, F map,
+    gidx limit, gidx* tg, double* w, idx q) {
+  for (;;) {
+    gidx t = limit;
+    for (idx j = 0; j < k; j++) if (h[j] < e[j]) { gidx x = map(c[h[j]]); if (x < t) t = x; }
+    if (t >= limit) return q;
+    double s = 0.0;
+    for (idx j = 0; j < k; j++)
+      for (; h[j] < e[j] && map(c[h[j]]) == t; h[j]++) { double a = fabs((double)v[h[j]]); s += a * a; }
+    tg[q] = t; w[q] = s; q++;
+  } }
+
 // Each node's couplings to nodes (global numbers in tg) with the squares of the entries summed
-// in the order of the rows (w), in its segment of the matrix's entries; len their number and
-// dg the norm of its diagonal block.
+// (w), in its segment of the matrix's entries; len their number and dg the norm of its
+// diagonal block. Rows' columns increase, so up to MAXR rows merge; more fill and sort.
 #define PAIRS(S, T) \
 extern "C" __global__ void pairs_##S(u64 nl, const idx* nptr, gidx nstart, const idx* row_node, \
     const double* ghost_node, const idx* dp, const idx* dc, const T* dv, const idx* op, \
     const idx* oc, const T* ov, gidx* tg, double* w, idx* len, double* dg) { \
   LOOP(n, nl) { \
-    idx r0 = nptr[n], r1 = nptr[n + 1], base = dp[r0] + op[r0], q = base; \
-    for (idx r = r0; r < r1; r++) { \
-      for (idx p = dp[r]; p < dp[r + 1]; p++, q++) { \
-        double a = fabs((double)dv[p]); tg[q] = nstart + row_node[dc[p]]; w[q] = a * a; } \
-      for (idx p = op[r]; p < op[r + 1]; p++, q++) { \
-        double a = fabs((double)ov[p]); tg[q] = (gidx)ghost_node[oc[p]]; w[q] = a * a; } \
+    idx r0 = nptr[n], r1 = nptr[n + 1], base = dp[r0] + op[r0], q = base, m = base; \
+    if (r1 - r0 <= MAXR) { \
+      idx hd[MAXR], ed[MAXR], ho[MAXR], eo[MAXR], k = r1 - r0; \
+      for (idx j = 0; j < k; j++) { \
+        hd[j] = dp[r0 + j]; ed[j] = dp[r0 + j + 1]; ho[j] = op[r0 + j]; eo[j] = op[r0 + j + 1]; } \
+      auto dmap = [&](idx c) { return nstart + (gidx)row_node[c]; }; \
+      auto omap = [&](idx c) { return (gidx)ghost_node[c]; }; \
+      m = merge_runs(k, ho, eo, oc, ov, omap, nstart, tg, w, m); \
+      m = merge_runs(k, hd, ed, dc, dv, dmap, NOLIMIT, tg, w, m); \
+      m = merge_runs(k, ho, eo, oc, ov, omap, NOLIMIT, tg, w, m); \
+    } else { \
+      for (idx r = r0; r < r1; r++) { \
+        for (idx p = dp[r]; p < dp[r + 1]; p++, q++) { \
+          double a = fabs((double)dv[p]); tg[q] = nstart + row_node[dc[p]]; w[q] = a * a; } \
+        for (idx p = op[r]; p < op[r + 1]; p++, q++) { \
+          double a = fabs((double)ov[p]); tg[q] = (gidx)ghost_node[oc[p]]; w[q] = a * a; } \
+      } \
+      sort_pairs(tg + base, w + base, q - base); \
+      for (idx a = base; a < q;) { \
+        gidx t = tg[a]; double s = 0.0; \
+        while (a < q && tg[a] == t) { s += w[a]; a++; } \
+        tg[m] = t; w[m] = s; m++; \
+      } \
     } \
-    for (idx a = base + 1; a < q; a++) { \
-      gidx t = tg[a]; double x = w[a]; idx b = a; \
-      while (b > base && tg[b - 1] > t) { tg[b] = tg[b - 1]; w[b] = w[b - 1]; b--; } \
-      tg[b] = t; w[b] = x; \
-    } \
-    idx m = base; double self = 0.0; \
-    for (idx a = base; a < q;) { \
-      gidx t = tg[a]; double s = 0.0; \
-      while (a < q && tg[a] == t) { s += w[a]; a++; } \
-      tg[m] = t; w[m] = s; m++; \
-      if (t == nstart + (gidx)n) self = s; \
-    } \
+    double self = 0.0; \
+    for (idx a = base; a < m; a++) if (tg[a] == nstart + (gidx)n) self = w[a]; \
     len[n] = m - base; dg[n] = sqrt(self); \
   } }
 PAIRS(s, float)

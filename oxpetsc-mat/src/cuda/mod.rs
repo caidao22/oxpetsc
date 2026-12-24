@@ -87,41 +87,59 @@ __device__ __forceinline__ idx find_mapped(const idx* oc, const idx* map, idx lo
   return lo;
 }
 
-// The values of C = A B in C's pattern, one warp per row of C and one lane per entry. Columns
-// are the product's: owned ones below nloc, then the others; B's off-diagonal columns map to
-// them by boffd and C's by kept, and the rows fetched from other processes (rp, rc, rv) are in
-// them, increasing. Each entry sums A's diagonal block against B's rows, then A's off-diagonal
-// block against the fetched rows, in the order of A's entries, as the CPU does.
+__device__ __forceinline__ void atomic_add(float* p, float v) { atomicAdd(p, v); }
+__device__ __forceinline__ void atomic_add(double* p, double v) { atomicAdd(p, v); }
+template <class R> __device__ __forceinline__ void atomic_add(cx<R>* p, cx<R> v) {
+  atomicAdd(&p->re, v.re); atomicAdd(&p->im, v.im); }
+
+// The values of C = A B in C's pattern, one warp per row of C: for each of A's entries, in
+// order, the lanes add the products with B's row into C's row, as the CPU's accumulator does.
+// With per_block, a block per row, its warps taking A's entries in turn and adding atomically.
+// Columns are the product's: owned ones below nloc, then the others; B's off-diagonal columns
+// map to them by boffd and C's by kept (increasing), and the rows fetched from other processes
+// (rp, rc, rv) are in them, increasing. A's diagonal block goes against B's rows, then its
+// off-diagonal block against the fetched rows.
 #define PRODUCT(S, T) \
 extern "C" __global__ void product_##S(u64 nrows, u64 owned, \
     const idx* adp, const idx* adc, const T* adv, const idx* aop, const idx* aoc, const T* aov, \
     const idx* bdp, const idx* bdc, const T* bdv, const idx* bop, const idx* boc, const T* bov, \
     const idx* rp, const idx* rc, const T* rv, const idx* boffd, const idx* kept, \
-    const idx* cdp, const idx* cdc, T* cdv, const idx* cop, const idx* coc, T* cov) { \
+    const idx* cdp, const idx* cdc, T* cdv, const idx* cop, const idx* coc, T* cov, \
+    u64 per_block) { \
   idx nloc = (idx)owned; \
   u64 lane = threadIdx.x % 32; \
-  u64 warps = (u64)gridDim.x * blockDim.x / 32; \
-  for (u64 i = (blockIdx.x * (u64)blockDim.x + threadIdx.x) / 32; i < nrows; i += warps) { \
-    idx d0 = cdp[i], nd = cdp[i + 1] - d0, o0 = cop[i], len = nd + cop[i + 1] - o0; \
-    for (idx e = lane; e < len; e += 32) { \
-      idx k = e < nd ? cdc[d0 + e] : kept[coc[o0 + e - nd]]; \
-      T s = mk<T>(0, 0); \
-      for (idx p = adp[i]; p < adp[i + 1]; p++) { \
-        idx col = adc[p]; \
-        if (k < nloc) { \
-          idx lo = bdp[col], hi = bdp[col + 1], q = find(bdc, lo, hi, k); \
-          if (q < hi && bdc[q] == k) s = s + adv[p] * bdv[q]; \
-        } else { \
-          idx lo = bop[col], hi = bop[col + 1], q = find_mapped(boc, boffd, lo, hi, k); \
-          if (q < hi && boffd[boc[q]] == k) s = s + adv[p] * bov[q]; \
-        } \
-      } \
-      for (idx p = aop[i]; p < aop[i + 1]; p++) { \
-        idx col = aoc[p], lo = rp[col], hi = rp[col + 1], q = find(rc, lo, hi, k); \
-        if (q < hi && rc[q] == k) s = s + aov[p] * rv[q]; \
-      } \
-      if (e < nd) cdv[d0 + e] = s; else cov[o0 + e - nd] = s; \
+  u64 first = (blockIdx.x * (u64)blockDim.x + threadIdx.x) / 32, step = (u64)gridDim.x * blockDim.x / 32; \
+  idx w = 0, nw = 1, t0 = lane, nt = 32; \
+  if (per_block) { \
+    first = blockIdx.x; step = gridDim.x; w = threadIdx.x / 32; nw = blockDim.x / 32; \
+    t0 = threadIdx.x; nt = blockDim.x; } \
+  auto sync = [&]() { if (per_block) __syncthreads(); else __syncwarp(); }; \
+  for (u64 i = first; i < nrows; i += step) { \
+    idx d0 = cdp[i], d1 = cdp[i + 1], o0 = cop[i], o1 = cop[i + 1]; \
+    for (idx e = d0 + t0; e < d1; e += nt) cdv[e] = mk<T>(0, 0); \
+    for (idx e = o0 + t0; e < o1; e += nt) cov[e] = mk<T>(0, 0); \
+    sync(); \
+    auto put = [&](T* v, T y) { if (per_block) atomic_add(v, y); else *v = *v + y; }; \
+    auto add = [&](idx k, T y) { \
+      if (k < nloc) { \
+        idx e = find(cdc, d0, d1, k); \
+        if (e < d1 && cdc[e] == k) put(&cdv[e], y); \
+      } else { \
+        idx e = find_mapped(coc, kept, o0, o1, k); \
+        if (e < o1 && kept[coc[e]] == k) put(&cov[e], y); \
+      } }; \
+    for (idx p = adp[i] + w; p < adp[i + 1]; p += nw) { \
+      T x = adv[p]; idx col = adc[p]; \
+      for (idx q = bdp[col] + lane; q < bdp[col + 1]; q += 32) add(bdc[q], x * bdv[q]); \
+      for (idx q = bop[col] + lane; q < bop[col + 1]; q += 32) add(boffd[boc[q]], x * bov[q]); \
+      __syncwarp(); \
     } \
+    for (idx p = aop[i] + w; p < aop[i + 1]; p += nw) { \
+      T x = aov[p]; idx col = aoc[p]; \
+      for (idx q = rp[col] + lane; q < rp[col + 1]; q += 32) add(rc[q], x * rv[q]); \
+      __syncwarp(); \
+    } \
+    sync(); \
   } }
 PRODUCT(s, float)
 PRODUCT(d, double)
@@ -1603,6 +1621,8 @@ impl<T: Scalar> DeviceProduct<T> {
             .map_or(da, |g| g.as_ref().expect("made by current"));
         let dc = gc.as_mut().expect("made by current");
         let rows = dc.diag.nrows;
+        // Rows of many entries of A (P^T on coarse levels) take a block each.
+        let per_block = rows > 0 && da.diag.nnz + da.offd.nnz >= 64 * rows;
         // SAFETY: product_S reads the rows of A's blocks below nrows, the rows of B's blocks
         // and of the remote rows they name, and the maps at the columns stored there, all
         // within the arrays uploaded from the host product's pattern; it writes C's values in
@@ -1613,7 +1633,7 @@ impl<T: Scalar> DeviceProduct<T> {
                 MODULE,
                 source(),
                 &format!("product_{s}"),
-                32 * rows,
+                if per_block { 256 * rows } else { 32 * rows },
                 &[
                     KernelArg::U64(rows as u64),
                     KernelArg::U64(self.nloc as u64),
@@ -1640,6 +1660,7 @@ impl<T: Scalar> DeviceProduct<T> {
                     KernelArg::U64(dc.offd.rowptr.ptr()),
                     KernelArg::U64(dc.offd.cols.ptr()),
                     KernelArg::U64(dc.offd.values.ptr()),
+                    KernelArg::U64(u64::from(per_block)),
                 ],
             )
         }

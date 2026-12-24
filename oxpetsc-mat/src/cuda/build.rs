@@ -1,7 +1,7 @@
 //! Matrices formed in CUDA memory: assembly from rows with global columns, the patterns of
 //! products, transposed diagonal blocks, and rows gathered for other processes.
 
-use super::{Aligned, DevCsr, DeviceCopy, Parts, SpMat, c_index, check, data_type, kernels_for};
+use super::{DevCsr, DeviceCopy, Parts, c_index, check, data_type, kernels_for};
 use crate::csr_mat::Shape;
 use cudarc::cusparse::sys;
 use oxpetsc_core::cuda::Cuda;
@@ -19,37 +19,185 @@ extern "C" __global__ void concat_ptr(u64 nl, u64 nr, const idx* dp, const idx* 
   LOOP(i, nl + nr + 1) out[i] = i <= nl ? dp[i] + op[i] : dp[nl] + op[nl] + rp[i - nl];
 }
 
-// Each row: the diagonal block's entries, then the off-diagonal block's with columns mapped by
-// map (or shifted by shift without one); then the rows rp, rc, rv. One thread per row.
-#define CONCAT(S, T) \
-extern "C" __global__ void concat_##S(u64 nl, u64 nr, const idx* dp, const idx* dc, const T* dv, \
-    const idx* op, const idx* oc, const T* ov, const idx* map, idx shift, const idx* rp, \
-    const idx* rc, const T* rv, const idx* out_ptr, idx* out_c, T* out_v) { \
-  LOOP(i, nl + nr) { \
-    idx q = out_ptr[i]; \
-    if (i < nl) { \
-      for (idx p = dp[i]; p < dp[i + 1]; p++, q++) { out_c[q] = dc[p]; out_v[q] = dv[p]; } \
-      for (idx p = op[i]; p < op[i + 1]; p++, q++) { \
-        out_c[q] = map ? map[oc[p]] : oc[p] + shift; out_v[q] = ov[p]; } \
-    } else { \
-      for (idx p = rp[i - nl]; p < rp[i - nl + 1]; p++, q++) { out_c[q] = rc[p]; out_v[q] = rv[p]; } \
-    } \
-  } }
-CONCAT(s, float)
-CONCAT(d, double)
-CONCAT(c, cx<float>)
-CONCAT(z, cx<double>)
-
-// Sorts each row's columns by insertion, quick on the nearly sorted rows of products.
-extern "C" __global__ void sort_rows(u64 n, const idx* p, idx* c) {
-  LOOP(i, n) {
-    for (idx a = p[i] + 1; a < p[i + 1]; a++) {
-      idx v = c[a], b = a;
-      while (b > p[i] && c[b - 1] > v) { c[b] = c[b - 1]; b--; }
-      c[b] = v;
+// Each row's columns: the diagonal block's, then the off-diagonal block's mapped by map (or
+// shifted by shift without one); then the rows rp, rc. One warp per row.
+extern "C" __global__ void concat(u64 nl, u64 nr, const idx* dp, const idx* dc, const idx* op,
+    const idx* oc, const idx* map, idx shift, const idx* rp, const idx* rc, const idx* out_ptr,
+    idx* out_c) {
+  idx lane = threadIdx.x % 32;
+  u64 warps = (u64)gridDim.x * blockDim.x / 32;
+  for (u64 i = (blockIdx.x * (u64)blockDim.x + threadIdx.x) / 32; i < nl + nr; i += warps) {
+    idx q = out_ptr[i];
+    if (i < nl) {
+      idx nd = dp[i + 1] - dp[i];
+      for (idx e = lane; e < nd; e += 32) out_c[q + e] = dc[dp[i] + e];
+      q += nd;
+      for (idx e = lane; e < op[i + 1] - op[i]; e += 32) {
+        idx c = oc[op[i] + e]; out_c[q + e] = map ? map[c] : c + shift; }
+    } else {
+      idx r0 = rp[i - nl];
+      for (idx e = lane; e < rp[i - nl + 1] - r0; e += 32) out_c[q + e] = rc[r0 + e];
     }
-  }
+  } }
+
+
+// The pattern of C = A B, columns unsorted: each warp hashes the columns of B's rows that its
+// row of A names, in shared memory; rows reaching HLIMIT columns are left to sym_global.
+// Without out, counts each row's columns in n; with it, writes them from p[i].
+#define HSLOTS (4096 / (int)sizeof(idx))
+#define HLIMIT (3 * HSLOTS / 4)
+#define EMPTY ((idx)-1)
+#define EMPTY_MAX ((idx)(~(unsigned long long)0 >> (65 - 8 * sizeof(idx))))
+__device__ __forceinline__ idx cas(idx* a, idx e, idx v) {
+  if (sizeof(idx) == 4) return (idx)atomicCAS((int*)a, (int)e, (int)v);
+  return (idx)atomicCAS((unsigned long long*)a, (unsigned long long)e, (unsigned long long)v);
 }
+// Inserts k in the table t of mask + 1 slots, counting new keys in *n.
+__device__ __forceinline__ void insert(idx* t, u64 mask, idx k, unsigned* n) {
+  for (u64 h = ((u64)k * 2654435761ULL) & mask;; h = (h + 1) & mask) {
+    idx old = cas(&t[h], EMPTY, k);
+    if (old == EMPTY) { atomicAdd(n, 1u); return; }
+    if (old == k) return;
+  } }
+// Writes the keys of t (slots a multiple of 32) at out, by one warp.
+__device__ __forceinline__ void compact(const idx* t, u64 slots, idx* out) {
+  unsigned lane = threadIdx.x % 32, off = 0;
+  for (u64 j = lane; j < slots; j += 32) {
+    idx k = t[j];
+    unsigned b = __ballot_sync(0xffffffffu, k != EMPTY);
+    if (k != EMPTY) out[off + __popc(b & ((1u << lane) - 1))] = k;
+    off += __popc(b);
+  } }
+// counts[0] is the number of rows put in over, counts[1] their most multiplications.
+extern "C" __global__ void sym_shared(u64 m, const idx* ap, const idx* ac, const idx* bp,
+    const idx* bc, const idx* p, idx* out, idx* n, idx* over, u64* counts) {
+  __shared__ idx tab[NT / 32][HSLOTS];
+  __shared__ unsigned cnt[NT / 32];
+  unsigned w = threadIdx.x / 32, lane = threadIdx.x % 32;
+  idx* t = tab[w];
+  u64 warps = (u64)gridDim.x * blockDim.x / 32;
+  for (u64 i = (blockIdx.x * (u64)blockDim.x + threadIdx.x) / 32; i < m; i += warps) {
+    for (int j = lane; j < HSLOTS; j += 32) t[j] = EMPTY;
+    if (lane == 0) cnt[w] = 0;
+    __syncwarp();
+    bool full = false;
+    for (idx a = ap[i]; a < ap[i + 1] && !full; a++) {
+      idx c = ac[a];
+      for (idx q = bp[c] + lane; q < bp[c + 1]; q += 32) {
+        if (*(volatile unsigned*)&cnt[w] >= HLIMIT) break;
+        insert(t, HSLOTS - 1, bc[q], &cnt[w]);
+      }
+      __syncwarp();
+      full = cnt[w] >= HLIMIT;
+    }
+    if (out) {
+      if (!full) compact(t, HSLOTS, out + p[i]);
+    } else if (full) {
+      u64 f = 0;
+      for (idx a = ap[i] + lane; a < ap[i + 1]; a += 32) f += bp[ac[a] + 1] - bp[ac[a]];
+      for (int s = 16; s > 0; s >>= 1) f += __shfl_down_sync(0xffffffffu, f, s);
+      if (lane == 0) {
+        over[atomicAdd(&counts[0], 1ULL)] = (idx)i; atomicMax(&counts[1], f); n[i] = 0; }
+    } else if (lane == 0) n[i] = (idx)cnt[w];
+    __syncwarp();
+  } }
+// As sym_shared for the nover rows in over, a block per row: with a table of BSLOTS in shared
+// memory, leaving rows of BLIMIT columns to next, or without limit in slabs, size slots a block.
+#define BSLOTS (32768 / (int)sizeof(idx))
+#define BLIMIT (3 * BSLOTS / 4)
+extern "C" __global__ void sym_block(u64 nover, const idx* over, const idx* ap, const idx* ac,
+    const idx* bp, const idx* bc, const idx* p, idx* out, idx* n, idx* next, u64* counts,
+    idx* slabs, u64 size) {
+  __shared__ idx tab[BSLOTS];
+  __shared__ unsigned cnt, off;
+  __shared__ u64 red[NT / 32];
+  bool sh = !slabs;
+  idx* t = sh ? tab : slabs + blockIdx.x * size;
+  u64 slots = sh ? BSLOTS : size;
+  unsigned limit = sh ? BLIMIT : 0xffffffffu, w = threadIdx.x / 32, lane = threadIdx.x % 32;
+  for (u64 r = blockIdx.x; r < nover; r += gridDim.x) {
+    idx i = over[r];
+    for (u64 j = threadIdx.x; j < slots; j += blockDim.x) t[j] = EMPTY;
+    if (threadIdx.x == 0) { cnt = 0; off = 0; }
+    __syncthreads();
+    for (idx a = ap[i] + w; a < ap[i + 1]; a += NT / 32) {
+      if (*(volatile unsigned*)&cnt >= limit) break;
+      idx c = ac[a];
+      for (idx q = bp[c] + lane; q < bp[c + 1]; q += 32) {
+        if (*(volatile unsigned*)&cnt >= limit) break;
+        insert(t, slots - 1, bc[q], &cnt);
+      }
+    }
+    __syncthreads();
+    bool full = cnt >= limit;
+    if (out) {
+      // Columns in any order: sort_rows follows.
+      if (!full)
+        for (u64 j0 = 0; j0 < slots; j0 += blockDim.x) {
+          u64 j = j0 + threadIdx.x;
+          idx k = j < slots ? t[j] : EMPTY;
+          unsigned b = __ballot_sync(0xffffffffu, k != EMPTY), base = 0;
+          if (lane == 0 && b) base = atomicAdd(&off, __popc(b));
+          base = __shfl_sync(0xffffffffu, base, 0);
+          if (k != EMPTY) out[p[i] + base + __popc(b & ((1u << lane) - 1))] = k;
+        }
+    } else if (full) {
+      u64 f = 0;
+      for (idx a = ap[i] + threadIdx.x; a < ap[i + 1]; a += blockDim.x) f += bp[ac[a] + 1] - bp[ac[a]];
+      for (int s = 16; s > 0; s >>= 1) f += __shfl_down_sync(0xffffffffu, f, s);
+      if (lane == 0) red[w] = f;
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        for (int k = 1; k < NT / 32; k++) f += red[k];
+        next[atomicAdd(&counts[0], 1ULL)] = i; atomicMax(&counts[1], f); n[i] = 0; }
+    } else if (threadIdx.x == 0) n[i] = (idx)cnt;
+    __syncthreads();
+  } }
+
+// Sorts each row's columns, one warp per row: a bitonic sort in shared memory, or a shell sort
+// by one lane for rows longer than HSLOTS.
+extern "C" __global__ void sort_rows(u64 n, const idx* p, idx* c) {
+  __shared__ idx buf[NT / 32][HSLOTS];
+  unsigned w = threadIdx.x / 32, lane = threadIdx.x % 32;
+  idx* s = buf[w];
+  u64 warps = (u64)gridDim.x * blockDim.x / 32;
+  for (u64 i = (blockIdx.x * (u64)blockDim.x + threadIdx.x) / 32; i < n; i += warps) {
+    idx* r = c + p[i];
+    idx len = p[i + 1] - p[i];
+    if (len <= 1) continue;
+    if (len > HSLOTS) {
+      if (lane == 0) {
+        idx gap = 1;
+        while (gap < len / 3) gap = 3 * gap + 1;
+        for (; gap > 0; gap /= 3)
+          for (idx a = gap; a < len; a++) {
+            idx v = r[a], b = a;
+            for (; b >= gap && r[b - gap] > v; b -= gap) r[b] = r[b - gap];
+            r[b] = v;
+          }
+      }
+      __syncwarp();
+      continue;
+    }
+    idx l = 32;
+    while (l < len) l *= 2;
+    for (idx j = lane; j < l; j += 32) s[j] = j < len ? r[j] : EMPTY_MAX;
+    __syncwarp();
+    for (idx k = 2; k <= l; k *= 2)
+      for (idx h = k / 2; h > 0; h /= 2) {
+        for (idx j = lane; j < l; j += 32) {
+          idx x = j ^ h;
+          if (x > j) {
+            bool up = (j & k) == 0;
+            idx u = s[j], v = s[x];
+            if ((u > v) == up) { s[j] = v; s[x] = u; }
+          }
+        }
+        __syncwarp();
+      }
+    for (idx j = lane; j < len; j += 32) r[j] = s[j];
+    __syncwarp();
+  } }
 
 // Global columns of the product's columns: owned ones below nloc, then the ghosts.
 extern "C" __global__ void to_global(u64 nnz, const idx* c, u64 nloc, gidx cstart,
@@ -334,199 +482,118 @@ pub(crate) fn assemble_rows<T: Scalar>(
     Ok((DeviceCopy::from_blocks(cuda, diag, offd)?, shape, garray))
 }
 
-/// A block's rows in a cuSPARSE descriptor.
-fn descriptor<T: Scalar>(a: &DevCsr<T>) -> Result<SpMat> {
-    let mut d = std::ptr::null_mut();
-    let index = if size_of::<LocalIndex>() == 4 {
-        sys::cusparseIndexType_t::CUSPARSE_INDEX_32I
-    } else {
-        sys::cusparseIndexType_t::CUSPARSE_INDEX_64I
-    };
-    // SAFETY: the arrays hold nrows + 1 offsets and nnz columns and values of the given types,
-    // and outlive the descriptor's uses.
-    check(unsafe {
-        sys::cusparseCreateCsr(
-            &mut d,
-            a.nrows as i64,
-            a.ncols as i64,
-            a.nnz as i64,
-            a.rowptr.ptr() as *mut c_void,
-            a.cols.ptr() as *mut c_void,
-            a.values.ptr() as *mut c_void,
-            index,
-            index,
-            sys::cusparseIndexBase_t::CUSPARSE_INDEX_BASE_ZERO,
-            data_type::<T>(),
-        )
-    })?;
-    Ok(SpMat(d))
-}
-
-/// A cuSPARSE SpGEMM descriptor.
-struct SpGemm(sys::cusparseSpGEMMDescr_t);
-
-impl Drop for SpGemm {
-    fn drop(&mut self) {
-        // SAFETY: the descriptor is live and dropped once.
-        unsafe { sys::cusparseSpGEMM_destroyDescr(self.0) };
-    }
-}
-
-/// `C = A B` by cuSPARSE, columns sorted in each row; its values are cuSPARSE's.
+/// The pattern of `C = A B` in CUDA memory, columns sorted in each row: each row
+/// hashed in shared memory, or in global memory if it has many columns. cuSPARSE's SpGEMM is
+/// slower, and its buffers grow with the multiplications (38 GB for A P on P2 elasticity).
 #[track_caller]
-fn spgemm<T: Scalar>(cuda: &Arc<Cuda>, a: &DevCsr<T>, b: &DevCsr<T>) -> Result<DevCsr<T>> {
+fn spgemm(cuda: &Arc<Cuda>, a: &Pattern, b: &Pattern) -> Result<Pattern> {
     let m = a.nrows;
-    if a.nnz == 0 || b.nnz == 0 {
-        return Ok(DevCsr::from_device(
-            m,
-            b.ncols,
-            DeviceArray::zeros(cuda, m + 1)?,
-            DeviceArray::zeros(cuda, 0)?,
-            DeviceArray::zeros(cuda, 0)?,
-        ));
+    let n = DeviceArray::<LocalIndex>::zeros(cuda, m)?;
+    let over = DeviceArray::<LocalIndex>::zeros(cuda, m)?;
+    // Rows left by the warps, then by the blocks: their number and most multiplications.
+    let counts = DeviceArray::<u64>::zeros(cuda, 4)?;
+    let rows = [ptr(&a.rowptr), ptr(&a.cols), ptr(&b.rowptr), ptr(&b.cols)];
+    let fill_args = |fill: Option<(&DeviceArray<LocalIndex>, &DeviceArray<LocalIndex>)>| {
+        let (p, out) = fill.map_or((0, 0), |(p, c)| (p.ptr(), c.ptr()));
+        [KernelArg::U64(p), KernelArg::U64(out), ptr(&n)]
+    };
+    // A warp a row of A, in shared memory; with fill, writes the columns at its offsets.
+    let warps = |fill| -> Result<()> {
+        let mut args = vec![int(m)];
+        args.extend(rows);
+        args.extend(fill_args(fill));
+        args.extend([ptr(&over), ptr(&counts)]);
+        // SAFETY: sym_shared reads A's m rows and B's rows at their columns, and writes n, over,
+        // and counts, or each row's columns from p[i], which n's offsets bound.
+        unsafe { run(cuda, "sym_shared", 32 * m, &args) }
+    };
+    // A block a row of the nlist in list, in shared memory, leaving rows to next; or in slabs
+    // of size slots a block.
+    let blocks = |fill,
+                  list: &DeviceArray<LocalIndex>,
+                  nlist: usize,
+                  next: &DeviceArray<LocalIndex>,
+                  slabs: Option<(&DeviceArray<LocalIndex>, usize)>|
+     -> Result<()> {
+        let (s, size, nb) = slabs.map_or((0, 0, nlist.min(65535)), |(s, size)| {
+            (s.ptr(), size, s.len() / size)
+        });
+        let mut args = vec![int(nlist), ptr(list)];
+        args.extend(rows);
+        args.extend(fill_args(fill));
+        args.extend([
+            ptr(next),
+            KernelArg::U64(counts.ptr() + 16),
+            KernelArg::U64(s),
+            int(size),
+        ]);
+        // SAFETY: as sym_shared, for the rows in list; each of the nb blocks has its own slab.
+        unsafe { run(cuda, "sym_block", 256 * nb, &args) }
+    };
+    let mut c = [0u64; 4];
+    warps(None)?;
+    counts.copy_to_host(&mut c)?;
+    let nover = c[0] as usize;
+    let next = DeviceArray::<LocalIndex>::zeros(cuda, nover)?;
+    if nover > 0 {
+        blocks(None, &over, nover, &next, None)?;
+        counts.copy_to_host(&mut c)?;
     }
-    let c = cuda.with_cusparse(|h| {
-        let ty = data_type::<T>();
-        let (ma, mb) = (descriptor(a)?, descriptor(b)?);
-        let empty = DevCsr::<T>::from_device(
-            m,
-            b.ncols,
-            DeviceArray::zeros(cuda, m + 1)?,
-            DeviceArray::zeros(cuda, 0)?,
-            DeviceArray::zeros(cuda, 0)?,
-        );
-        let mc = descriptor(&empty)?;
-        let mut d = std::ptr::null_mut();
-        // SAFETY: creates a descriptor.
-        check(unsafe { sys::cusparseSpGEMM_createDescr(&mut d) })?;
-        let desc = SpGemm(d);
-        let (alpha, beta) = (Aligned(T::one()), Aligned(T::zero()));
-        let (alpha, beta) = (
-            &alpha.0 as *const T as *const c_void,
-            &beta.0 as *const T as *const c_void,
-        );
-        let op = sys::cusparseOperation_t::CUSPARSE_OPERATION_NON_TRANSPOSE;
-        let alg = sys::cusparseSpGEMMAlg_t::CUSPARSE_SPGEMM_DEFAULT;
-        let mut size = 0;
-        // SAFETY: (this and the calls below) the handle and descriptors are live, the scalars
-        // are host values of type T, and each buffer has the size cuSPARSE asked for.
-        check(unsafe {
-            sys::cusparseSpGEMM_workEstimation(
-                h,
-                op,
-                op,
-                alpha,
-                ma.0,
-                mb.0,
-                beta,
-                mc.0,
-                ty,
-                alg,
-                desc.0,
-                &mut size,
-                std::ptr::null_mut(),
-            )
-        })?;
-        let work = DeviceArray::<u64>::zeros(cuda, size.div_ceil(8).max(1))?;
-        // SAFETY: as above.
-        check(unsafe {
-            sys::cusparseSpGEMM_workEstimation(
-                h,
-                op,
-                op,
-                alpha,
-                ma.0,
-                mb.0,
-                beta,
-                mc.0,
-                ty,
-                alg,
-                desc.0,
-                &mut size,
-                work.ptr() as *mut c_void,
-            )
-        })?;
-        let mut size2 = 0;
-        // SAFETY: as above.
-        check(unsafe {
-            sys::cusparseSpGEMM_compute(
-                h,
-                op,
-                op,
-                alpha,
-                ma.0,
-                mb.0,
-                beta,
-                mc.0,
-                ty,
-                alg,
-                desc.0,
-                &mut size2,
-                std::ptr::null_mut(),
-            )
-        })?;
-        let work2 = DeviceArray::<u64>::zeros(cuda, size2.div_ceil(8).max(1))?;
-        // SAFETY: as above.
-        check(unsafe {
-            sys::cusparseSpGEMM_compute(
-                h,
-                op,
-                op,
-                alpha,
-                ma.0,
-                mb.0,
-                beta,
-                mc.0,
-                ty,
-                alg,
-                desc.0,
-                &mut size2,
-                work2.ptr() as *mut c_void,
-            )
-        })?;
-        let (mut rows, mut cols, mut nnz) = (0i64, 0i64, 0i64);
-        // SAFETY: as above.
-        check(unsafe { sys::cusparseSpMatGetSize(mc.0, &mut rows, &mut cols, &mut nnz) })?;
+    let nnext = c[2] as usize;
+    // Tables at most half full, for as many blocks as a quarter of the free memory holds.
+    let slabs = if nnext > 0 {
+        let size = (2 * (c[3] as usize).min(b.ncols))
+            .next_power_of_two()
+            .max(32);
+        let fit = cuda.free_memory()? / 4 / (size * size_of::<LocalIndex>());
         ensure!(
-            nnz <= LocalIndex::MAX as i64,
-            OutOfRange,
-            "{nnz} entries of a product exceed the local index limit of device matrices"
+            fit > 0,
+            Device,
+            "a sparse product's rows do not fit in CUDA memory"
         );
-        let nnz = nnz as usize;
-        let rowptr = DeviceArray::<LocalIndex>::zeros(cuda, m + 1)?;
-        let (cc, cv) = (
-            DeviceArray::<LocalIndex>::zeros(cuda, nnz)?,
-            DeviceArray::<T>::zeros(cuda, nnz)?,
-        );
-        // SAFETY: as above.
-        check(unsafe {
-            sys::cusparseCsrSetPointers(
-                mc.0,
-                rowptr.ptr() as *mut c_void,
-                cc.ptr() as *mut c_void,
-                cv.ptr() as *mut c_void,
-            )
-        })?;
-        // SAFETY: as above.
-        check(unsafe {
-            sys::cusparseSpGEMM_copy(h, op, op, alpha, ma.0, mb.0, beta, mc.0, ty, alg, desc.0)
-        })?;
-        Ok(DevCsr::from_device(m, b.ncols, rowptr, cc, cv))
-    })?;
+        let slabs = DeviceArray::<LocalIndex>::zeros(cuda, nnext.min(fit).min(65535) * size)?;
+        blocks(None, &next, nnext, &next, Some((&slabs, size)))?;
+        Some((slabs, size))
+    } else {
+        None
+    };
+    let (rowptr, nnz) = scan(cuda, &n)?;
+    let cols = DeviceArray::<LocalIndex>::zeros(cuda, nnz)?;
+    let fill = Some((&rowptr, &cols));
+    warps(fill)?;
+    if nover > 0 {
+        blocks(fill, &over, nover, &next, None)?;
+    }
+    if let Some((slabs, size)) = &slabs {
+        blocks(fill, &next, nnext, &next, Some((slabs, *size)))?;
+    }
     // SAFETY: sort_rows reads the m + 1 offsets and sorts the columns of each row in place.
     unsafe {
         run(
             cuda,
             "sort_rows",
-            m,
-            &[int(m), ptr(&c.rowptr), ptr(&c.cols)],
+            32 * m,
+            &[int(m), ptr(&rowptr), ptr(&cols)],
         )?
     };
-    Ok(c)
+    Ok(Pattern {
+        nrows: m,
+        ncols: b.ncols,
+        rowptr,
+        cols,
+    })
 }
 
-/// The rows of a matrix's two blocks side by side, the off-diagonal block's columns mapped by
-/// `map` or shifted by `shift`, followed by the rows `extra` (offsets, columns, values).
+/// The pattern of a matrix in CUDA memory: offsets and columns.
+struct Pattern {
+    nrows: usize,
+    ncols: usize,
+    rowptr: DeviceArray<LocalIndex>,
+    cols: DeviceArray<LocalIndex>,
+}
+
+/// The columns of a matrix's two blocks side by side, the off-diagonal block's mapped by `map`
+/// or shifted by `shift`, followed by the rows `extra` (offsets, columns).
 #[track_caller]
 fn concat<T: Scalar>(
     cuda: &Arc<Cuda>,
@@ -534,20 +601,15 @@ fn concat<T: Scalar>(
     o: &DevCsr<T>,
     map: Option<&DeviceArray<LocalIndex>>,
     shift: usize,
-    extra: Option<(
-        &DeviceArray<LocalIndex>,
-        &DeviceArray<LocalIndex>,
-        &DeviceArray<T>,
-    )>,
+    extra: Option<(&DeviceArray<LocalIndex>, &DeviceArray<LocalIndex>)>,
     ncols: usize,
-) -> Result<DevCsr<T>> {
-    let s = kernels_for::<T>()?;
+) -> Result<Pattern> {
     let nl = d.nrows;
     let nr = extra.map_or(0, |e| e.0.len() - 1);
     let none = DeviceArray::<LocalIndex>::zeros(cuda, 1)?;
-    let (rp, rc, rv) = match extra {
-        Some((p, c, v)) => (p.ptr(), c.ptr(), v.ptr()),
-        None => (none.ptr(), 0, 0),
+    let (rp, rc) = match extra {
+        Some((p, c)) => (p.ptr(), c.ptr()),
+        None => (none.ptr(), 0),
     };
     let rnnz = extra.map_or(0, |e| e.1.len());
     let nnz = d.nnz + o.nnz + rnnz;
@@ -556,13 +618,11 @@ fn concat<T: Scalar>(
         OutOfRange,
         "{nnz} entries exceed the local index limit of device matrices"
     );
-    let out_ptr = DeviceArray::<LocalIndex>::zeros(cuda, nl + nr + 1)?;
-    let (cols, values) = (
-        DeviceArray::<LocalIndex>::zeros(cuda, nnz)?,
-        DeviceArray::<T>::zeros(cuda, nnz)?,
-    );
+    let rowptr = DeviceArray::<LocalIndex>::zeros(cuda, nl + nr + 1)?;
+    let cols = DeviceArray::<LocalIndex>::zeros(cuda, nnz)?;
     // SAFETY: concat_ptr reads the blocks' nl + 1 offsets and the extra rows' nr + 1, and writes
-    // out_ptr[0..=nl + nr].
+    // rowptr[0..=nl + nr]; concat reads the rows' columns and the map at the off-diagonal
+    // columns, and writes each row at its offset.
     unsafe {
         run(
             cuda,
@@ -574,38 +634,35 @@ fn concat<T: Scalar>(
                 ptr(&d.rowptr),
                 ptr(&o.rowptr),
                 KernelArg::U64(rp),
-                ptr(&out_ptr),
+                ptr(&rowptr),
             ],
-        )?
-    };
-    // SAFETY: concat_S reads the rows of the blocks and the extra rows, and the map at the
-    // off-diagonal columns, and writes each row at its offset in out_ptr.
-    unsafe {
+        )?;
         run(
             cuda,
-            &format!("concat_{s}"),
-            nl + nr,
+            "concat",
+            32 * (nl + nr),
             &[
                 int(nl),
                 int(nr),
                 ptr(&d.rowptr),
                 ptr(&d.cols),
-                ptr(&d.values),
                 ptr(&o.rowptr),
                 ptr(&o.cols),
-                ptr(&o.values),
                 KernelArg::U64(map.map_or(0, DeviceArray::ptr)),
                 KernelArg::U64(shift as u64),
                 KernelArg::U64(rp),
                 KernelArg::U64(rc),
-                KernelArg::U64(rv),
-                ptr(&out_ptr),
+                ptr(&rowptr),
                 ptr(&cols),
-                ptr(&values),
             ],
-        )?
-    };
-    Ok(DevCsr::from_device(nl + nr, ncols, out_ptr, cols, values))
+        )?;
+    }
+    Ok(Pattern {
+        nrows: nl + nr,
+        ncols,
+        rowptr,
+        cols,
+    })
 }
 
 /// What forming a product's pattern in CUDA memory reads besides the factors: B's rows from
@@ -625,7 +682,7 @@ pub(crate) struct ProductInputs<'a, T> {
 }
 
 /// The rows of `C = A B` in CUDA memory with global columns, and the multiplications that
-/// computing its values takes. The values are cuSPARSE's, for the caller to recompute.
+/// computing its values takes. The values are zero, for the caller to compute.
 #[track_caller]
 pub(crate) fn product_rows<T: Scalar>(
     cuda: &Arc<Cuda>,
@@ -643,7 +700,7 @@ pub(crate) fn product_rows<T: Scalar>(
             &m.offd,
             Some(inputs.offd_index),
             0,
-            Some(inputs.remote),
+            Some((inputs.remote.0, inputs.remote.1)),
             columns,
         )?
     };
@@ -671,7 +728,8 @@ pub(crate) fn product_rows<T: Scalar>(
     let mut f = [0];
     flops.copy_to_host(&mut f)?;
     let c = spgemm(cuda, &acat, &bext)?;
-    let global = DeviceArray::<GlobalIndex>::zeros(cuda, c.nnz)?;
+    let nnz = c.cols.len();
+    let global = DeviceArray::<GlobalIndex>::zeros(cuda, nnz)?;
     let ghosts = DeviceArray::from_host(cuda, inputs.ghosts)?;
     // SAFETY: to_global reads the nnz columns, which are below nloc plus the ghosts, and writes
     // global[0..nnz].
@@ -679,9 +737,9 @@ pub(crate) fn product_rows<T: Scalar>(
         run(
             cuda,
             "to_global",
-            c.nnz,
+            nnz,
             &[
-                int(c.nnz),
+                int(nnz),
                 ptr(&c.cols),
                 int(inputs.nloc),
                 KernelArg::U64(inputs.cstart as u64),
@@ -690,8 +748,9 @@ pub(crate) fn product_rows<T: Scalar>(
             ],
         )?
     };
-    // SAFETY: the offsets and sorted, distinct columns of cuSPARSE's product.
-    let rows = unsafe { DeviceRows::compressed(c.rowptr, global, c.values)? };
+    let values = DeviceArray::<T>::zeros(cuda, nnz)?;
+    // SAFETY: the offsets and sorted, distinct columns of the product.
+    let rows = unsafe { DeviceRows::compressed(c.rowptr, global, values)? };
     Ok((rows, f[0]))
 }
 
