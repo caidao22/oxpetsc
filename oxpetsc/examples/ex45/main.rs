@@ -17,83 +17,27 @@
 //!   ex45 -dm_plex_filename square.msh -explicit -ts_type euler -ts_time_step 1e-3 -ts_monitor_error
 
 use oxpetsc::{
-    Env, ExactFinalTime, FeOde, FeTerms, FeTimeModel, Mesh, NormType, Params, QuadPoint, Result,
-    Scalar, SpaceBuilder, Ts, Vector, bail, cfmt,
+    Env, ExactFinalTime, FeOde, Mesh, NormType, Result, SpaceBuilder, Ts, Vector, bail, cfmt,
 };
 use std::f64::consts::PI;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Solution {
-    QuadraticLinear,
-    QuadraticTrig,
-    TrigLinear,
-    TrigTrig,
-}
+mod heat;
+use heat::{Heat, Solution};
 
-struct Heat {
-    sol: Solution,
-}
-
-impl Heat {
-    /// The exact solution at time `t` and position `x`.
-    fn exact<S: Scalar>(&self, t: S, x: &[S]) -> S {
-        let d = S::from_f64(x.len() as f64);
-        let pi = S::from_f64(PI);
-        let quad = x.iter().fold(S::zero(), |a, &xi| a + xi * xi);
-        let trig = x.iter().fold(S::zero(), |a, &xi| a + (pi * xi).cos());
-        match self.sol {
-            Solution::QuadraticLinear => d * t + quad,
-            Solution::QuadraticTrig => d * t.cos() + quad,
-            Solution::TrigLinear => d * pi * pi * t + trig,
-            Solution::TrigTrig => pi * pi * t.cos() + trig,
-        }
-    }
-
-    /// The exact solution's time derivative.
-    fn exact_t(&self, t: f64, d: usize) -> f64 {
-        let d = d as f64;
-        match self.sol {
-            Solution::QuadraticLinear => d,
-            Solution::QuadraticTrig => -d * t.sin(),
-            Solution::TrigLinear => d * PI * PI,
-            Solution::TrigTrig => -PI * PI * t.sin(),
-        }
-    }
-
-    fn solution(&self, t: f64) -> impl Fn(&[f64]) -> Vec<f64> + '_ {
-        move |x| vec![self.exact(t, x)]
+/// The exact solution's time derivative in `d` dimensions.
+fn exact_t(model: &Heat, t: f64, d: usize) -> f64 {
+    let d = d as f64;
+    match model.sol {
+        Solution::QuadraticLinear => d,
+        Solution::QuadraticTrig => -d * t.sin(),
+        Solution::TrigLinear => d * PI * PI,
+        Solution::TrigTrig => -PI * PI * t.sin(),
     }
 }
 
-impl<const D: usize> FeTimeModel<1, D> for Heat {
-    fn eval<S: Scalar>(
-        &self,
-        t: f64,
-        p: &QuadPoint<S, 1, D>,
-        _: &Params<S>,
-        eq: &mut FeTerms<S, 1, D>,
-    ) {
-        let d = D as f64;
-        let pi2 = S::from_f64(PI * PI);
-        let cos =
-            p.x.iter()
-                .fold(S::zero(), |a, &xi| a + (S::from_f64(PI) * xi).cos());
-        eq.stiff.f0[0] = match self.sol {
-            Solution::QuadraticLinear => S::from_f64(-d),
-            Solution::QuadraticTrig => S::from_f64(-d * (t.sin() + 2.0)),
-            Solution::TrigLinear => pi2 * (S::from_f64(d) - cos),
-            Solution::TrigTrig => pi2 * (cos - S::from_f64(t.sin())),
-        };
-        eq.stiff.f1[0] = p.grad[0].map(|g| -g);
-    }
-
-    fn dirichlet<S: Scalar>(&self, _: &str, t: S, x: &[S; D], _: &Params<S>) -> [S; 1] {
-        [self.exact(t, x)]
-    }
-
-    fn flops(&self) -> f64 {
-        4.0 * D as f64
-    }
+/// The exact solution at time `t`, for interpolation.
+fn solution(model: &Heat, t: f64) -> impl Fn(&[f64]) -> Vec<f64> + '_ {
+    move |x| vec![model.exact(t, x)]
 }
 
 /// Prints PETSc's -dmts_check lines at time `t`: the error of the interpolant of the exact
@@ -103,10 +47,10 @@ fn check<const D: usize>(ode: &mut FeOde<f64, Heat, 1, D>, t: f64, dt: f64) -> R
     let (space, model) = (ode.space(), ode.model());
     let comm = space.layout().comm().clone();
     let mut u = space.global_vector();
-    space.interpolate(model.solution(t), &mut u)?;
-    let error = ode.l2_error(t, &u, model.solution(t))?;
+    space.interpolate(solution(model, t), &mut u)?;
+    let error = ode.l2_error(t, &u, solution(model, t))?;
     let mut u_t = space.global_vector();
-    space.interpolate(|_| vec![model.exact_t(t, D)], &mut u_t)?;
+    space.interpolate(|_| vec![exact_t(model, t, D)], &mut u_t)?;
     let mut r = space.global_vector();
     ode.implicit_residual(t, &u, &u_t, &mut r)?;
     let rnorm = r.norm(NormType::Two)?;
@@ -179,11 +123,11 @@ fn run<const D: usize>(env: &Env, mesh: &Mesh, degree: usize, model: &Heat) -> R
     if checks {
         check(&mut ode, 0.0, ts.time_step())?;
     }
-    space.interpolate(model.solution(0.0), &mut u)?;
+    space.interpolate(solution(model, 0.0), &mut u)?;
     let rank0 = env.world().rank() == 0;
     let info = ts.solve_monitored(&mut ode, &mut u, |ode, step, t, u| {
         if errors {
-            let e = ode.l2_error(t, u, ode.model().solution(t))?;
+            let e = ode.l2_error(t, u, solution(ode.model(), t))?;
             if rank0 {
                 println!(
                     "Timestep: {step:04} time = {:<8} \t L_2 Error: [{}]",
@@ -202,6 +146,8 @@ fn run<const D: usize>(env: &Env, mesh: &Mesh, degree: usize, model: &Heat) -> R
 
 fn main() -> Result<()> {
     let env = Env::init()?;
+    // The model's GPU code, for -device cuda.
+    oxpetsc::load_device_kernels(oxpetsc::device_kernels!(heat));
     let options = env.options();
     options.section("ex45");
     let file: String = options.read("dm_plex_filename", String::new(), "Gmsh mesh file")?;

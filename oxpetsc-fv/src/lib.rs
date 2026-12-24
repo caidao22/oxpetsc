@@ -110,7 +110,7 @@ mod tests {
         [1.0 + (-r2 / 0.05).exp(), 0.1 * x[1], -0.2 * x[0]]
     }
 
-    fn stage(z: &[f64], shift: f64) -> Stage<'_, f64> {
+    fn stage(z: &Vector<f64>, shift: f64) -> Stage<'_, f64> {
         Stage {
             part: Part::Full,
             shift,
@@ -177,7 +177,8 @@ mod tests {
                 .collect();
             let mut du = u.duplicate();
             du.cpu_mut().unwrap().copy_from_slice(&dir);
-            let z = vec![0.0; n];
+            let mut z = u.duplicate();
+            z.set(0.0);
             let shift = 3.0;
             // Central differences of the stage residual along du.
             let h = 1e-7;

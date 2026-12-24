@@ -59,6 +59,70 @@ pub struct Vector<T: Scalar> {
 #[cfg(feature = "cuda")]
 use crate::cuda::DevVec;
 
+/// Local indices for [`Vector::gather`] and [`Vector::scatter`], copied to the memory space of
+/// the communicator's device.
+#[derive(Debug)]
+pub struct Indices {
+    host: Vec<usize>,
+    // One past the largest index, or 0.
+    bound: usize,
+    space: MemSpace,
+    #[cfg(feature = "cuda")]
+    dev: Option<crate::cuda::DeviceArray<u64>>,
+}
+
+impl Indices {
+    /// The indices `idx` for vectors on `comm`.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if the copy to CUDA memory fails.
+    #[track_caller]
+    pub fn new(comm: &oxpetsc_core::Comm, idx: Vec<usize>) -> Result<Indices> {
+        let bound = idx.iter().max().map_or(0, |&m| m + 1);
+        #[cfg(feature = "cuda")]
+        let dev = match comm.device().cuda() {
+            Some(c) => {
+                let wide: Vec<u64> = idx.iter().map(|&i| i as u64).collect();
+                Some(crate::cuda::DeviceArray::from_host(c, &wide)?)
+            }
+            None => None,
+        };
+        Ok(Indices {
+            host: idx,
+            bound,
+            space: comm.device().space(),
+            #[cfg(feature = "cuda")]
+            dev,
+        })
+    }
+
+    /// The indices.
+    pub fn as_slice(&self) -> &[usize] {
+        &self.host
+    }
+
+    #[track_caller]
+    fn check<T: Scalar>(&self, n: usize, x: &Vector<T>) -> Result<()> {
+        ensure!(
+            self.host.len() == n && self.bound <= x.local_len() && self.space == x.layout.space(),
+            Incompatible,
+            "{} indices below {} in {:?} memory for {n} entries from {} in {:?} memory",
+            self.host.len(),
+            self.bound,
+            self.space,
+            x.local_len(),
+            x.layout.space()
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn device_ptr(&self) -> u64 {
+        self.dev.as_ref().expect("checked: CUDA memory").ptr()
+    }
+}
+
 /// The device entries of a vector whose layout matched one in CUDA memory.
 #[cfg(feature = "cuda")]
 fn dev<U: Scalar>(v: &Vector<U>) -> &DevVec {
@@ -753,6 +817,46 @@ impl<T: Scalar> Vector<T> {
             self.scale(T::from_real(<T::Real as Scalar>::one() / norm));
         }
         Ok(norm)
+    }
+
+    /// `self[k] = x[idx[k]]`, or with `add` `self[k] += x[idx[k]]`.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if `idx` does not have one index per entry, reaches past `x`, or is in
+    /// another memory space.
+    #[track_caller]
+    pub fn gather(&mut self, x: &Vector<T>, idx: &Indices, add: bool) -> Result<()> {
+        idx.check(self.local_len(), x)?;
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &self.dev {
+            let k = if add { "gadd" } else { "gather" };
+            d.indexed(k, dev(x), idx.device_ptr());
+            return Ok(());
+        }
+        for (v, &i) in self.data.iter_mut().zip(&idx.host) {
+            *v = if add { *v + x.data[i] } else { x.data[i] };
+        }
+        Ok(())
+    }
+
+    /// `y[idx[k]] = self[k]`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vector::gather`], with `y` for `x`.
+    #[track_caller]
+    pub fn scatter(&self, idx: &Indices, y: &mut Vector<T>) -> Result<()> {
+        idx.check(self.local_len(), y)?;
+        #[cfg(feature = "cuda")]
+        if let Some(d) = &self.dev {
+            d.indexed("scatter", dev(y), idx.device_ptr());
+            return Ok(());
+        }
+        for (&v, &i) in self.data.iter().zip(&idx.host) {
+            y.data[i] = v;
+        }
+        Ok(())
     }
 
     /// The sum of all entries. Collective.

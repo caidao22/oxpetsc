@@ -29,6 +29,7 @@ cuda = [
     "oxpetsc-mat/cuda",
     "oxpetsc-ksp/cuda",
     "oxpetsc-dm/cuda",
+    "oxpetsc-fe/cuda",
 ]
 
 [dependencies]

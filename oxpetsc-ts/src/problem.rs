@@ -1,7 +1,7 @@
 //! What the integrators and their adjoints ask of a time-dependent problem (design decision 13).
 
 use crate::model::Part;
-use oxpetsc_core::{RealScalar, Result};
+use oxpetsc_core::{RealScalar, Result, Scalar};
 use oxpetsc_mat::CsrMat;
 use oxpetsc_snes::{Snes, SnesInfo};
 use oxpetsc_vec::{Layout, Vector};
@@ -9,18 +9,18 @@ use std::sync::Arc;
 
 /// The implicit stage `m(x) shift (x - z) - terms(x) = 0` of the selected terms.
 #[derive(Clone, Copy, Debug)]
-pub struct Stage<'v, T> {
+pub struct Stage<'v, T: Scalar> {
     /// The terms treated implicitly.
     pub part: Part,
     /// The coefficient of `x` in the stage's time derivative `shift (x - z)`.
     pub shift: f64,
     /// The stage's known part, in the problem's layout.
-    pub z: &'v [T],
+    pub z: &'v Vector<T>,
 }
 
 /// A function of the state that an integrator evaluates.
 #[derive(Clone, Copy, Debug)]
-pub enum Fun<'v, T> {
+pub enum Fun<'v, T: Scalar> {
     /// The slope `m^{-1} terms(x)` of the selected terms, zero for algebraic components.
     Slope(Part),
     /// The residual of an implicit stage.
@@ -30,11 +30,11 @@ pub enum Fun<'v, T> {
 /// Tangents for second derivatives, in the innermost dual number: of the parameters, and of a
 /// stage's `z`.
 #[derive(Clone, Copy, Debug)]
-pub struct Tangent<'v, T> {
+pub struct Tangent<'v, T: Scalar> {
     /// The tangent of each parameter.
     pub dp: &'v [f64],
     /// The tangent of `z`, for a stage.
-    pub dz: Option<&'v [T]>,
+    pub dz: Option<&'v Vector<T>>,
 }
 
 /// A time-dependent problem `m(u) u' = stiff(t, u, p) + nonstiff(t, u, p)` as [`Ts`](crate::Ts)

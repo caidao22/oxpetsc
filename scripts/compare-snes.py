@@ -52,7 +52,9 @@ EX19 = [
     "-pc_type asm -pc_asm_overlap 2 -sub_pc_type lu",
     "-grashof 1e4 -lidvelocity 10",
     "-grashof 1e4 -lidvelocity 10 -snes_linesearch_order 2",
-    "-grashof 1e5 -lidvelocity 100 -snes_max_it 12",
+    # The weak diagonals make -pc_matching auto permute ILU's rows (80 linear iterations against
+    # C's 106); C has no matching.
+    "-grashof 1e5 -lidvelocity 100 -snes_max_it 12 | -snes_jacobian fd -pc_matching none",
     "-snes_mf",
     "-snes_mf_operator",
     "-snes_mf_operator -mat_mffd_type ds -ksp_type fgmres",

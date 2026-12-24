@@ -207,7 +207,10 @@ impl<T: Scalar> LocalPc<T> for Matched<T> {
     fn setup_device_block(&mut self, pmat: &CsrMat<T>) -> Result<()> {
         // Without a matching, the inner preconditioner reads the block in CUDA memory.
         let pattern = pmat.pattern_ids().0;
-        if self.skips(pattern, true) {
+        let fresh =
+            self.mode == MatchingMode::Auto && !self.slots.iter().any(|s| s.pattern == pattern);
+        if self.skips(pattern, true) || (fresh && !pmat.weak_diagonal(RATIO)?) {
+            // A strong diagonal on a new pattern: the slot without a matching skips it later.
             self.select(pattern);
             self.slots[0].drop_matching();
         } else {

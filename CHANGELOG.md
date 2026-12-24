@@ -273,6 +273,29 @@ Changes that users see. oxpetsc has not had a release yet.
   the CPU's in rounding. `-device_mat_mult cpu_order` keeps the CPU's order of summation, no
   longer its bits.
 
+### Finite elements on GPUs
+
+- With `-device cuda`, `FeResidual` and `FeOde` evaluate residuals, AD products, and AD
+  Jacobians in CUDA memory from the model compiled to PTX: `oxpetsc_build::fe_models` and
+  `fe_time_models` in the build script, `load_device_kernels(device_kernels!(file))` in the
+  program. One launch adds the cells' terms atomically, a lane per value or quadrature point;
+  `-fe_device_assembly colors` (`SpaceBuilder::device_assembly`) runs a launch per color of
+  cells that share no node, so sums repeat from run to run. `FeModel`,
+  `FeTimeModel`, and their point types move to `oxpetsc-kernel` and are re-exported.
+- Mixed spaces (Taylor-Hood) run on the device too.
+- Field split runs in CUDA memory: `Indices` with `Vector::gather` and `Vector::scatter`,
+  `CsrMat::submatrix_map` and `refill_submatrix` (submatrices refilled in place while the
+  pattern stays), `CsrMat::diagonal_scale`, and `Sum` (`X + aY` kept with its pattern) for
+  `selfp`.
+- Device kernels from Rust and the NVRTC kernels that call them are compiled as one PTX
+  module, so their loops are inlined and no longer spill registers.
+- `Cuda::max_shared`. When an element's matrix does not fit in shared memory (Stokes on Q2
+  hexahedra), the GPU Jacobian keeps it in global memory.
+- Sparse products in CUDA memory (Galerkin products, smoothed aggregation) find their pattern
+  by hashing rows in shared memory, no longer by cuSPARSE's SpGEMM, and compute values a
+  block per row when rows are long. Smoothed aggregation's setup on Q2 elasticity takes 0.17
+  of its earlier time.
+
 ### Time integrators and adjoints (M3)
 
 - `Model`: a time-dependent problem `m(u) u' = stiff + nonstiff` given point by point, written

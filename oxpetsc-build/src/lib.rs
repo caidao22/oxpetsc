@@ -1,4 +1,4 @@
-//! Compiles oxpetsc pointwise functions for GPUs from a build script (decision 20 in
+//! Compiles oxpetsc pointwise functions and finite element models for GPUs from a build script (decision 20 in
 //! `docs/design.md`).
 //!
 //! A pointwise function that runs on a GPU lives in a file of its own that uses only
@@ -38,6 +38,76 @@ const KERNEL_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../oxpetsc-kernel
 ///
 /// If it does not run in a build script, the file is missing, or its GPU build fails.
 pub fn point_functions(file: &str, items: &[(&str, usize)]) {
+    let items: Vec<Item> = items
+        .iter()
+        .map(|&(name, dof)| Item {
+            ty: name.to_owned(),
+            symbol: name.to_owned(),
+            dof,
+            dim: 0,
+            time: false,
+        })
+        .collect();
+    build(file, &items);
+}
+
+/// Compiles the finite element models `items`, each a type name, its components, and the
+/// dimension, of `file` for GPUs, as [`point_functions`] does. A model generic in the dimension
+/// takes one item per dimension it runs in.
+///
+/// ```no_run
+/// // build.rs
+/// oxpetsc_build::fe_models("examples/ex12/poisson.rs", &[("Poisson", 1, 2), ("Poisson", 1, 3)]);
+/// ```
+///
+/// # Panics
+///
+/// As [`point_functions`].
+pub fn fe_models(file: &str, items: &[(&str, usize, usize)]) {
+    fe(file, items, false);
+}
+
+/// Compiles the time-dependent finite element models (`FeTimeModel`) `items` of `file` for GPUs,
+/// as [`fe_models`] does.
+///
+/// ```no_run
+/// // build.rs
+/// oxpetsc_build::fe_time_models("examples/ex45/heat.rs", &[("Heat", 1, 2), ("Heat", 1, 3)]);
+/// ```
+///
+/// # Panics
+///
+/// As [`point_functions`].
+pub fn fe_time_models(file: &str, items: &[(&str, usize, usize)]) {
+    fe(file, items, true);
+}
+
+fn fe(file: &str, items: &[(&str, usize, usize)], time: bool) {
+    let items: Vec<Item> = items
+        .iter()
+        .map(|&(name, c, d)| Item {
+            ty: name.to_owned(),
+            symbol: format!("{name}_{c}_{d}"),
+            dof: c,
+            dim: d,
+            time,
+        })
+        .collect();
+    build(file, &items);
+}
+
+/// A type to compile: its name, its symbol prefix, values per point (or components), and the
+/// dimension of a finite element model (0 for pointwise functions), and whether the model is
+/// time-dependent.
+struct Item {
+    ty: String,
+    symbol: String,
+    dof: usize,
+    dim: usize,
+    time: bool,
+}
+
+fn build(file: &str, items: &[Item]) {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("run from a build script"));
     let out = PathBuf::from(env::var("OUT_DIR").expect("run from a build script"));
     let source = manifest.join(file);
@@ -64,12 +134,19 @@ pub fn point_functions(file: &str, items: &[(&str, usize)]) {
         }
     };
     let mut entries = String::new();
-    for (name, dof) in items {
+    for Item {
+        ty,
+        symbol,
+        dof,
+        dim,
+        time,
+    } in items
+    {
         writeln!(
             entries,
-            "        (::core::any::TypeId::of::<{stem}::{name}>(), \"{name}\", {dof}, \
-             ::core::mem::size_of::<{stem}::{name}>(), \
-             ::core::mem::align_of::<{stem}::{name}>()),"
+            "        (::core::any::TypeId::of::<{stem}::{ty}>(), \"{symbol}\", {dof}, {dim}, \
+             ::core::mem::size_of::<{stem}::{ty}>(), \
+             ::core::mem::align_of::<{stem}::{ty}>(), {time}),"
         )
         .expect("writing to a string");
     }
@@ -87,12 +164,7 @@ pub fn point_functions(file: &str, items: &[(&str, usize)]) {
 }
 
 /// Builds the file for `nvptx64-nvidia-cuda` in a crate of its own, and returns the PTX path.
-fn compile(
-    out: &Path,
-    source: &Path,
-    stem: &str,
-    items: &[(&str, usize)],
-) -> Result<PathBuf, String> {
+fn compile(out: &Path, source: &Path, stem: &str, items: &[Item]) -> Result<PathBuf, String> {
     let dir = out.join(format!("ptx-{stem}"));
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let kernel = fs::canonicalize(KERNEL_DIR).map_err(|e| format!("{KERNEL_DIR}: {e}"))?;
@@ -112,16 +184,27 @@ fn compile(
         "#![no_std]\n#![allow(missing_docs, dead_code)]\n\
          extern crate oxpetsc_kernel as oxpetsc;\n\
          extern crate oxpetsc_kernel as oxpetsc_core;\n\
-         extern crate oxpetsc_kernel as oxpetsc_dm;\n\n\
+         extern crate oxpetsc_kernel as oxpetsc_dm;\n\
+         extern crate oxpetsc_kernel as oxpetsc_fe;\n\n\
          #[path = {:?}]\nmod {stem};\n\n",
         source.display().to_string()
     );
-    for (name, dof) in items {
-        writeln!(
-            lib,
-            "oxpetsc_kernel::export_point_function!({stem}::{name}, {dof}, {name});"
-        )
-        .expect("writing to a string");
+    for Item {
+        ty,
+        symbol,
+        dof,
+        dim,
+        time,
+    } in items
+    {
+        let line = if *dim == 0 {
+            format!("oxpetsc_kernel::export_point_function!({stem}::{ty}, {dof}, {symbol});")
+        } else if *time {
+            format!("oxpetsc_kernel::export_fe_time_model!({stem}::{ty}, {dof}, {dim}, {symbol});")
+        } else {
+            format!("oxpetsc_kernel::export_fe_model!({stem}::{ty}, {dof}, {dim}, {symbol});")
+        };
+        writeln!(lib, "{line}").expect("writing to a string");
     }
     fs::write(dir.join("lib.rs"), lib).map_err(|e| e.to_string())?;
     // The program's lock file keeps the dependencies' versions.
@@ -148,8 +231,12 @@ fn compile(
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        // PTX for Pascal and later, which the driver compiles for the device at run time.
-        .env("CARGO_ENCODED_RUSTFLAGS", "-Ctarget-cpu=sm_60")
+        // PTX for Pascal and later, which the driver compiles for the device at run time; ISA
+        // 6.0 for the jump tables of matches.
+        .env(
+            "CARGO_ENCODED_RUSTFLAGS",
+            "-Ctarget-cpu=sm_60\x1f-Ctarget-feature=+ptx60",
+        )
         .output()
         .map_err(|e| format!("cannot run cargo: {e}"))?;
     if !output.status.success() {
@@ -166,9 +253,19 @@ fn compile(
     let ptx = out
         .join("ptx-target/nvptx64-nvidia-cuda/release")
         .join(format!("{crate_name}.ptx"));
-    if ptx.exists() {
-        Ok(ptx)
-    } else {
-        Err(format!("the GPU build gave no {}", ptx.display()))
+    if !ptx.exists() {
+        return Err(format!("the GPU build gave no {}", ptx.display()));
     }
+    // Stable Rust has no fused multiply-add in core, and LLVM marks each multiply and add
+    // round-to-nearest (`.rn`), which forbids contraction. Without the mode ptxas fuses them.
+    let text = fs::read_to_string(&ptx).map_err(|e| format!("cannot read the PTX: {e}"))?;
+    let mut fused = text;
+    for op in ["add", "sub", "mul"] {
+        for ty in ["f32", "f64"] {
+            fused = fused.replace(&format!("{op}.rn.{ty}"), &format!("{op}.{ty}"));
+        }
+    }
+    let path = out.join(format!("{crate_name}.ptx"));
+    fs::write(&path, fused).map_err(|e| format!("cannot write the PTX: {e}"))?;
+    Ok(path)
 }

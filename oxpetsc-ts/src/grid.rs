@@ -28,8 +28,24 @@ pub(crate) struct PointFn<'a, 'v, M, T> {
     t: f64,
     params: &'a [f64],
     kind: Kind<'v, T>,
-    tan: Option<Tangent<'v, T>>,
+    tan: Option<Tan<'v, T>>,
     owned: Region,
+}
+
+/// A [`Tangent`] with `dz` in host memory.
+#[derive(Clone, Copy)]
+struct Tan<'v, T> {
+    dp: &'v [f64],
+    dz: Option<&'v [T]>,
+}
+
+impl<'v, T: RealScalar> Tan<'v, T> {
+    fn of(t: Tangent<'v, T>) -> Result<Self> {
+        Ok(Tan {
+            dp: t.dp,
+            dz: t.dz.map(|v| v.cpu()).transpose()?,
+        })
+    }
 }
 
 impl<M, T: RealScalar> PointFn<'_, '_, M, T> {
@@ -222,12 +238,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> GridOde<'a, T, M, D> {
         }
     }
 
-    fn point_tan<'v>(
-        &self,
-        t: f64,
-        kind: Kind<'v, T>,
-        tan: Tangent<'v, T>,
-    ) -> PointFn<'a, 'v, M, T> {
+    fn point_tan<'v>(&self, t: f64, kind: Kind<'v, T>, tan: Tan<'v, T>) -> PointFn<'a, 'v, M, T> {
         PointFn {
             tan: Some(tan),
             ..self.point(t, kind)
@@ -451,7 +462,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> GridOde<'a, T, M, D> {
     ) -> Result<()> {
         self.evaluations += 1;
         self.set_dual(x, dx)?;
-        let f = self.point_tan(t, kind, tan);
+        let f = self.point_tan(t, kind, Tan::of(tan)?);
         let w = self.second.as_mut().expect("set up");
         self.da.eval_points(&f, &w.x, &mut w.f, &mut w.local)?;
         tangent_parts(&w.f, out)
@@ -515,7 +526,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> GridOde<'a, T, M, D> {
         x: &Vector<T>,
         dx: &Vector<T>,
     ) -> Result<(&CsrMat<T>, &CsrMat<T>)> {
-        let f = self.point_tan(t, kind, tan);
+        let f = self.point_tan(t, kind, Tan::of(tan)?);
         self.dual_transposes(&f, x, dx)
     }
 
@@ -543,7 +554,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> GridOde<'a, T, M, D> {
         if self.params.is_empty() {
             return Ok(());
         }
-        let f = self.point_tan(t, kind, tan);
+        let f = self.point_tan(t, kind, Tan::of(tan)?);
         let (w0, w1) = (w.0.cpu()?, w.1.cpu()?);
         let sums = self.nested_param_pass(x, dx, tan.dp, 2, |n, x, p, acc| {
             let v = f.value(x, p);
@@ -739,15 +750,15 @@ impl<M: Model<D>, T: RealScalar, const D: usize> NonlinearProblem<T>
     }
 }
 
-fn stage_kind<T>(s: Stage<'_, T>) -> Kind<'_, T> {
-    Kind::Stage(s.part, s.shift, s.z)
+fn stage_kind<T: RealScalar>(s: Stage<'_, T>) -> Result<Kind<'_, T>> {
+    Ok(Kind::Stage(s.part, s.shift, s.z.cpu()?))
 }
 
-fn fun_kind<T>(f: Fun<'_, T>) -> Kind<'_, T> {
-    match f {
+fn fun_kind<T: RealScalar>(f: Fun<'_, T>) -> Result<Kind<'_, T>> {
+    Ok(match f {
         Fun::Slope(part) => Kind::Slope(part),
-        Fun::Stage(s) => stage_kind(s),
-    }
+        Fun::Stage(s) => stage_kind(s)?,
+    })
 }
 
 impl<T: RealScalar, M: Model<D>, const D: usize> TimeProblem<T> for GridOde<'_, T, M, D> {
@@ -768,7 +779,7 @@ impl<T: RealScalar, M: Model<D>, const D: usize> TimeProblem<T> for GridOde<'_, 
     }
 
     fn eval(&mut self, t: f64, f: Fun<'_, T>, x: &Vector<T>, out: &mut Vector<T>) -> Result<()> {
-        self.eval_kind(t, fun_kind(f), x, out)
+        self.eval_kind(t, fun_kind(f)?, x, out)
     }
 
     fn tangent_eval(
@@ -780,7 +791,7 @@ impl<T: RealScalar, M: Model<D>, const D: usize> TimeProblem<T> for GridOde<'_, 
         dx: &Vector<T>,
         out: &mut Vector<T>,
     ) -> Result<()> {
-        self.tangent_kind(t, fun_kind(f), tan, x, dx, out)
+        self.tangent_kind(t, fun_kind(f)?, tan, x, dx, out)
     }
 
     fn solve_stage(
@@ -790,11 +801,11 @@ impl<T: RealScalar, M: Model<D>, const D: usize> TimeProblem<T> for GridOde<'_, 
         stage: Stage<'_, T>,
         x: &mut Vector<T>,
     ) -> Result<SnesInfo> {
-        self.solve_kind(snes, t, stage_kind(stage), x)
+        self.solve_kind(snes, t, stage_kind(stage)?, x)
     }
 
     fn jacobian(&mut self, t: f64, stage: Stage<'_, T>, x: &Vector<T>) -> Result<&CsrMat<T>> {
-        self.jacobian_kind(t, stage_kind(stage), x)
+        self.jacobian_kind(t, stage_kind(stage)?, x)
     }
 
     fn transposed_jacobian(
@@ -803,7 +814,7 @@ impl<T: RealScalar, M: Model<D>, const D: usize> TimeProblem<T> for GridOde<'_, 
         stage: Stage<'_, T>,
         x: &Vector<T>,
     ) -> Result<&CsrMat<T>> {
-        self.transposed_kind(t, stage_kind(stage), x)
+        self.transposed_kind(t, stage_kind(stage)?, x)
     }
 
     fn dual_transposed_jacobians(
@@ -814,7 +825,7 @@ impl<T: RealScalar, M: Model<D>, const D: usize> TimeProblem<T> for GridOde<'_, 
         x: &Vector<T>,
         dx: &Vector<T>,
     ) -> Result<(&CsrMat<T>, &CsrMat<T>)> {
-        self.dual_transposed_kind(t, stage_kind(stage), tan, x, dx)
+        self.dual_transposed_kind(t, stage_kind(stage)?, tan, x, dx)
     }
 
     fn stage_param_add(
@@ -826,7 +837,7 @@ impl<T: RealScalar, M: Model<D>, const D: usize> TimeProblem<T> for GridOde<'_, 
         w: &Vector<T>,
         mu: &mut [f64],
     ) -> Result<()> {
-        self.param_kind_add(t, stage_kind(stage), x, alpha, w, mu)
+        self.param_kind_add(t, stage_kind(stage)?, x, alpha, w, mu)
     }
 
     fn stage_param_dual(
@@ -840,7 +851,7 @@ impl<T: RealScalar, M: Model<D>, const D: usize> TimeProblem<T> for GridOde<'_, 
         w: (&Vector<T>, &Vector<T>),
         mu: (&mut [f64], &mut [f64]),
     ) -> Result<()> {
-        self.param_kind_dual(t, stage_kind(stage), tan, x, dx, alpha, w, mu)
+        self.param_kind_dual(t, stage_kind(stage)?, tan, x, dx, alpha, w, mu)
     }
 
     fn mass_transposed(

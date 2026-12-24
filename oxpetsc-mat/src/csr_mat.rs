@@ -65,6 +65,36 @@ pub struct CsrMat<T: Scalar> {
     device: crate::cuda::DeviceCopy<T>,
 }
 
+/// Where the values of a submatrix come from ([`CsrMat::submatrix_map`]).
+#[derive(Debug)]
+pub struct SubmatrixMap {
+    // Per block of the submatrix, the source of each value: below the diagonal block's entries
+    // a position there, else in the off-diagonal block after them.
+    src: [Vec<u64>; 2],
+    patterns: (u64, u64),
+    #[cfg(feature = "cuda")]
+    dev: Option<[oxpetsc_vec::cuda::DeviceArray<u64>; 2]>,
+}
+
+impl SubmatrixMap {
+    /// Whether the map is for the patterns of `a`.
+    pub fn fits<T: Scalar>(&self, a: &CsrMat<T>) -> bool {
+        self.patterns == a.pattern_ids()
+    }
+
+    fn fill_host<T: Scalar>(&self, from: &Blocks<T>, sub: &mut CsrMat<T>) {
+        let nd = from.diag.nnz();
+        let (dv, ov) = (from.diag.values(), from.offd.values());
+        let (d, o) = sub.blocks_mut();
+        for (b, src) in [d, o].into_iter().zip(&self.src) {
+            for (v, &p) in b.values_mut().iter_mut().zip(src) {
+                let p = p as usize;
+                *v = if p < nd { dv[p] } else { ov[p - nd] };
+            }
+        }
+    }
+}
+
 /// A matrix's blocks in host memory.
 #[derive(Clone, Debug)]
 pub(crate) struct Blocks<T> {
@@ -525,6 +555,95 @@ impl<T: Scalar> CsrMat<T> {
         CsrMat::from_rows(row_layout, col_layout, rowptr, columns, values)
     }
 
+    /// As [`CsrMat::submatrix`], with where its values come from, so that
+    /// [`CsrMat::refill_submatrix`] can copy them again (in CUDA memory if the matrix's
+    /// communicator has a CUDA device) while the patterns stay. Collective.
+    ///
+    /// # Errors
+    ///
+    /// As [`CsrMat::submatrix`], and `Device` if a copy to CUDA memory fails.
+    #[track_caller]
+    pub fn submatrix_map(
+        &self,
+        rows: &[usize],
+        row_layout: &Arc<Layout>,
+        cols: &[usize],
+        col_layout: &Arc<Layout>,
+    ) -> Result<(CsrMat<T>, SubmatrixMap)> {
+        // The submatrix of the positions of the values, exact in f64.
+        let b = self.blocks();
+        let nd = b.diag.nnz();
+        let mut diag: Csr<f64> = b.diag.cast();
+        let mut offd: Csr<f64> = b.offd.cast();
+        for (k, v) in diag.values_mut().iter_mut().enumerate() {
+            *v = k as f64;
+        }
+        for (k, v) in offd.values_mut().iter_mut().enumerate() {
+            *v = (nd + k) as f64;
+        }
+        let pos = CsrMat::with_blocks(
+            self.rows.clone(),
+            self.cols.clone(),
+            Blocks::new(diag, offd),
+            self.garray.clone(),
+            self.sf.clone(),
+        );
+        let s = pos.submatrix(rows, row_layout, cols, col_layout)?;
+        let sb = s.blocks();
+        let src: [Vec<u64>; 2] =
+            [&sb.diag, &sb.offd].map(|c| c.values().iter().map(|&p| p as u64).collect());
+        let map = SubmatrixMap {
+            #[cfg(feature = "cuda")]
+            dev: match self.comm().device().cuda() {
+                Some(c) => Some([
+                    oxpetsc_vec::cuda::DeviceArray::from_host(c, &src[0])?,
+                    oxpetsc_vec::cuda::DeviceArray::from_host(c, &src[1])?,
+                ]),
+                None => None,
+            },
+            src,
+            patterns: self.pattern_ids(),
+        };
+        let mut sub = s.cast::<T>();
+        map.fill_host(b, &mut sub);
+        Ok((sub, map))
+    }
+
+    /// Copies this matrix's values into `sub`, made by [`CsrMat::submatrix_map`] with `map`.
+    /// Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if this matrix's patterns are not those of the map.
+    /// - `Device` if a kernel in CUDA memory fails.
+    #[track_caller]
+    pub fn refill_submatrix(&self, sub: &mut CsrMat<T>, map: &SubmatrixMap) -> Result<()> {
+        let ok = map.patterns == self.pattern_ids()
+            && sub.block_nnz() == [map.src[0].len(), map.src[1].len()];
+        self.comm().all_ok(if ok {
+            Ok(())
+        } else {
+            Err(oxpetsc_core::Error::new(
+                oxpetsc_core::ErrorKind::Incompatible,
+                "the submatrix map is for another pattern",
+            ))
+        })?;
+        #[cfg(feature = "cuda")]
+        if let Some(dev) = &map.dev {
+            let r = sub.with_device_values_mut(|d, o| {
+                // SAFETY: the sources are positions in this matrix's blocks, whose pattern the
+                // map is for, and d and o hold src[0].len() and src[1].len() values.
+                unsafe {
+                    self.gather_device_values(&dev[0], d.values)?;
+                    self.gather_device_values(&dev[1], o.values)
+                }
+            });
+            return self.comm().all_ok(r);
+        }
+        map.fill_host(self.blocks(), sub);
+        Ok(())
+    }
+
     /// The transpose, distributed by the column layout. Collective.
     ///
     /// The diagonal block transposes in place; off-diagonal entries move to the processes that
@@ -971,6 +1090,25 @@ impl<T: Scalar> CsrMat<T> {
         self.diagonal_or_inverse(true)
     }
 
+    /// Whether the diagonal block has a row whose diagonal entry is missing or below `ratio`
+    /// times the row's largest magnitude ([`crate::weak_diagonal`]), read in the matrix's
+    /// memory.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if a kernel in CUDA memory fails.
+    #[track_caller]
+    pub fn weak_diagonal(&self, ratio: f64) -> Result<bool> {
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = self.comm().device().cuda()
+            && oxpetsc_vec::cuda::suffix::<T>().is_some()
+        {
+            let (copy, parts) = self.device_parts();
+            return copy.weak_diagonal(cuda, &parts, ratio);
+        }
+        Ok(crate::weak_diagonal(self.diag_block(), ratio))
+    }
+
     #[track_caller]
     fn diagonal_or_inverse(&self, invert: bool) -> Result<Vector<T>> {
         self.check_square()?;
@@ -1124,6 +1262,53 @@ impl<T: Scalar> CsrMat<T> {
         let b = self.blocks_for_writing();
         b.diag.values_mut().iter_mut().for_each(|v| *v *= a);
         b.offd.values_mut().iter_mut().for_each(|v| *v *= a);
+    }
+
+    /// Multiplies each row by the entry of `left` with its index (PETSc's
+    /// `MatDiagonalScale()` from the left), in the matrix's memory.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `left` does not have the row layout.
+    /// - `Device` if a kernel in CUDA memory fails.
+    #[track_caller]
+    pub fn diagonal_scale(&mut self, left: &Vector<T>) -> Result<()> {
+        ensure!(
+            self.rows.same(left.layout()),
+            Incompatible,
+            "the scaling needs the row layout of the matrix"
+        );
+        #[cfg(feature = "cuda")]
+        if let Some(s) = left.device_ptr()
+            && let Some(cuda) = self.comm().device().cuda().cloned()
+        {
+            return self.with_device_values_mut(|d, o| {
+                use oxpetsc_vec::cuda::KernelArg;
+                for b in [d, o] {
+                    let args = [
+                        KernelArg::U64(b.nrows as u64),
+                        KernelArg::U64(b.rowptr),
+                        KernelArg::U64(s),
+                        KernelArg::U64(b.values),
+                    ];
+                    // SAFETY: rowscale_S scales b's values row by row by s, which holds
+                    // b.nrows entries (the row layout).
+                    unsafe { crate::cuda::overlap_kernel::<T>(&cuda, "rowscale", b.nrows, &args)? };
+                }
+                Ok(())
+            });
+        }
+        let s = left.host_view();
+        let b = self.blocks_for_writing();
+        for block in [&mut b.diag, &mut b.offd] {
+            let (rowptr, _, vals) = block.pattern_values_mut();
+            for (i, &a) in s.iter().enumerate() {
+                vals[rowptr[i]..rowptr[i + 1]]
+                    .iter_mut()
+                    .for_each(|v| *v *= a);
+            }
+        }
+        Ok(())
     }
 
     /// Adds `a` to every diagonal entry. Every row must store its diagonal entry.

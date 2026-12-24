@@ -10,6 +10,8 @@
 //! [`Ts`](oxpetsc_ts::Ts), with adjoints, tangents, and Hessian products for [`FeCost`]s.
 
 mod cell;
+#[cfg(feature = "cuda")]
+mod device;
 mod element;
 mod levels;
 mod model;
@@ -24,4 +26,4 @@ pub use model::{FacetPoint, FeCost, FeModel, FeTerms, FeTimeModel, Integrands, Q
 pub use ode::FeOde;
 pub use quadrature::Quadrature;
 pub use residual::FeResidual;
-pub use space::{BOUNDARY, Field, Reorder, Space, SpaceBuilder};
+pub use space::{BOUNDARY, DeviceAssembly, Field, Reorder, Space, SpaceBuilder};

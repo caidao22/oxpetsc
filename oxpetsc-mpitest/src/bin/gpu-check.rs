@@ -927,7 +927,7 @@ fn grid_derivatives<F: PointFunction<D>, const D: usize>(
 }
 
 /// Pointwise functions compiled for the GPU give the host's residuals, AD Jacobians, and AD
-/// products bit for bit, on 2-D grids with box and star stencils of widths 1 to 3 (boxes in
+/// products to rounding (the GPU contracts multiplies and adds), on 2-D grids with box and star stencils of widths 1 to 3 (boxes in
 /// local and scratch memory), periodic or not, and on a 3-D grid.
 fn point_functions(host: &Comm, gpu: &Comm) -> Result<()> {
     for (stencil, width, periodic) in [
@@ -959,7 +959,8 @@ fn point_functions(host: &Comm, gpu: &Comm) -> Result<()> {
             let a = |g: GlobalIndex| 1.0 - 0.3 * (g % 7) as f64;
             got.push(grid_derivatives(&da, &fun, x, a)?);
         }
-        assert!(got[0] == got[1], "{stencil:?} {width} {periodic}");
+        let what = format!("{stencil:?} {width} {periodic}");
+        same_derivatives(&got[0], &got[1], &what);
     }
     let fun = coupled::Bratu3 { lambda: 0.7 };
     let mut got = Vec::new();
@@ -969,8 +970,20 @@ fn point_functions(host: &Comm, gpu: &Comm) -> Result<()> {
         let a = |g: GlobalIndex| 0.5 - 0.2 * (g % 3) as f64;
         got.push(grid_derivatives(&da, &fun, x, a)?);
     }
-    assert!(got[0] == got[1], "3-D");
+    same_derivatives(&got[0], &got[1], "3-D");
     Ok(())
+}
+
+/// Residuals, Jacobian rows, and products that agree to rounding.
+#[allow(clippy::type_complexity)]
+fn same_derivatives(
+    a: &(Vec<f64>, Vec<Vec<(GlobalIndex, f64)>>, Vec<f64>),
+    b: &(Vec<f64>, Vec<Vec<(GlobalIndex, f64)>>, Vec<f64>),
+    what: &str,
+) {
+    assert_close(&a.0, &b.0, what);
+    assert_rows_close(&a.1, &b.1, what);
+    assert_close(&a.2, &b.2, what);
 }
 
 fn main() -> Result<()> {

@@ -60,7 +60,7 @@ make check-hypre HYPRE_DIR=...                                 # hypre feature; 
 make compare-hypre PETSC_DIR=... PETSC_ARCH=...                # ex2 with BoomerAMG (126) against PCHYPRE; HYPRE_DIR defaults to the arch
 make compare-cuda-hypre PETSC_DIR=... PETSC_ARCH=...           # ex2 with BoomerAMG on the GPU (108) against PCHYPRE on C's CUDA build
 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2      # timing (ex2|ex19|ex5adj|ex12|ex17|ex62|ex45|ex29|ex11; GMSH names gmsh); C_OPTS adds options to the C runs only; CONFIGS, GRIDS, and PROCS select runs
-GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing (ex2|ex19|ex29); GPU_TIME=1 adds -log_view_gpu_time
+GPU=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # GPU timing (ex2|ex19|ex29|ex12|ex17|ex45|ex62); GPU_TIME=1 adds -log_view_gpu_time
 HYPRE=1 PETSC_DIR=... PETSC_ARCH=... python3 scripts/bench.py ex2  # BoomerAMG timing; with GPU=1, on the GPU
 python3 scripts/readme_figures.py                              # README figures from the bench logs
 cargo test -p oxpetsc-ksp                                      # one crate
@@ -143,7 +143,13 @@ selects the launcher.
 - The rest of the solvers run on the GPU too: BoomerAMG through hypre's CUDA path (decision
   30; ex2 matches PCHYPRE's GPU runs in 108 configurations, totals 0.73 to 0.80, setup 0.68 to
   0.85) and multigrid's Gauss-Seidel as multicolor sweeps (decision 31; ex29 within one
-  iteration of C's SOR, totals 0.52 to 0.57). FE, FV, TS, and field split stay on the host.
+  iteration of C's SOR, totals 0.52 to 0.57). FV stays on the host.
+- FE on the GPU is done (decision 34): residuals, AD Jacobians, and AD products by atomic adds
+  in one launch (`-fe_device_assembly colors` for repeatable sums), `FeOde`, mixed spaces,
+  and field split in CUDA memory; sparse product patterns by our own
+  hashed SpGEMM (no cuSPARSE). Against C's CUDA build: totals 0.05 to 0.21 (ex12, ex17), 0.01
+  to 0.16 (ex45), 0.19 to 0.43 (ex62); C's GAMG runs out of GPU memory on ex17's largest
+  meshes. ex45's 3-D solves take 0.81 to 1.13 of C's time, ex62's KSPSolve 0.80 to 1.21.
 - M4 step 1 is done: `Mesh` in `oxpetsc-dm` (triangles and tetrahedra, Gmsh MSH 2.2 and 4.1
   reader, VTU writer); test meshes are in `oxpetsc-dm/meshes`.
 - Solvers take problems through traits (decision 13): `Snes::solve(&mut problem, &mut x)` with

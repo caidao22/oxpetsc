@@ -195,6 +195,23 @@ fn source() -> &'static str {
     })
 }
 
+/// Sets the `n` doubles at device address `values` to zero.
+#[doc(hidden)]
+#[track_caller]
+pub fn zero_device(cuda: &Arc<Cuda>, n: usize, values: u64) -> Result<()> {
+    // SAFETY: zero writes n doubles at `values`, which the caller owns.
+    unsafe {
+        launch(
+            cuda,
+            MODULE,
+            source(),
+            "zero",
+            n,
+            &[KernelArg::U64(n as u64), KernelArg::U64(values)],
+        )
+    }
+}
+
 /// The most stencil points a matrix row is built from on the device: a 3-D box of width 2.
 /// Each thread keeps that many columns in local memory.
 const MAX_STENCIL: usize = 125;
@@ -798,11 +815,23 @@ impl DeviceKernels {
             let mut s = format!(
                 "typedef unsigned long long u64;\n{}\n\
                  #define FIRST u64 first = blockIdx.x * (u64)blockDim.x + threadIdx.x, \
-                 step = (u64)blockDim.x * gridDim.x;\n",
+                 step = (u64)blockDim.x * gridDim.x;\n\
+                 extern __shared__ __align__(16) unsigned char oxp_shared[];\n\
+                 #define GROUP_SHARED (void*)(oxp_shared + (threadIdx.x / group) * stride), group\n\
+                 extern \"C\" __device__ void oxp_syncwarp(unsigned m) {{ __syncwarp(m); }}\n\
+                 extern \"C\" __device__ void oxp_atomic_add(double* p, double v) {{ atomicAdd(p, v); }}\n",
                 oxpetsc_kernel::CUDA_WRAPPERS
             );
             for e in &self.entries {
                 let n = e.name;
+                if e.dim > 0 {
+                    s += &if e.time {
+                        fe_time_wrappers(n)
+                    } else {
+                        fe_wrappers(n)
+                    };
+                    continue;
+                }
                 for k in ["residual", "product"] {
                     s += &format!(
                         "extern \"C\" __device__ void oxp_{n}_{k}(const void*, const void*, \
@@ -835,6 +864,117 @@ impl DeviceKernels {
             s
         })
     }
+}
+
+/// The CUDA C kernels of a finite element model, for simplices (10) and tensor cells (27): a group
+/// of `group` threads per cell, each with `stride` bytes of the dynamic shared memory.
+fn fe_wrappers(n: &str) -> String {
+    let mut s = String::new();
+    for b in [10, 27] {
+        s += &format!(
+            "extern \"C\" __device__ void oxp_{n}_residual{b}(const void*, const void*, \
+             const void*, const void*, void*, const void*, u64, void*, u64, u64, u64);\n\
+             extern \"C\" __global__ void {n}_residual{b}(const void* model, const void* space, \
+             const void* x, const void* xg, void* f, const void* cells, u64 ncells, u64 stride, u64 group) \
+             {{ FIRST oxp_{n}_residual{b}(model, space, x, xg, f, cells, ncells, GROUP_SHARED, \
+             first, step); }}\n\
+             extern \"C\" __device__ void oxp_{n}_product{b}(const void*, const void*, \
+             const void*, const void*, const void*, const void*, void*, const void*, u64, void*, \
+             u64, u64, u64);\n\
+             extern \"C\" __global__ void {n}_product{b}(const void* model, const void* space, \
+             const void* x, const void* xg, const void* a, const void* ag, void* y, \
+             const void* cells, u64 ncells, u64 stride, u64 group) {{ FIRST oxp_{n}_product{b}(model, space, \
+             x, xg, a, ag, y, cells, ncells, GROUP_SHARED, first, step); }}\n\
+             extern \"C\" __device__ void oxp_{n}_jacobian{b}(const void*, const void*, \
+             const void*, const void*, const void*, u64, const void*, const void*, void*, \
+             const void*, const void*, void*, u64, u64, void*, u64, u64, u64);\n\
+             extern \"C\" __global__ void {n}_jacobian{b}(const void* model, const void* space, \
+             const void* x, const void* xg, const void* cells, u64 ncells, const void* drows, \
+             const void* dcols, void* dvals, const void* orows, const void* ocols, void* ovals, \
+             u64 pre, u64 chunk, u64 stride, u64 group) {{ FIRST oxp_{n}_jacobian{b}(model, space, x, xg, \
+             cells, ncells, drows, dcols, dvals, orows, ocols, ovals, pre, chunk, GROUP_SHARED, \
+             first, step); }}\n"
+        );
+    }
+    s
+}
+
+/// A `__global__` kernel `{n}_{k}` with parameters `params` that calls the Rust loop
+/// `oxp_{n}_{k}` with the group's shared memory, its first thread, and the stride.
+fn warp_kernel(n: &str, k: &str, params: &[&str]) -> String {
+    let types: Vec<&str> = params
+        .iter()
+        .map(|p| p.rsplit_once(' ').map_or(*p, |(t, _)| t))
+        .collect();
+    let names: Vec<&str> = params
+        .iter()
+        .map(|p| p.rsplit_once(' ').map_or(*p, |(_, n)| n))
+        .collect();
+    format!(
+        "extern \"C\" __device__ void oxp_{n}_{k}({}, void*, u64, u64, u64);\n\
+         extern \"C\" __global__ void {n}_{k}({}, u64 stride, u64 group) {{ FIRST oxp_{n}_{k}({}, \
+         GROUP_SHARED, first, step); }}\n",
+        types.join(", "),
+        params.join(", "),
+        names.join(", ")
+    )
+}
+
+/// The CUDA C kernels of a time-dependent finite element model, as [`fe_wrappers`].
+fn fe_time_wrappers(n: &str) -> String {
+    const TIME: [&str; 8] = [
+        "double t",
+        "u64 sel",
+        "double c0",
+        "double ra",
+        "double rb",
+        "double cbt",
+        "const void* params",
+        "u64 np",
+    ];
+    let head = [
+        "const void* model",
+        "const void* space",
+        "const void* x",
+        "const void* xg",
+    ];
+    let cells = ["const void* cells", "u64 ncells"];
+    let rate = ["const void* z", "const void* zg"];
+    let mut s = String::new();
+    for b in [10, 27] {
+        let residual: Vec<&str> = [&head[..], &rate, &["void* f"], &TIME, &cells].concat();
+        s += &warp_kernel(n, &format!("tresidual{b}"), &residual);
+        let product: Vec<&str> = [
+            &head[..],
+            &["const void* a", "const void* ag"],
+            &rate,
+            &["void* y"],
+            &TIME,
+            &cells,
+        ]
+        .concat();
+        s += &warp_kernel(n, &format!("tproduct{b}"), &product);
+        let jacobian: Vec<&str> = [
+            &head[..],
+            &rate,
+            &TIME,
+            &cells,
+            &[
+                "const void* drows",
+                "const void* dcols",
+                "void* dvals",
+                "const void* orows",
+                "const void* ocols",
+                "void* ovals",
+                "double au",
+                "double at",
+                "u64 chunk",
+            ],
+        ]
+        .concat();
+        s += &warp_kernel(n, &format!("tjacobian{b}"), &jacobian);
+    }
+    s
 }
 
 // Dual numbers of one derivative are pairs of f64 in device memory.

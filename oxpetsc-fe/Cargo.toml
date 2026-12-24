@@ -18,6 +18,14 @@ mpi = [
     "oxpetsc-dm/mpi",
     "oxpetsc-ts/mpi",
 ]
+# Assembly in CUDA memory.
+cuda = [
+    "oxpetsc-core/cuda",
+    "oxpetsc-vec/cuda",
+    "oxpetsc-mat/cuda",
+    "oxpetsc-ksp/cuda",
+    "oxpetsc-dm/cuda",
+]
 
 [dependencies]
 oxpetsc-core.workspace = true
@@ -26,6 +34,7 @@ oxpetsc-mat.workspace = true
 oxpetsc-ksp.workspace = true
 oxpetsc-snes.workspace = true
 oxpetsc-dm.workspace = true
+oxpetsc-kernel.workspace = true
 oxpetsc-ts = { workspace = true, features = ["unstable-problem"] }
 
 [lints]

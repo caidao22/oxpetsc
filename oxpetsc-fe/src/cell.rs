@@ -1,16 +1,14 @@
 //! Geometry, interpolation, and matrix patterns shared by the bindings of a space.
 
-use crate::element::Tabulation;
+use crate::Space;
 use crate::space::Facet;
-use crate::{FacetPoint, Integrands, QuadPoint, Space};
 use oxpetsc_core::{LocalIndex, Result, Scalar, bail};
-use oxpetsc_mat::{CsrMat, MatBuilder};
+use oxpetsc_mat::CsrMat;
 
-/// The most nodes of a tensor cell: a Q2 hexahedron.
-pub(crate) const MAX_NODES: usize = 27;
-
-/// The most nodes of a simplex: a P2 tetrahedron.
-pub(crate) const SIMPLEX_NODES: usize = 10;
+use oxpetsc_kernel::fe::cell as core;
+pub(crate) use oxpetsc_kernel::fe::cell::{
+    Point, facet_point_of, interpolate, project, quad_point, values,
+};
 
 /// Evaluates `$body` with the const `$n` bounding the nodes of `$space`'s cells: `MAX_NODES` on
 /// tensor cells, `SIMPLEX_NODES` on simplices. Points take their geometry from `$n` at compile
@@ -18,96 +16,15 @@ pub(crate) const SIMPLEX_NODES: usize = 10;
 macro_rules! with_nodes {
     ($space:expr, $n:ident => $body:expr) => {
         if $space.geo_tab.is_some() {
-            const $n: usize = $crate::cell::MAX_NODES;
+            const $n: usize = oxpetsc_kernel::fe::cell::MAX_NODES;
             $body
         } else {
-            const $n: usize = $crate::cell::SIMPLEX_NODES;
+            const $n: usize = oxpetsc_kernel::fe::cell::SIMPLEX_NODES;
             $body
         }
     };
 }
 pub(crate) use with_nodes;
-
-/// A quadrature point of a cell or facet: basis values, physical basis gradients, weight times
-/// measure, position, and on a facet the outward unit normal.
-/// `N` bounds the nodes.
-pub(crate) struct Point<'t, const D: usize, const N: usize> {
-    pub(crate) phi: &'t [f64],
-    pub(crate) g: [[f64; D]; N],
-    pub(crate) w: f64,
-    pub(crate) x: [f64; D],
-    pub(crate) n: [f64; 3],
-}
-
-/// The position in simplex `c` with barycentric coordinates `l`.
-fn position<const D: usize>(s: &Space<'_>, c: usize, l: &[f64]) -> [f64; D] {
-    let mesh = s.mesh();
-    let v = mesh.cell(c);
-    std::array::from_fn(|d| (0..=D).map(|i| l[i] * mesh.vertex(v[i] as usize)[d]).sum())
-}
-
-/// The physical gradients of basis functions with reference gradients `gref`, for the inverse
-/// transposed Jacobian `jit` (row by row).
-#[inline(always)]
-fn gradients<const D: usize, const N: usize>(
-    nodes: usize,
-    jit: &[f64],
-    gref: &[f64],
-) -> [[f64; D]; N] {
-    debug_assert!(nodes <= N);
-    let mut g = [[0.0; D]; N];
-    for (n, gn) in g.iter_mut().enumerate().take(nodes) {
-        for (d, gnd) in gn.iter_mut().enumerate() {
-            *gnd = (0..D).map(|k| jit[d * D + k] * gref[n * D + k]).sum();
-        }
-    }
-    g
-}
-
-/// The multilinear map of quadrilateral or hexahedron `c` at point `q` of the geometric
-/// tabulation `geo`: the position, det J, and J^{-T} row by row.
-#[inline(always)]
-fn tensor_map<const D: usize>(
-    s: &Space<'_>,
-    geo: &Tabulation,
-    c: usize,
-    q: usize,
-) -> ([f64; D], f64, [f64; 9]) {
-    let mesh = s.mesh();
-    let nv = geo.nodes;
-    let (mut x, mut j) = ([0.0; D], [[0.0; D]; D]);
-    for (i, &v) in mesh.cell(c).iter().enumerate() {
-        let xv = mesh.vertex(v as usize);
-        let phi = geo.values[q * nv + i];
-        let gref = &geo.grads[(q * nv + i) * D..][..D];
-        for d in 0..D {
-            x[d] += phi * xv[d];
-            for k in 0..D {
-                j[d][k] += xv[d] * gref[k];
-            }
-        }
-    }
-    let mut jit = [0.0; 9];
-    let det = if D == 2 {
-        let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
-        jit[..4].copy_from_slice(&[j[1][1] / det, -j[1][0] / det, -j[0][1] / det, j[0][0] / det]);
-        det
-    } else {
-        let cof = |i: usize, k: usize| {
-            let (r0, r1) = ((i + 1) % 3, (i + 2) % 3);
-            let (c0, c1) = ((k + 1) % 3, (k + 2) % 3);
-            j[r0][c0] * j[r1][c1] - j[r0][c1] * j[r1][c0]
-        };
-        let det: f64 = (0..3).map(|k| j[0][k] * cof(0, k)).sum();
-        for i in 0..3 {
-            for k in 0..3 {
-                jit[i * 3 + k] = cof(i, k) / det;
-            }
-        }
-        det
-    };
-    (x, det, jit)
-}
 
 /// Point `q` of cell `c`.
 #[inline(always)]
@@ -116,30 +33,7 @@ pub(crate) fn cell_point<'s, const D: usize, const N: usize>(
     c: usize,
     q: usize,
 ) -> Point<'s, D, N> {
-    let (tab, quad, nn) = (&s.tab, s.quadrature(), s.tab.nodes);
-    let gref = &tab.grads[q * nn * D..][..nn * D];
-    if N == MAX_NODES {
-        let geo = s
-            .geo_tab
-            .as_ref()
-            .expect("a tensor cell's geometric tabulation");
-        let (x, det, jit) = tensor_map::<D>(s, geo, c, q);
-        return Point {
-            phi: &tab.values[q * nn..][..nn],
-            g: gradients(nn, &jit[..D * D], gref),
-            w: quad.weights()[q] * det,
-            x,
-            n: [0.0; 3],
-        };
-    }
-    let geometry = &s.geometry[c * s.cell_stride()..][..s.cell_stride()];
-    Point {
-        phi: &tab.values[q * nn..][..nn],
-        g: gradients(nn, &geometry[1..], gref),
-        w: quad.weights()[q] * geometry[0],
-        x: position(s, c, quad.barycentric(q)),
-        n: [0.0; 3],
-    }
+    core::cell_point(&s.tables(), c, q)
 }
 
 /// Point `q` of facet `f` of cell `c`.
@@ -150,125 +44,12 @@ pub(crate) fn facet_point<'s, const D: usize, const N: usize>(
     f: &Facet,
     q: usize,
 ) -> Point<'s, D, N> {
-    let (tab, nn) = (&s.facet_tabs[f.skip], s.tab.nodes);
-    let gref = &tab.grads[q * nn * D..][..nn * D];
-    if N == MAX_NODES {
-        // Nanson's formula: the outward normal is J^{-T} N for the reference normal N = ±e_a,
-        // and the facet measure grows by det J |J^{-T} N|.
-        let (x, det, jit) = tensor_map::<D>(s, &s.geo_facet_tabs[f.skip], c, q);
-        let (axis, sign) = (f.skip / 2, if f.skip % 2 == 1 { 1.0 } else { -1.0 });
-        let mut n = [0.0; 3];
-        for (d, nd) in n.iter_mut().enumerate().take(D) {
-            *nd = sign * jit[d * D + axis];
-        }
-        let len = n.iter().map(|v| v * v).sum::<f64>().sqrt();
-        n.iter_mut().for_each(|v| *v /= len);
-        return Point {
-            phi: &tab.values[q * nn..][..nn],
-            g: gradients(nn, &jit[..D * D], gref),
-            w: s.facet_quad.weights()[q] * det * len,
-            x,
-            n,
-        };
-    }
-    let lf = s.facet_quad.barycentric(q);
-    let l: [f64; 4] = std::array::from_fn(|i| match i.cmp(&f.skip) {
-        std::cmp::Ordering::Less => lf[i],
-        std::cmp::Ordering::Equal => 0.0,
-        std::cmp::Ordering::Greater => lf.get(i - 1).copied().unwrap_or(0.0),
-    });
-    let geometry = &s.geometry[c * s.cell_stride()..][..s.cell_stride()];
-    Point {
-        phi: &tab.values[q * nn..][..nn],
-        g: gradients(nn, &geometry[1..], gref),
-        w: s.facet_quad.weights()[q] * f.scale,
-        x: position(s, c, &l),
-        n: f.normal,
-    }
+    core::facet_point(&s.tables(), c, f, q)
 }
 
 /// The natural facets of cell `c`.
 pub(crate) fn facets<'s>(s: &'s Space<'_>, c: usize) -> &'s [Facet] {
-    &s.facets[s.facet_ptr[c]..s.facet_ptr[c + 1]]
-}
-
-/// The solution and its gradient at `p` from the cell values `ue`.
-#[inline(always)]
-pub(crate) fn interpolate<S: Scalar, const C: usize, const D: usize, const N: usize>(
-    p: &Point<'_, D, N>,
-    ue: &[S],
-) -> ([S; C], [[S; D]; C]) {
-    let (mut u, mut grad) = ([S::zero(); C], [[S::zero(); D]; C]);
-    for (n, &phi) in p.phi.iter().enumerate() {
-        for k in 0..C {
-            let v = ue[n * C + k];
-            u[k] += S::from_f64(phi) * v;
-            for (gk, &gd) in grad[k].iter_mut().zip(&p.g[n]) {
-                *gk += S::from_f64(gd) * v;
-            }
-        }
-    }
-    (u, grad)
-}
-
-/// The values `ve` at `p`.
-#[inline(always)]
-pub(crate) fn values<S: Scalar, const C: usize, const D: usize, const N: usize>(
-    p: &Point<'_, D, N>,
-    ve: &[S],
-) -> [S; C] {
-    let mut v = [S::zero(); C];
-    for (n, &phi) in p.phi.iter().enumerate() {
-        for (k, vk) in v.iter_mut().enumerate() {
-            *vk += S::from_f64(phi) * ve[n * C + k];
-        }
-    }
-    v
-}
-
-/// The quadrature point of `p` with the solution `u` and its gradient.
-#[inline(always)]
-pub(crate) fn quad_point<S: Scalar, const C: usize, const D: usize, const N: usize>(
-    p: &Point<'_, D, N>,
-    (u, grad): ([S; C], [[S; D]; C]),
-) -> QuadPoint<S, C, D> {
-    QuadPoint {
-        u,
-        grad,
-        x: p.x.map(S::from_f64),
-    }
-}
-
-/// Adds the integrands `r` at `p` against the test functions to `re`.
-#[inline(always)]
-pub(crate) fn project<S: Scalar, const C: usize, const D: usize, const N: usize>(
-    p: &Point<'_, D, N>,
-    r: &Integrands<S, C, D>,
-    re: &mut [S],
-) {
-    for (n, &phi) in p.phi.iter().enumerate() {
-        for k in 0..C {
-            let mut t = S::from_f64(p.w * phi) * r.f0[k];
-            for (&gd, &f) in p.g[n].iter().zip(&r.f1[k]) {
-                t += S::from_f64(p.w * gd) * f;
-            }
-            re[n * C + k] += t;
-        }
-    }
-}
-
-/// The facet point with normal `n` at the quadrature point `p`.
-#[inline(always)]
-pub(crate) fn facet_point_of<S: Scalar, const C: usize, const D: usize>(
-    p: &QuadPoint<S, C, D>,
-    n: &[f64; 3],
-) -> FacetPoint<S, C, D> {
-    FacetPoint {
-        u: p.u,
-        grad: p.grad,
-        x: p.x,
-        n: std::array::from_fn(|d| S::from_f64(n[d])),
-    }
+    core::facets(&s.tables(), c)
 }
 
 /// The matrix of the free values' coupling through cells, and the off-diagonal column of each
@@ -283,28 +64,57 @@ pub(crate) fn create_matrix<T: Scalar>(s: &Space<'_>) -> Result<(CsrMat<T>, Vec<
             s.ghosts()[(slot - owned) as usize]
         }
     };
-    let mut b = MatBuilder::square(s.layout());
-    let (mut rows, mut cols) = (Vec::new(), Vec::new());
-    for c in 0..s.mesh().num_cells() {
-        rows.clear();
-        cols.clear();
+    // The cells of each node, and the node of each owned value.
+    let (nnodes, ncells) = (s.num_nodes(), s.mesh().num_cells());
+    let mut ptr = vec![0usize; nnodes + 1];
+    for c in 0..ncells {
         for &n in s.cell_nodes(c) {
-            for &slot in &s.slots[n as usize * nc..(n as usize + 1) * nc] {
-                if slot >= 0 {
-                    cols.push(global(slot));
-                    if slot < owned {
-                        rows.push(global(slot));
+            ptr[n as usize + 1] += 1;
+        }
+    }
+    for i in 0..nnodes {
+        ptr[i + 1] += ptr[i];
+    }
+    let mut next = ptr.clone();
+    let mut node_cells = vec![0u32; ptr[nnodes]];
+    for c in 0..ncells {
+        for &n in s.cell_nodes(c) {
+            node_cells[next[n as usize]] = c as u32;
+            next[n as usize] += 1;
+        }
+    }
+    let mut node_of = vec![0u32; owned as usize];
+    for (i, &slot) in s.slots.iter().enumerate() {
+        if (0..owned).contains(&slot) {
+            node_of[slot as usize] = (i / nc) as u32;
+        }
+    }
+    // Each owned row: the free values of the nodes that share a cell with its node, sorted.
+    // A fresh stamp per row computed, since one node's rows need not be adjacent.
+    let (mut seen, mut stamp) = (vec![0usize; nnodes], 0);
+    let (mut rowptr, mut columns) = (vec![0usize], Vec::new());
+    let (mut last, mut row) = (u32::MAX, Vec::new());
+    for &node in &node_of {
+        if node != last {
+            last = node;
+            stamp += 1;
+            row.clear();
+            for &c in &node_cells[ptr[node as usize]..ptr[node as usize + 1]] {
+                for &n in s.cell_nodes(c as usize) {
+                    if seen[n as usize] != stamp {
+                        seen[n as usize] = stamp;
+                        let free = &s.slots[n as usize * nc..][..nc];
+                        row.extend(free.iter().filter(|&&v| v >= 0).map(|&v| global(v)));
                     }
                 }
             }
+            row.sort_unstable();
         }
-        for &i in &rows {
-            for &j in &cols {
-                b.insert(i, j, T::zero())?;
-            }
-        }
+        columns.extend_from_slice(&row);
+        rowptr.push(columns.len());
     }
-    let matrix = b.assemble()?;
+    let values = vec![T::zero(); columns.len()];
+    let matrix = CsrMat::from_rows(s.layout(), s.layout(), rowptr, columns, values)?;
     let ghost_cols = s
         .ghosts()
         .iter()

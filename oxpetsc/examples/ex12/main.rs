@@ -13,93 +13,22 @@
 //!   ex12 -dm_plex_filename square.msh -petscspace_degree 2 -snes_monitor -pc_type lu
 //!   mpiexec -n 4 ex12 -dm_plex_filename cube.msh -ksp_type cg -pc_type jacobi
 
+//!
+//! With `-device cuda` (feature `cuda`), the model in `poisson.rs`, which `build.rs` also
+//! compiles for GPUs, assembles residuals, Jacobians, and products on the device.
+
+mod poisson;
+
 use oxpetsc::{
-    Env, FeModel, FeResidual, Integrands, Mesh, NonlinearProblem, NormType, QuadPoint, RealScalar,
-    Result, Scalar, Snes, SpaceBuilder, Vector, bail, cfmt,
+    Env, FeResidual, Mesh, NonlinearProblem, NormType, Result, Snes, SpaceBuilder, Vector, bail,
+    cfmt,
 };
-
-#[derive(Clone, Copy, PartialEq)]
-enum Coefficient {
-    /// `nu = 1`, `u = |x|^2`, `f = 4`.
-    None,
-    /// `nu = x + y`, `u = x^2 + y^2`, `f = 6 (x + y)`.
-    Analytic,
-    /// `nu = |grad u|^2 / 2` (the 4-Laplacian), `u = x^2 + y^2`, `f = 16 (x^2 + y^2)`.
-    Nonlinear,
-    /// `nu = 1` and a steep ball `u = tanh(500 (0.15^2 - |x - 1/2|^2)) + 1`.
-    Ball,
-}
-
-struct Poisson(Coefficient);
-
-const ALPHA: f64 = 500.0;
-const RADIUS2: f64 = 0.15 * 0.15;
-
-/// `tanh(xi)` from the exponential.
-fn tanh<S: Scalar>(xi: S) -> S {
-    let e = (S::from_f64(2.0) * xi).exp();
-    (e - S::one()) / (e + S::one())
-}
-
-impl Poisson {
-    fn exact(&self, x: &[f64]) -> f64 {
-        let r2: f64 = x.iter().map(|&v| v * v).sum();
-        // As in C's ex12, every problem but the ball takes 2/3 |x|^2 in 3-D.
-        match self.0 {
-            Coefficient::Ball => {
-                let r2: f64 = x.iter().map(|&v| (v - 0.5) * (v - 0.5)).sum();
-                (ALPHA * (RADIUS2 - r2)).tanh() + 1.0
-            }
-            _ if x.len() == 3 => 2.0 * r2 / 3.0,
-            _ => r2,
-        }
-    }
-}
-
-impl<const D: usize> FeModel<1, D> for Poisson {
-    fn eval<S: Scalar>(&self, p: &QuadPoint<S, 1, D>, r: &mut Integrands<S, 1, D>) {
-        let g = p.grad[0];
-        match self.0 {
-            Coefficient::None => {
-                r.f0 = [S::from_f64(4.0)];
-                r.f1 = [g];
-            }
-            Coefficient::Analytic => {
-                let nu = p.x[0] + p.x[1];
-                r.f0 = [S::from_f64(6.0) * nu];
-                r.f1 = [g.map(|gd| nu * gd)];
-            }
-            Coefficient::Nonlinear => {
-                let nu = g.iter().fold(S::zero(), |a, &gd| a + gd * gd);
-                r.f0 = [S::from_f64(16.0) * (p.x[0] * p.x[0] + p.x[1] * p.x[1])];
-                r.f1 = [g.map(|gd| S::from_f64(0.5) * nu * gd)];
-            }
-            Coefficient::Ball => {
-                let half = S::from_f64(0.5);
-                let r2 =
-                    p.x.iter()
-                        .fold(S::zero(), |a, &x| a + (x - half) * (x - half));
-                let alpha = S::from_f64(ALPHA);
-                let t = tanh(alpha * (S::from_f64(RADIUS2) - r2));
-                let sech2 = S::one() - t * t;
-                let c = S::from_f64(-2.0 * D as f64 * ALPHA)
-                    - S::from_f64(8.0) * alpha * alpha * r2 * t;
-                r.f0 = [c * sech2];
-                r.f1 = [g];
-            }
-        }
-    }
-
-    fn dirichlet<S: Scalar>(&self, _group: &str, x: &[S; D]) -> [S; 1] {
-        let x: Vec<f64> = x.iter().map(|v| v.re().to_f64()).collect();
-        [S::from_f64(self.exact(&x))]
-    }
-}
+use poisson::{Coefficient, Poisson};
 
 /// The 2-norm of `v` after entries below `1e-10` in magnitude are dropped (PETSc's
 /// `VecFilter`).
 fn filtered_norm(v: &mut Vector<f64>) -> Result<f64> {
-    for x in v.as_mut_slice() {
+    for x in v.host_view_mut().iter_mut() {
         if x.abs() < 1e-10 {
             *x = 0.0;
         }
@@ -124,7 +53,7 @@ fn run<const D: usize>(
     let mut u = space.global_vector();
     let mut snes = Snes::<f64>::new(comm);
     snes.set_from_options(env.options())?;
-    let exact = |x: &[f64]| vec![model.exact(x)];
+    let exact = |x: &[f64]| vec![model.exact::<f64, D>(x.try_into().expect("D coordinates"))];
     let root = comm.rank() == 0;
     if !test {
         snes.solve(&mut residual, &mut u)?;
@@ -161,6 +90,8 @@ fn run<const D: usize>(
 
 fn main() -> Result<()> {
     let env = Env::init()?;
+    // The model's GPU code, for -device cuda.
+    oxpetsc::load_device_kernels(oxpetsc::device_kernels!(poisson));
     let options = env.options();
     let comm = env.world();
     options.section("ex12");

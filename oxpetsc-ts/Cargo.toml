@@ -26,6 +26,7 @@ unstable-problem = []
 
 [dependencies]
 oxpetsc-core.workspace = true
+oxpetsc-kernel.workspace = true
 oxpetsc-vec.workspace = true
 oxpetsc-mat.workspace = true
 oxpetsc-ksp.workspace = true

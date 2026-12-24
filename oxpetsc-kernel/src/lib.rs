@@ -10,12 +10,16 @@
 #[doc(hidden)]
 pub mod device;
 mod dual;
+pub mod fe;
 mod math;
+mod params;
 mod point;
 pub mod scalar;
 
 pub use dual::Dual;
+pub use fe::{FacetPoint, FeModel, FeTerms, FeTimeModel, Integrands, QuadPoint};
 pub use math::CUDA_WRAPPERS;
+pub use params::Params;
 pub use point::{GridPoint, GridShape, Patch, PointFunction, Reach};
 pub use scalar::{GlobalIndex, LocalIndex, RealScalar, Scalar};
 

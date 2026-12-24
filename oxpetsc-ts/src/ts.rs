@@ -945,11 +945,7 @@ impl<T: RealScalar, P: TimeProblem<T>> Ops<T> for StepOps<'_, T, P> {
         z: &Vector<T>,
         x: &mut Vector<T>,
     ) -> Result<bool> {
-        let stage = Stage {
-            part,
-            shift,
-            z: z.cpu()?,
-        };
+        let stage = Stage { part, shift, z };
         let info = self.problem.solve_stage(self.snes, t, stage, x)?;
         self.stats.nonlinear_iterations += info.iterations;
         self.stats.linear_iterations += info.linear_iterations;
@@ -959,7 +955,9 @@ impl<T: RealScalar, P: TimeProblem<T>> Ops<T> for StepOps<'_, T, P> {
     fn error_norm(&self, u: &Vector<T>, y: &Vector<T>) -> Result<f64> {
         let (atol, rtol) = self.tol;
         let mut sums = [0.0, 0.0];
-        for (&u, &y) in u.cpu()?.iter().zip(y.cpu()?) {
+        // Device runs copy both vectors: a reduction kernel can come when adaptive runs need it.
+        let (uh, yh) = (u.host_view(), y.host_view());
+        for (&u, &y) in uh.iter().zip(yh.iter()) {
             let err = (y - u).abs().to_f64();
             let tol = atol + rtol * u.abs().to_f64().max(y.abs().to_f64());
             if tol > 0.0 {
@@ -1205,11 +1203,11 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Run<'a, T, P> {
                     let stage = Stage {
                         part: *part,
                         shift: *shift,
-                        z: tape.value(*z).cpu()?,
+                        z: tape.value(*z),
                     };
                     let tan = Tangent {
                         dp,
-                        dz: Some(get(&tg, *z).cpu()?),
+                        dz: Some(get(&tg, *z)),
                     };
                     let mut rhs = take(pool, du);
                     y.set(T::zero());
@@ -2046,12 +2044,12 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
                     let stage = Stage {
                         part: *part,
                         shift: *shift,
-                        z: tape.value(*z).cpu()?,
+                        z: tape.value(*z),
                     };
                     let tan = match bard {
                         Some(_) => Tangent {
                             dp,
-                            dz: Some(tan_of(*z).cpu()?),
+                            dz: Some(tan_of(*z)),
                         },
                         None => Tangent { dp, dz: None },
                     };

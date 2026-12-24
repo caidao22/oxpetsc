@@ -2,9 +2,9 @@
 //! unknowns, combined additively, multiplicatively, or through a Schur complement.
 
 use crate::{Hierarchy, Ksp, KspType, NullSpace, Pc, PcType};
-use oxpetsc_core::{Options, Prefixed, Result, Scalar, ensure, log_event};
-use oxpetsc_mat::{CsrMat, Operator};
-use oxpetsc_vec::{Layout, Vector};
+use oxpetsc_core::{Options, Prefixed, ReduceOp, Result, Scalar, ensure, log_event};
+use oxpetsc_mat::{CsrMat, Operator, Product, SubmatrixMap, Sum};
+use oxpetsc_vec::{Indices, Layout, Vector};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// A field of the unknowns: a name for its options (`-fieldsplit_<name>_pc_type`) and the
@@ -186,15 +186,17 @@ struct State<T: Scalar> {
     splits: Arc<[Split]>,
     layout: Arc<Layout>,
     layouts: Vec<Arc<Layout>>,
+    // The indices of each field, in the vectors' memory.
+    idx: Vec<Indices>,
     ksps: Vec<Arc<Mutex<Ksp<T>>>>,
     schur: Option<Schur<T>>,
     // The near-null space the solvers have, by address.
     near_null: Option<usize>,
-    // Set by each setup: the diagonal blocks of the operator and of the preconditioner matrix,
-    // and the rows of each field (multiplicative).
-    mats: Vec<Arc<CsrMat<T>>>,
-    pmats: Vec<Arc<CsrMat<T>>>,
-    rows: Vec<Option<CsrMat<T>>>,
+    // Set by each setup: the diagonal blocks of the preconditioner matrix and, if they differ,
+    // of the operator, and the rows of each field after the first (multiplicative).
+    pmats: Vec<Kept<T>>,
+    mats: Option<Vec<Kept<T>>>,
+    rows: Vec<Kept<T>>,
     // The restriction of x and y to each field.
     work: Mutex<Vec<[Vector<T>; 2]>>,
 }
@@ -206,9 +208,9 @@ struct Schur<T: Scalar> {
     solver: Mutex<Ksp<T>>,
     head: Ops<T>,
     // A01, A10, and the assembled approximation, set by each setup.
-    b: Option<CsrMat<T>>,
-    c: Option<CsrMat<T>>,
-    selfp: Option<CsrMat<T>>,
+    b: Kept<T>,
+    c: Kept<T>,
+    selfp: Option<Selfp<T>>,
     // Workspace of the first field: two for the Schur complement, one for the upper solve.
     work: Mutex<[Vector<T>; 3]>,
 }
@@ -350,8 +352,8 @@ impl<T: Scalar> FieldSplit<T> {
                 upper,
                 solver: Mutex::new(solver),
                 head,
-                b: None,
-                c: None,
+                b: Kept(None),
+                c: Kept(None),
                 selfp: None,
                 work: Mutex::new([v.duplicate(), v.duplicate(), v]),
             })
@@ -362,15 +364,20 @@ impl<T: Scalar> FieldSplit<T> {
             .iter()
             .map(|l| [Vector::new(l), Vector::new(l)])
             .collect();
+        let idx = splits
+            .iter()
+            .map(|s| Indices::new(comm, s.indices.clone()))
+            .collect::<Result<_>>()?;
         Ok(State {
             splits,
             layout: layout.clone(),
             layouts,
+            idx,
             ksps,
             schur,
             near_null: None,
-            mats: Vec::new(),
             pmats: Vec::new(),
+            mats: None,
             rows: Vec::new(),
             work: Mutex::new(work),
         })
@@ -414,9 +421,9 @@ impl<T: Scalar> Pc<T> for FieldSplit<T> {
         let near_key = self.near_null.as_ref().map(|n| Arc::as_ptr(n) as usize);
         if rebuild || state.near_null != near_key {
             // Each field's solvers take the near-null vectors restricted to the field.
-            for (f, s) in state.splits.iter().enumerate() {
+            for f in 0..state.splits.len() {
                 let near = match &self.near_null {
-                    Some(ns) => restrict(ns, &s.indices, &state.layouts[f])?,
+                    Some(ns) => restrict(ns, &state.idx[f], &state.layouts[f])?,
                     None => None,
                 };
                 let mut ksps = vec![state.ksps[f].clone()];
@@ -445,43 +452,56 @@ impl<T: Scalar> Pc<T> for FieldSplit<T> {
             pmat
         };
         let (splits, layouts) = (&state.splits, &state.layouts);
-        let sub = |m: &CsrMat<T>, i: usize, j: usize| {
-            m.submatrix(
-                &splits[i].indices,
-                &layouts[i],
-                &splits[j].indices,
-                &layouts[j],
-            )
+        let n = splits.len();
+        let all: Vec<usize> = (0..pmat.rows().local_size()).collect();
+        let sub = |kept: &mut Kept<T>, m: &CsrMat<T>, i: usize, j: Option<usize>| {
+            let (cols, cl) = match j {
+                Some(j) => (splits[j].indices.as_slice(), &layouts[j]),
+                None => (all.as_slice(), pmat.cols()),
+            };
+            kept.update(m, &splits[i].indices, &layouts[i], cols, cl)
         };
-        state.pmats = (0..splits.len())
-            .map(|i| sub(pmat, i, i).map(Arc::new))
-            .collect::<Result<_>>()?;
-        state.mats = if std::ptr::eq(diag, pmat) {
-            state.pmats.clone()
+        // The solvers' references go first, so that refills change the blocks in place.
+        if let Some(schur) = &state.schur {
+            *lock(&schur.head) = None;
+        }
+        state.pmats.resize_with(n, || Kept(None));
+        for (i, k) in state.pmats.iter_mut().enumerate() {
+            sub(k, pmat, i, Some(i))?;
+        }
+        if std::ptr::eq(diag, pmat) {
+            state.mats = None;
         } else {
-            (0..splits.len())
-                .map(|i| sub(diag, i, i).map(Arc::new))
-                .collect::<Result<_>>()?
-        };
-        state.rows.clear();
-        if config.ty == SplitType::Multiplicative {
-            let all: Vec<usize> = (0..pmat.rows().local_size()).collect();
-            state.rows.push(None);
-            for i in 1..splits.len() {
-                let r = off.submatrix(&splits[i].indices, &layouts[i], &all, pmat.cols())?;
-                state.rows.push(Some(r));
+            let mats = state.mats.get_or_insert_with(Vec::new);
+            mats.resize_with(n, || Kept(None));
+            for (i, k) in mats.iter_mut().enumerate() {
+                sub(k, diag, i, Some(i))?;
             }
         }
+        if config.ty == SplitType::Multiplicative {
+            state.rows.resize_with(n, || Kept(None));
+            for (i, k) in state.rows.iter_mut().enumerate().skip(1) {
+                sub(k, off, i, None)?;
+            }
+        } else {
+            state.rows.clear();
+        }
         if let Some(schur) = &mut state.schur {
-            let b = sub(off, 0, 1)?;
-            let c = sub(off, 1, 0)?;
-            schur.selfp = match config.pre {
-                SchurPre::Selfp => Some(selfp(&state.mats[0], &b, &c, &state.mats[1])?),
-                _ => None,
-            };
-            (schur.b, schur.c) = (Some(b), Some(c));
-            *schur.head.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some((state.mats[0].clone(), state.pmats[0].clone()));
+            sub(&mut schur.b, off, 0, Some(1))?;
+            sub(&mut schur.c, off, 1, Some(0))?;
+            let mats = state.mats.as_ref().unwrap_or(&state.pmats);
+            let (a, d) = (mats[0].get(), mats[1].get());
+            match config.pre {
+                SchurPre::Selfp => {
+                    let (b, c) = (schur.b.get(), schur.c.get());
+                    match &mut schur.selfp {
+                        Some(p) => p.update(a, b, c, d)?,
+                        None => schur.selfp = Some(Selfp::new(a, b, c, d)?),
+                    }
+                }
+                _ => schur.selfp = None,
+            }
+            *lock(&schur.head) = Some((a.clone(), state.pmats[0].get().clone()));
         }
         Ok(())
     }
@@ -498,33 +518,33 @@ impl<T: Scalar> Pc<T> for FieldSplit<T> {
         );
         let _e = log_event!("PCApply");
         let mut work = state.work.lock().unwrap_or_else(PoisonError::into_inner);
-        let idx = |f: usize| state.splits[f].indices.as_slice();
+        let idx = |f: usize| &state.idx[f];
         let solve = |f: usize, b: &Vector<T>, x: &mut Vector<T>| {
             lock(&state.ksps[f])
-                .solve_with(&*state.mats[f], Some(&state.pmats[f]), b, x)
+                .solve_with(&**state.mat(f), Some(state.pmat(f)), b, x)
                 .map(|_| ())
         };
         match (&state.schur, self.config.ty) {
             (None, SplitType::Additive) => {
                 for (f, [xf, yf]) in work.iter_mut().enumerate() {
-                    gather(x, idx(f), xf)?;
+                    xf.gather(x, idx(f), false)?;
                     solve(f, xf, yf)?;
-                    scatter(yf, idx(f), y)?;
+                    yf.scatter(idx(f), y)?;
                 }
             }
             (None, _) => {
                 y.set(T::zero());
                 for (f, [xf, yf]) in work.iter_mut().enumerate() {
-                    match &state.rows[f] {
-                        Some(rows) => {
-                            rows.mult(y, xf)?;
+                    match f {
+                        0 => xf.gather(x, idx(f), false)?,
+                        _ => {
+                            state.rows[f].get().mult(y, xf)?;
                             xf.scale(-T::one());
-                            gather_add(x, idx(f), xf)?;
+                            xf.gather(x, idx(f), true)?;
                         }
-                        None => gather(x, idx(f), xf)?,
                     }
                     solve(f, xf, yf)?;
-                    scatter(yf, idx(f), y)?;
+                    yf.scatter(idx(f), y)?;
                 }
             }
             (Some(schur), _) => {
@@ -533,8 +553,8 @@ impl<T: Scalar> Pc<T> for FieldSplit<T> {
                 };
                 let ([xa, ya], [xd, yd]) = (a, d);
                 self.apply_schur(state, schur, x, xa, ya, xd, yd)?;
-                scatter(ya, idx(0), y)?;
-                scatter(yd, idx(1), y)?;
+                ya.scatter(idx(0), y)?;
+                yd.scatter(idx(1), y)?;
             }
         }
         Ok(())
@@ -569,28 +589,25 @@ impl<T: Scalar> FieldSplit<T> {
         xd: &mut Vector<T>,
         yd: &mut Vector<T>,
     ) -> Result<()> {
-        let (ia, id) = (&state.splits[0].indices, &state.splits[1].indices);
-        let (b, c) = (
-            schur.b.as_ref().expect("set up"),
-            schur.c.as_ref().expect("set up"),
-        );
+        let (ia, id) = (&state.idx[0], &state.idx[1]);
+        let (b, c) = (&**schur.b.get(), &**schur.c.get());
         let solve_a = |ksp: &Mutex<Ksp<T>>, rhs: &Vector<T>, out: &mut Vector<T>| {
             lock(ksp)
-                .solve_with(&*state.mats[0], Some(&state.pmats[0]), rhs, out)
+                .solve_with(&**state.mat(0), Some(state.pmat(0)), rhs, out)
                 .map(|_| ())
         };
         let op = Complement {
-            a: &state.mats[0],
-            ap: &state.pmats[0],
+            a: state.mat(0),
+            ap: state.pmat(0),
             b,
             c,
-            d: &state.mats[1],
+            d: state.mat(1),
             inner: &schur.inner,
             work: &schur.work,
         };
         let pre = match self.config.pre {
-            SchurPre::A11 => Some(&*state.pmats[1]),
-            SchurPre::Selfp => schur.selfp.as_ref(),
+            SchurPre::A11 => Some(&**state.pmat(1)),
+            SchurPre::Selfp => schur.selfp.as_ref().map(|p| &**p.sum.matrix()),
             SchurPre::SelfOp => None,
         };
         let solve_s = |rhs: &Vector<T>, out: &mut Vector<T>| {
@@ -603,32 +620,32 @@ impl<T: Scalar> FieldSplit<T> {
         let lower = |ya: &Vector<T>, xd: &mut Vector<T>| -> Result<()> {
             c.mult(ya, xd)?;
             xd.scale(-T::one());
-            gather_add(x, id, xd)
+            xd.gather(x, id, true)
         };
         match self.config.fact {
             SchurFactType::Diag => {
-                gather(x, ia, xa)?;
+                xa.gather(x, ia, false)?;
                 solve_a(ksp_a, xa, ya)?;
-                gather(x, id, xd)?;
+                xd.gather(x, id, false)?;
                 solve_s(xd, yd)?;
                 yd.scale(T::from_f64(self.config.scale));
             }
             SchurFactType::Lower => {
-                gather(x, ia, xa)?;
+                xa.gather(x, ia, false)?;
                 solve_a(ksp_a, xa, ya)?;
                 lower(ya, xd)?;
                 solve_s(xd, yd)?;
             }
             SchurFactType::Upper => {
-                gather(x, id, xd)?;
+                xd.gather(x, id, false)?;
                 solve_s(xd, yd)?;
                 b.mult(yd, xa)?;
                 xa.scale(-T::one());
-                gather_add(x, ia, xa)?;
+                xa.gather(x, ia, true)?;
                 solve_a(ksp_a, xa, ya)?;
             }
             SchurFactType::Full => {
-                gather(x, ia, xa)?;
+                xa.gather(x, ia, false)?;
                 solve_a(ksp_a, xa, ya)?;
                 lower(ya, xd)?;
                 solve_s(xd, yd)?;
@@ -701,70 +718,83 @@ impl<T: Scalar> Pc<T> for KspPc<T> {
     }
 }
 
-/// `A11 - A10 diag(A00)^-1 A01`, assembled.
-fn selfp<T: Scalar>(
-    a: &CsrMat<T>,
-    b: &CsrMat<T>,
-    c: &CsrMat<T>,
-    d: &CsrMat<T>,
-) -> Result<CsrMat<T>> {
-    let inv = a.diagonal_inverse()?;
-    let inv = inv.cpu()?;
-    let mut scaled = b.clone();
-    let (diag, offd) = scaled.blocks_mut();
-    for block in [diag, offd] {
-        let (ptr, _, values) = block.pattern_values_mut();
-        for (i, &s) in inv.iter().enumerate() {
-            for v in &mut values[ptr[i]..ptr[i + 1]] {
-                *v *= s;
-            }
-        }
+/// A submatrix kept with where its values come from, refilled in place while the source's
+/// patterns stay.
+struct Kept<T: Scalar>(Option<(Arc<CsrMat<T>>, SubmatrixMap)>);
+
+impl<T: Scalar> Kept<T> {
+    fn get(&self) -> &Arc<CsrMat<T>> {
+        &self.0.as_ref().expect("set up").0
     }
-    let cb = c.matmul(&scaled)?;
-    // d - cb, row by row.
-    let (mut rowptr, mut cols, mut values) = (vec![0], Vec::new(), Vec::new());
-    for i in 0..d.rows().local_size() {
-        let (r, s) = (d.row(i), cb.row(i));
-        let (mut p, mut q) = (0, 0);
-        while p < r.len() || q < s.len() {
-            let take_r = q == s.len() || (p < r.len() && r[p].0 <= s[q].0);
-            let take_s = p == r.len() || (q < s.len() && s[q].0 <= r[p].0);
-            let col = if take_r { r[p].0 } else { s[q].0 };
-            let mut v = T::zero();
-            if take_r {
-                v += r[p].1;
-                p += 1;
-            }
-            if take_s {
-                v -= s[q].1;
-                q += 1;
-            }
-            cols.push(col);
-            values.push(v);
+
+    /// Sets the submatrix of `m` with the given rows and columns. Collective.
+    fn update(
+        &mut self,
+        m: &CsrMat<T>,
+        rows: &[usize],
+        row_layout: &Arc<Layout>,
+        cols: &[usize],
+        col_layout: &Arc<Layout>,
+    ) -> Result<()> {
+        let fits = self.0.as_ref().is_some_and(|(_, map)| map.fits(m));
+        if m.comm().all_reduce(u64::from(!fits), ReduceOp::Max)? == 0 {
+            let (sub, map) = self.0.as_mut().expect("fits");
+            return m.refill_submatrix(Arc::make_mut(sub), map);
         }
-        rowptr.push(cols.len());
+        self.0 = None;
+        let (sub, map) = m.submatrix_map(rows, row_layout, cols, col_layout)?;
+        self.0 = Some((Arc::new(sub), map));
+        Ok(())
     }
-    CsrMat::from_rows(d.rows(), d.cols(), rowptr, cols, values)
+}
+
+/// `A11 - A10 diag(A00)^-1 A01`, assembled, kept with its patterns.
+struct Selfp<T: Scalar> {
+    product: Product<T>,
+    sum: Sum<T>,
+}
+
+impl<T: Scalar> Selfp<T> {
+    fn new(a: &CsrMat<T>, b: &CsrMat<T>, c: &CsrMat<T>, d: &CsrMat<T>) -> Result<Self> {
+        let product = Product::new(c, &scaled(a, b)?)?;
+        let sum = Sum::new(d, -T::one(), product.matrix())?;
+        Ok(Selfp { product, sum })
+    }
+
+    fn update(&mut self, a: &CsrMat<T>, b: &CsrMat<T>, c: &CsrMat<T>, d: &CsrMat<T>) -> Result<()> {
+        self.product.update(c, &scaled(a, b)?)?;
+        self.sum.update(d, -T::one(), self.product.matrix())
+    }
+}
+
+/// `diag(a)^-1 b`.
+fn scaled<T: Scalar>(a: &CsrMat<T>, b: &CsrMat<T>) -> Result<CsrMat<T>> {
+    let mut s = b.clone();
+    s.diagonal_scale(&a.diagonal_inverse()?)?;
+    Ok(s)
+}
+
+impl<T: Scalar> State<T> {
+    /// The operator's diagonal block of field `f`.
+    fn mat(&self, f: usize) -> &Arc<CsrMat<T>> {
+        self.mats.as_ref().unwrap_or(&self.pmats)[f].get()
+    }
+
+    /// The preconditioner matrix's diagonal block of field `f`.
+    fn pmat(&self, f: usize) -> &Arc<CsrMat<T>> {
+        self.pmats[f].get()
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `xf = x[idx]`.
-fn gather<T: Scalar>(x: &Vector<T>, idx: &[usize], xf: &mut Vector<T>) -> Result<()> {
-    let (x, xf) = (x.cpu()?, xf.cpu_mut()?);
-    for (v, &i) in xf.iter_mut().zip(idx) {
-        *v = x[i];
-    }
-    Ok(())
-}
-
 /// The near-null space restricted to the field with indices `idx`: the vectors that stay
 /// independent there, or `None` if none does. Collective.
 fn restrict<T: Scalar>(
     ns: &NullSpace<T>,
-    idx: &[usize],
+    idx: &Indices,
     layout: &Arc<Layout>,
 ) -> Result<Option<NullSpace<T>>> {
     let mut ones = Vector::new(ns.layout());
@@ -773,7 +803,7 @@ fn restrict<T: Scalar>(
     let mut kept: Vec<Vector<T>> = Vec::new();
     for v in full.chain(ns.vectors()) {
         let mut vf = Vector::new(layout);
-        gather(v, idx, &mut vf)?;
+        vf.gather(v, idx, false)?;
         kept.push(vf);
         match NullSpace::new(layout, false, kept.clone()) {
             Ok(_) => {}
@@ -787,24 +817,6 @@ fn restrict<T: Scalar>(
         true => Ok(None),
         false => NullSpace::new(layout, false, kept).map(Some),
     }
-}
-
-/// `xf += x[idx]`.
-fn gather_add<T: Scalar>(x: &Vector<T>, idx: &[usize], xf: &mut Vector<T>) -> Result<()> {
-    let (x, xf) = (x.cpu()?, xf.cpu_mut()?);
-    for (v, &i) in xf.iter_mut().zip(idx) {
-        *v += x[i];
-    }
-    Ok(())
-}
-
-/// `y[idx] = yf`.
-fn scatter<T: Scalar>(yf: &Vector<T>, idx: &[usize], y: &mut Vector<T>) -> Result<()> {
-    let (yf, y) = (yf.cpu()?, y.cpu_mut()?);
-    for (&v, &i) in yf.iter().zip(idx) {
-        y[i] = v;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -948,17 +960,19 @@ mod tests {
         };
         let ns = NullSpace::new(&layout, false, vec![comp(0)?, comp(1)?, comp(2)?])?;
         let velocity = Layout::from_local(&Comm::serial(), 4)?;
-        let near = restrict(&ns, &[0, 1, 3, 4], &velocity)?.expect("velocity keeps two");
+        let iv = Indices::new(&Comm::serial(), vec![0, 1, 3, 4])?;
+        let ip = Indices::new(&Comm::serial(), vec![2, 5])?;
+        let near = restrict(&ns, &iv, &velocity)?.expect("velocity keeps two");
         assert_eq!(near.vectors().len(), 2);
         let pressure = Layout::from_local(&Comm::serial(), 2)?;
         assert_eq!(
-            restrict(&ns, &[2, 5], &pressure)?.map(|n| n.vectors().len()),
+            restrict(&ns, &ip, &pressure)?.map(|n| n.vectors().len()),
             Some(1)
         );
         // The constants restrict to one vector on each field.
         let ones = NullSpace::<f64>::constant(&layout);
         assert_eq!(
-            restrict(&ones, &[0, 1, 3, 4], &velocity)?.map(|n| n.vectors().len()),
+            restrict(&ones, &iv, &velocity)?.map(|n| n.vectors().len()),
             Some(1)
         );
         Ok(())

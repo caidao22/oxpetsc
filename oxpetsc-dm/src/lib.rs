@@ -36,6 +36,12 @@ pub use mesh::{CellType, Group, Mesh, TENSOR_CORNERS};
 pub use point::{Patch, PointFunction};
 pub use residual::GridResidual;
 pub use vtu::{Location, VtuField};
+#[cfg(feature = "cuda")]
+#[doc(hidden)]
+pub use {
+    cuda::zero_device,
+    device::{find_fe, find_fe_time},
+};
 
 #[cfg(test)]
 mod tests {

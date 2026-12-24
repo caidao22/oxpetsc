@@ -293,6 +293,27 @@ DIAGONAL(d, double)
 DIAGONAL(c, cx<float>)
 DIAGONAL(z, cx<double>)
 
+// The number of rows whose diagonal entry is missing, zero, or below ratio times the row's
+// largest magnitude, added to count[0].
+#define WEAK(S, T) \
+extern "C" __global__ void weak_rows_##S(u64 nrows, const idx* rowptr, const idx* cols, \
+    const T* vals, double ratio, u64* count) { \
+  u64 mine = 0; \
+  LOOP(i, nrows) { \
+    double max = 0, diag = 0; \
+    for (idx k = rowptr[i]; k < rowptr[i + 1]; k++) { \
+      double m = (double)absv(vals[k]); \
+      max = fmax(max, m); \
+      if (cols[k] == (idx)i) diag = m; \
+    } \
+    if (!(diag > 0 && diag >= ratio * max)) mine++; \
+  } \
+  add_count(count, mine); }
+WEAK(s, float)
+WEAK(d, double)
+WEAK(c, cx<float>)
+WEAK(z, cx<double>)
+
 // The number of rows with entries, added to count[0].
 extern "C" __global__ void filled_rows(u64 nrows, const idx* rowptr, u64* count) {
   u64 mine = 0;
@@ -333,6 +354,19 @@ OVERLAP(s, float)
 OVERLAP(d, double)
 OVERLAP(c, cx<float>)
 OVERLAP(z, cx<double>)
+
+// Row scaling, and sums of matrices into a kept pattern: out[map[k]] += a x[k].
+#define SPARSE(S, T) \
+extern "C" __global__ void rowscale_##S(u64 nrows, const idx* rowptr, const T* s, T* v) { \
+  LOOP(i, nrows) { T a = s[i]; for (idx k = rowptr[i]; k < rowptr[i + 1]; k++) v[k] = v[k] * a; } } \
+extern "C" __global__ void zero_##S(u64 n, T* v) { LOOP(i, n) v[i] = mk<T>(0, 0); } \
+extern "C" __global__ void addmap_##S(u64 n, const u64* map, const T* x, \
+    typename real_of<T>::type ar, typename real_of<T>::type ai, T* out) { \
+  T a = mk<T>(ar, ai); LOOP(k, n) out[map[k]] = out[map[k]] + a * x[k]; }
+SPARSE(s, float)
+SPARSE(d, double)
+SPARSE(c, cx<float>)
+SPARSE(z, cx<double>)
 "#;
 
 fn source() -> &'static str {
@@ -1132,6 +1166,42 @@ impl<T: Scalar> DeviceCopy<T> {
         }
     }
 
+    /// Whether a row of the diagonal block has a diagonal entry missing or below `ratio` times
+    /// its largest magnitude ([`crate::weak_diagonal`]), in CUDA memory.
+    pub(crate) fn weak_diagonal(
+        &self,
+        cuda: &Arc<Cuda>,
+        a: &Parts<'_, T>,
+        ratio: f64,
+    ) -> Result<bool> {
+        let s = kernels_for::<T>()?;
+        let guard = self.current(cuda, a)?;
+        let m = guard.as_ref().expect("made by current");
+        let count = DeviceArray::<u64>::zeros(cuda, 1)?;
+        // SAFETY: weak_rows_S reads the rows of the diagonal block below nrows and adds to
+        // count[0].
+        unsafe {
+            launch(
+                cuda,
+                MODULE,
+                source(),
+                &format!("weak_rows_{s}"),
+                m.diag.nrows,
+                &[
+                    KernelArg::U64(m.diag.nrows as u64),
+                    KernelArg::U64(m.diag.rowptr.ptr()),
+                    KernelArg::U64(m.diag.cols.ptr()),
+                    KernelArg::U64(m.diag.values.ptr()),
+                    KernelArg::F64(ratio),
+                    KernelArg::U64(count.ptr()),
+                ],
+            )?;
+        }
+        let mut host = [0];
+        count.copy_to_host(&mut host)?;
+        Ok(host[0] > 0)
+    }
+
     /// The rows (after the first) with the columns of the row before, and with `flags`, a flag
     /// per row (zero for the first) that marks them.
     pub(crate) fn same_rows(
@@ -1859,8 +1929,8 @@ impl<T: Scalar> DevLu<T> {
     }
 }
 
-/// Launches the overlap kernel `name` (`ovl_restrict`, `ovl_prolong`, or `ovl_fill`) for `T`
-/// over `m` entries.
+/// Launches the overlap or sparse kernel `name` (`ovl_restrict`, `ovl_prolong`, `ovl_fill`,
+/// `rowscale`, `zero`, or `addmap`) for `T` over `m` entries.
 ///
 /// # Safety
 ///

@@ -1,8 +1,9 @@
 //! A finite element model on a space, bound to the nonlinear solver.
 
-use crate::cell::{self, Point};
+use crate::cell;
 use crate::{FeModel, Integrands, QuadPoint, Space};
 use oxpetsc_core::{Dual, LocalIndex, RealScalar, Result, Scalar, bail, ensure, log_event};
+use oxpetsc_kernel::fe::cell as kcell;
 use oxpetsc_mat::CsrMat;
 use oxpetsc_snes::NonlinearProblem;
 use oxpetsc_vec::{Layout, Vector};
@@ -71,6 +72,9 @@ pub struct FeResidual<'a, T: RealScalar, M, const C: usize, const D: usize> {
     ghost_cols: Vec<LocalIndex>,
     // Free values on this process, ghosts included, for u and a direction.
     local: RefCell<(Vec<T>, Vec<T>)>,
+    // The model on the communicator's CUDA device, if it has GPU code there.
+    #[cfg(feature = "cuda")]
+    device: RefCell<crate::device::OnDevice>,
 }
 
 impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
@@ -99,11 +103,7 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
                 model.dirichlet(&space.constraint_names()[g as usize], &x)[k as usize]
             })
             .collect();
-        let qp = QuadPoint {
-            u: [T::zero(); C],
-            grad: [[T::zero(); D]; C],
-            x: [T::zero(); D],
-        };
+        let qp = QuadPoint::new([T::zero(); C], [[T::zero(); D]; C], [T::zero(); D]);
         let has_pre = model.eval_preconditioner(&qp, &mut Integrands::new());
         Ok(FeResidual {
             space,
@@ -116,7 +116,28 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
             constant_fields: Vec::new(),
             ghost_cols: Vec::new(),
             local: RefCell::default(),
+            #[cfg(feature = "cuda")]
+            device: RefCell::new(crate::device::OnDevice::Unknown),
         })
+    }
+
+    /// The model on the communicator's CUDA device, or `None` without a device.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if the communicator has a device but the model has no GPU code there
+    /// ([`load_device_kernels`](oxpetsc_dm::load_device_kernels)), `T` is not `f64`, or the
+    /// space mixes degrees.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    fn device(&self) -> Result<Option<std::cell::RefMut<'_, crate::device::DeviceFe>>> {
+        crate::device::OnDevice::open::<T, M>(
+            &self.device,
+            self.space,
+            self.model,
+            || self.bc.iter().map(|b| b.to_f64()).collect(),
+            oxpetsc_dm::find_fe::<M, C, D>,
+        )
     }
 
     /// The space.
@@ -149,7 +170,6 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
     /// # Errors
     ///
     /// - `Incompatible` if `u` does not have the space's layout.
-    /// - `Unsupported` if `u` is in a memory space without CPU kernels.
     /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn nodal_values(&self, u: &Vector<T>) -> Result<Vec<T>> {
@@ -159,7 +179,7 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
             "u does not have the space's layout"
         );
         let mut local = Vec::new();
-        self.space.ghosted(u.cpu()?, &mut local)?;
+        self.space.ghosted(&u.host_view(), &mut local)?;
         Ok(self.space.nodal(|s| self.value(&local, s)))
     }
 
@@ -169,7 +189,6 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
     /// # Errors
     ///
     /// - `Incompatible` if `u` does not have the space's layout.
-    /// - `Unsupported` if `u` is in a memory space without CPU kernels.
     /// - `Comm` if the communication library fails.
     #[track_caller]
     pub fn l2_error(&self, u: &Vector<T>, exact: impl Fn(&[f64]) -> Vec<f64>) -> Result<f64> {
@@ -179,7 +198,7 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
             "u does not have the space's layout"
         );
         let mut local = Vec::new();
-        self.space.ghosted(u.cpu()?, &mut local)?;
+        self.space.ghosted(&u.host_view(), &mut local)?;
         cell::l2_error::<C, D>(self.space, |s| self.value(&local, s).to_f64(), exact)
     }
 
@@ -201,7 +220,7 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
             "u does not have the space's layout"
         );
         let mut local = Vec::new();
-        self.space.ghosted(u.cpu()?, &mut local)?;
+        self.space.ghosted(&u.host_view(), &mut local)?;
         cell::l2_field_errors::<C, D>(self.space, |s| self.value(&local, s).to_f64(), exact)
     }
 
@@ -215,41 +234,6 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
         }
     }
 
-    /// Adds the integrands `eval` gives at `p` against the test functions to `re`.
-    #[inline(always)]
-    fn residual_at<S: Scalar, const N: usize>(
-        p: &Point<'_, D, N>,
-        ue: &[S],
-        re: &mut [S],
-        eval: impl FnOnce(&QuadPoint<S, C, D>, &mut Integrands<S, C, D>),
-    ) {
-        let qp = cell::quad_point(p, cell::interpolate(p, ue));
-        let mut r = Integrands::new();
-        eval(&qp, &mut r);
-        cell::project(p, &r, re);
-    }
-
-    /// Adds the residual of cell `c` and its natural facets with values `ue` (node by node) to
-    /// `re`.
-    #[inline(always)]
-    fn cell_residual<S: Scalar, const N: usize>(&self, c: usize, ue: &[S], re: &mut [S]) {
-        let s = self.space;
-        for q in 0..s.quadrature().len() {
-            let p = cell::cell_point::<D, N>(s, c, q);
-            Self::residual_at(&p, ue, re, |qp, r| self.model.eval(qp, r));
-        }
-        for f in cell::facets(s, c) {
-            let group = &s.natural_names()[f.group];
-            for q in 0..s.facet_quad.len() {
-                let p = cell::facet_point::<D, N>(s, c, f, q);
-                Self::residual_at(&p, ue, re, |qp, r| {
-                    let fp = cell::facet_point_of(qp, &p.n);
-                    self.model.boundary(group, &fp, r)
-                });
-            }
-        }
-    }
-
     /// Calls `out` with the owned entries of `F(u)` in `S`, where `value` gives the free values
     /// on this process and `bc` lifts Dirichlet values.
     fn assemble_residual<S: Scalar>(
@@ -260,6 +244,8 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
     ) {
         let s = self.space;
         let nn = s.tab.nodes;
+        let t = s.tables();
+        let group = |g: u32| s.natural_names()[g as usize].as_str();
         let owned = 0..s.owned_free as i64;
         let (mut ue, mut re) = (vec![S::zero(); nn * C], vec![S::zero(); nn * C]);
         cell::with_nodes!(s, N => {
@@ -273,7 +259,7 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
                     &mut ue,
                 );
                 re.fill(S::zero());
-                self.cell_residual::<S, N>(c, &ue, &mut re);
+                kcell::cell_residual::<S, M, C, D, N>(&t, self.model, group, c, &ue, &mut re);
                 s.fold(&mut re);
                 for (i, &n) in s.cell_nodes(c).iter().enumerate() {
                     for k in 0..C {
@@ -285,87 +271,6 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
                 }
             }
         });
-    }
-
-    /// Adds the cell matrix of the integrands `eval` gives at `p`, at values `ue`, to `ke`, with
-    /// derivatives in `L` dual lanes.
-    #[inline(always)]
-    fn jacobian_at<const L: usize, const N: usize>(
-        p: &Point<'_, D, N>,
-        ue: &[T],
-        ke: &mut [T],
-        eval: impl FnOnce(&QuadPoint<Dual<T, L>, C, D>, &mut Integrands<Dual<T, L>, C, D>),
-    ) {
-        let (u, grad) = cell::interpolate::<T, C, D, N>(p, ue);
-        // Inputs: u[k] in lane k, grad[k][d] in lane C + k D + d.
-        let qp = QuadPoint {
-            u: std::array::from_fn(|k| Dual::<T, L>::variable(u[k], k)),
-            grad: std::array::from_fn(|k| {
-                std::array::from_fn(|d| Dual::variable(grad[k][d], C + k * D + d))
-            }),
-            x: p.x.map(|x| Dual::constant(T::from_f64(x))),
-        };
-        let mut r = Integrands::new();
-        eval(&qp, &mut r);
-        let (phi, g, w) = (p.phi, &p.g, T::from_f64(p.w));
-        let nn = phi.len();
-        let ncols = nn * C;
-        for n in 0..nn {
-            for b in 0..C {
-                // The trial function (n, b) in the inputs: phi_n in lane b, its gradient in the
-                // lanes of grad[b].
-                let trial = |dv: &[T; L]| {
-                    let mut t = dv[b] * T::from_f64(phi[n]);
-                    for e in 0..D {
-                        t += dv[C + b * D + e] * T::from_f64(g[n][e]);
-                    }
-                    t
-                };
-                for a in 0..C {
-                    let a0 = trial(r.f0[a].derivatives()) * w;
-                    let a1: [T; D] = std::array::from_fn(|d| trial(r.f1[a][d].derivatives()) * w);
-                    for m in 0..nn {
-                        let mut v = a0 * T::from_f64(phi[m]);
-                        for d in 0..D {
-                            v += a1[d] * T::from_f64(g[m][d]);
-                        }
-                        ke[(m * C + a) * ncols + n * C + b] += v;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Adds the matrix of cell `c` and its natural facets at values `ue` to `ke`.
-    #[inline(always)]
-    fn cell_jacobian<const L: usize, const N: usize>(
-        &self,
-        c: usize,
-        ue: &[T],
-        ke: &mut [T],
-        pre: bool,
-    ) {
-        let s = self.space;
-        for q in 0..s.quadrature().len() {
-            let p = cell::cell_point::<D, N>(s, c, q);
-            if pre {
-                Self::jacobian_at::<L, N>(&p, ue, ke, |qp, r| {
-                    self.model.eval_preconditioner(qp, r);
-                });
-            } else {
-                Self::jacobian_at::<L, N>(&p, ue, ke, |qp, r| self.model.eval(qp, r));
-            }
-        }
-        for f in cell::facets(s, c) {
-            let group = &s.natural_names()[f.group];
-            for q in 0..s.facet_quad.len() {
-                let p = cell::facet_point::<D, N>(s, c, f, q);
-                Self::jacobian_at::<L, N>(&p, ue, ke, |qp, r| {
-                    let fp = cell::facet_point_of(qp, &p.n);
-                    self.model.boundary(group, &fp, r)
-                });
-            }
-        }
     }
 
     /// Fills `j`, a matrix of the problem's pattern, with the Jacobian at `u`, or with the
@@ -403,6 +308,8 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
         let mut ue = vec![T::zero(); n];
         let mut ke = vec![T::zero(); n * n];
         let (mut rows, mut cols) = (vec![-1_i64; n], vec![-1_i64; n]);
+        let t = s.tables();
+        let group = |g: u32| s.natural_names()[g as usize].as_str();
         cell::with_nodes!(s, N => {
             for c in 0..s.mesh().num_cells() {
                 cell::rows_cols(s, &self.ghost_cols, c, &mut rows, &mut cols);
@@ -411,7 +318,9 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
                 }
                 s.cell_values(c, |slot| self.value(u, slot), &mut ue);
                 ke.fill(T::zero());
-                self.cell_jacobian::<L, N>(c, &ue, &mut ke, pre);
+                kcell::cell_jacobian::<T, M, C, D, L, N>(
+                    &t, self.model, group, c, &ue, 0..nn, &mut ke, pre,
+                );
                 s.fold_matrix(&mut ke);
                 cell::scatter(
                     (drowptr, dcols),
@@ -429,6 +338,30 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
     }
 }
 
+/// `v` as a vector of `f64`, which it is when the device runs the model.
+#[cfg(feature = "cuda")]
+pub(crate) fn as_f64<T: RealScalar>(v: &Vector<T>) -> &Vector<f64> {
+    (v as &dyn std::any::Any)
+        .downcast_ref()
+        .expect("the device runs models of f64")
+}
+
+/// As [`as_f64`], for writing.
+#[cfg(feature = "cuda")]
+pub(crate) fn as_f64_mut<T: RealScalar>(v: &mut Vector<T>) -> &mut Vector<f64> {
+    (v as &mut dyn std::any::Any)
+        .downcast_mut()
+        .expect("the device runs models of f64")
+}
+
+/// `j` as a matrix of `f64`, which it is when the device runs the model.
+#[cfg(feature = "cuda")]
+pub(crate) fn mat_f64<T: RealScalar>(j: &mut CsrMat<T>) -> &mut CsrMat<f64> {
+    (j as &mut dyn std::any::Any)
+        .downcast_mut()
+        .expect("the device runs models of f64")
+}
+
 impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearProblem<T>
     for FeResidual<'_, T, M, C, D>
 {
@@ -438,6 +371,10 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
 
     fn residual(&self, u: &Vector<T>, f: &mut Vector<T>) -> Result<()> {
         let _e = log_event!("FEResidual");
+        #[cfg(feature = "cuda")]
+        if let Some(mut d) = self.device()? {
+            return d.residual(self.space, as_f64(u), as_f64_mut(f), None);
+        }
         let mut local = self.local.borrow_mut();
         self.space.ghosted(u.cpu()?, &mut local.0)?;
         let u = &local.0;
@@ -464,6 +401,24 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
     fn jacobian(&mut self, u: &Vector<T>) -> Result<()> {
         let _e = log_event!("FEJacobianAD");
         self.create_matrix()?;
+        #[cfg(feature = "cuda")]
+        drop(self.device()?);
+        #[cfg(feature = "cuda")]
+        if let crate::device::OnDevice::Yes(d) = self.device.get_mut() {
+            for (m, pre) in [(&mut self.matrix, false), (&mut self.pre_matrix, true)] {
+                if let Some(j) = m.as_mut() {
+                    d.jacobian(
+                        self.space,
+                        as_f64(u),
+                        mat_f64(j),
+                        &self.ghost_cols,
+                        pre,
+                        None,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
         let mut j = self.matrix.take().expect("created above");
         let result = self.fill_jacobian(u, &mut j, false);
         self.matrix = Some(j);
@@ -505,6 +460,10 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
 
     fn product(&self, u: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         let _e = log_event!("MatMultAD");
+        #[cfg(feature = "cuda")]
+        if let Some(mut d) = self.device()? {
+            return d.product(self.space, as_f64(u), as_f64(a), as_f64_mut(y), None);
+        }
         let mut local = self.local.borrow_mut();
         let (u_local, a_local) = &mut *local;
         self.space.ghosted(u.cpu()?, u_local)?;

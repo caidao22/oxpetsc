@@ -17,120 +17,24 @@
 //!
 //!   ex17 -dm_plex_filename square.msh -sol_type elas_quad -displacement_petscspace_degree 2
 //!   ex17 -dm_plex_filename box.msh -sol_type elas_axial_disp -pc_type lu -dmsnes_check
+//!
+//! With `-device cuda` (feature `cuda`), the model in `elasticity.rs`, which `build.rs` also
+//! compiles for GPUs, assembles residuals, Jacobians, and products on the device.
 
+mod elasticity;
+
+use elasticity::{Elasticity, Solution};
 use oxpetsc::{
-    Env, FacetPoint, FeModel, FeResidual, Integrands, Mesh, NonlinearProblem, NormType, QuadPoint,
-    RealScalar, Result, Scalar, Snes, SpaceBuilder, Vector, bail, cfmt,
+    Env, FeResidual, Mesh, NonlinearProblem, NormType, Result, Snes, SpaceBuilder, Vector, bail,
+    cfmt,
 };
-use std::f64::consts::PI;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Solution {
-    VlapQuad,
-    ElasQuad,
-    VlapTrig,
-    ElasTrig,
-    AxialDisp,
-    UniformStrain,
-    MassQuad,
-}
-
-struct Elasticity {
-    sol: Solution,
-    mu: f64,
-    lambda: f64,
-    n: f64,
-}
-
-impl Elasticity {
-    fn exact(&self, x: &[f64]) -> Vec<f64> {
-        let d = x.len();
-        let (mu, lambda, n) = (self.mu, self.lambda, self.n);
-        let mut u = vec![0.0; d];
-        match self.sol {
-            Solution::VlapQuad | Solution::ElasQuad | Solution::MassQuad => {
-                u[0] = x[0] * x[0];
-                for i in 1..d {
-                    u[i] = x[i] * x[i] - 2.0 * x[i - 1] * x[i];
-                }
-            }
-            Solution::VlapTrig | Solution::ElasTrig => {
-                u[0] = (2.0 * PI * x[0]).sin();
-                for i in 1..d {
-                    u[i] = (2.0 * PI * x[i]).sin() - 2.0 * x[i - 1] * x[i];
-                }
-            }
-            Solution::AxialDisp => {
-                let s = 4.0 * mu * (lambda + mu);
-                u[0] = -(lambda + 2.0 * mu) / s * n * x[0];
-                u[1] = lambda / s * n * x[1];
-            }
-            Solution::UniformStrain => {
-                u[0] = 0.1 * x[0] + 0.3 * x[1];
-                u[1] = 0.3 * x[0] + 0.25 * x[1];
-            }
-        }
-        u
-    }
-}
-
-impl<const D: usize> FeModel<D, D> for Elasticity {
-    fn eval<S: Scalar>(&self, p: &QuadPoint<S, D, D>, r: &mut Integrands<S, D, D>) {
-        let (mu, lambda) = (S::from_f64(self.mu), S::from_f64(self.lambda));
-        let g = &p.grad;
-        let two_pi = S::from_f64(2.0 * PI);
-        let fact = S::from_f64(4.0 * PI * PI);
-        match self.sol {
-            Solution::VlapQuad | Solution::VlapTrig => r.f1 = *g,
-            Solution::MassQuad => {
-                let x: Vec<f64> = p.x.iter().map(|v| v.re().to_f64()).collect();
-                let e = self.exact(&x);
-                r.f0 = std::array::from_fn(|c| p.u[c] - S::from_f64(e[c]));
-            }
-            _ => {
-                let div = (0..D).fold(S::zero(), |a, d| a + g[d][d]);
-                r.f1 = std::array::from_fn(|c| {
-                    std::array::from_fn(|d| {
-                        let s = mu * (g[c][d] + g[d][c]);
-                        if c == d { s + lambda * div } else { s }
-                    })
-                });
-            }
-        }
-        for d in 0..D {
-            let last = d == D - 1;
-            r.f0[d] += match self.sol {
-                Solution::VlapQuad => S::from_f64(2.0),
-                Solution::ElasQuad if last => S::from_f64(2.0) * lambda + S::from_f64(4.0) * mu,
-                Solution::ElasQuad => S::from_f64(2.0) * mu,
-                Solution::VlapTrig => -fact * (two_pi * p.x[d]).sin(),
-                Solution::ElasTrig => {
-                    let s = -(S::from_f64(2.0) * mu + lambda) * fact * (two_pi * p.x[d]).sin();
-                    if last {
-                        s
-                    } else {
-                        s - S::from_f64(2.0) * (mu + lambda)
-                    }
-                }
-                _ => S::zero(),
-            };
-        }
-    }
-
-    fn dirichlet<S: Scalar>(&self, _group: &str, x: &[S; D]) -> [S; D] {
-        let x: Vec<f64> = x.iter().map(|v| v.re().to_f64()).collect();
-        let e = self.exact(&x);
-        std::array::from_fn(|c| S::from_f64(e[c]))
-    }
-
-    fn boundary<S: Scalar>(
-        &self,
-        _group: &str,
-        _p: &FacetPoint<S, D, D>,
-        r: &mut Integrands<S, D, D>,
-    ) {
-        // The traction -N e_x on the right side.
-        r.f0[0] = S::from_f64(self.n);
+/// The exact solution at `x`, on the host.
+fn exact(model: &Elasticity, x: &[f64]) -> Vec<f64> {
+    match *x {
+        [a, b] => model.exact(&[a, b]).to_vec(),
+        [a, b, c] => model.exact(&[a, b, c]).to_vec(),
+        _ => unreachable!("2-D and 3-D meshes"),
     }
 }
 
@@ -143,8 +47,8 @@ fn check<const D: usize>(
     let space = problem.space();
     let comm = space.layout().comm().clone();
     let mut u = space.global_vector();
-    space.interpolate(|x| model.exact(x), &mut u)?;
-    let error = problem.l2_error(&u, |x| model.exact(x))?;
+    space.interpolate(|x| exact(model, x), &mut u)?;
+    let error = problem.l2_error(&u, |x| exact(model, x))?;
     let mut r = space.global_vector();
     problem.residual(&u, &mut r)?;
     let rnorm = r.norm(NormType::Two)?;
@@ -226,6 +130,8 @@ fn run<const D: usize>(
 
 fn main() -> Result<()> {
     let env = Env::init()?;
+    // The model's GPU code, for -device cuda.
+    oxpetsc::load_device_kernels(oxpetsc::device_kernels!(elasticity));
     let options = env.options();
     options.section("ex17");
     let file: String = options.read("dm_plex_filename", String::new(), "Gmsh mesh file")?;

@@ -19,4 +19,4 @@ pub use reduce::{PendingDot, PendingNorm, Reduced, Reductions};
 #[cfg(feature = "cuda")]
 pub use sf::{DeviceGather, SfDeviceBcast, SfDeviceBuffers};
 pub use sf::{Sf, SfBcast};
-pub use vector::{HostView, HostViewMut, NormType, Vector};
+pub use vector::{HostView, HostViewMut, Indices, NormType, Vector};

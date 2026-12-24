@@ -266,6 +266,11 @@ impl Quadrature {
         &self.weights
     }
 
+    /// The barycentric coordinates of all points, `dim + 1` each; empty on squares and cubes.
+    pub(crate) fn barycentrics(&self) -> &[f64] {
+        &self.bary
+    }
+
     /// Points without weights on the reference simplex, square, or cube, `dim` reference
     /// coordinates each, to evaluate a basis at.
     pub(crate) fn at_points(dim: usize, tensor: bool, points: Vec<f64>) -> Quadrature {

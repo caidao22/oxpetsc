@@ -193,6 +193,8 @@ EXAMPLES = {
                     ("cg+gmg", f"-ksp_type cg -pc_type mg -ksp_rtol 1e-8 {GMG}",
                      f"-ksp_type cg -pc_type mg -ksp_rtol 1e-8 {GMG} {GMG_C}")],
         "grids": "petscspace_degree",
+        "gpu_grids": "petscspace_degree",
+        "c_gpu": "-dm_vec_type cuda -dm_mat_type aijcusparse",
         "iterations": r"iterations (\d+)",
         # oxpetsc's BoomerAMG and smoothed aggregation against PCHYPRE.
         "hypre_events": ["SNESSolve", "KSPSolve", "PCSetUp", "PCApply"],
@@ -220,6 +222,8 @@ EXAMPLES = {
                      f"{GMG}", f"-sol_type elas_quad -ksp_type cg -pc_type mg -ksp_rtol 1e-8 "
                      f"{GMG} {GMG_C}")],
         "grids": "displacement_petscspace_degree",
+        "gpu_grids": "displacement_petscspace_degree",
+        "c_gpu": "-dm_vec_type cuda -dm_mat_type aijcusparse",
         "iterations": r"iterations (\d+)",
         # PCHYPRE takes the components from the matrix's block size; oxpetsc from {dim}.
         "hypre_events": ["SNESSolve", "KSPSolve", "PCSetUp", "PCApply"],
@@ -249,6 +253,8 @@ EXAMPLES = {
             f"{EX62_SCHUR} -pc_fieldsplit_schur_factorization_type full "
             "-fieldsplit_velocity_pc_type gamg -dm_refine 2")],
         "grids": "taylor-hood",
+        "gpu_grids": "taylor-hood",
+        "c_gpu": "-dm_vec_type cuda -dm_mat_type aijcusparse",
         "coarsen": 2,
         "iterations": r"iterations (\d+)",
     },
@@ -264,6 +270,8 @@ EXAMPLES = {
             ("euler+lump", "-explicit -ts_type euler -ts_max_steps 100 -ts_time_step 1e-7"),
         ],
         "grids": "temp_petscspace_degree",
+        "gpu_grids": "temp_petscspace_degree",
+        "c_gpu": "-dm_vec_type cuda -dm_mat_type aijcusparse",
         "iterations": r"iterations (\d+)",
     },
     # Finite volumes: shallow water with walls, 20 SSP steps (rks2, 5 stages) at cfl 3.6. The
@@ -288,6 +296,11 @@ EXAMPLES = {
         "iterations": None,
     },
 }
+# On the GPU, the finite element examples run Jacobi and smoothed aggregation (against GAMG).
+for _name, _keep in [("ex12", "cg+jacobi cg+sa"), ("ex17", "elas+cg elas+sa"),
+                     ("ex45", "beuler+cg euler+lump"), ("ex62", "full+sa lower+sa")]:
+    EXAMPLES[_name]["gpu_configs"] = [c for c in EXAMPLES[_name]["configs"]
+                                      if c[0] in _keep.split()]
 # Meshes for the finite element examples: a name, the .geo file, and Gmsh's size factor. The
 # square has about 190,000 triangles and the cube about 330,000 tetrahedra; the quadrilateral and
 # hexahedral meshes have about as many degree-1 unknowns (183,000 and 32,000). MESHES selects
@@ -383,10 +396,11 @@ def best(cmd, parse, pattern):
         runs.append((its, parse(out)))
         if slow:
             break
-    its = {r[0] for r in runs}
-    assert len(its) == 1, f"iterations vary: {its}"
+    # Atomic adds on the GPU can move the count by a few in a thousand.
+    its = [r[0] for r in runs]
+    assert max(its) - min(its) <= max(1, min(its) // 500), f"iterations vary: {set(its)}"
     keys = runs[0][1].keys()
-    return its.pop(), {k: min(r[1][k] for r in runs) for k in keys}
+    return min(its), {k: min(r[1][k] for r in runs) for k in keys}
 
 
 def main():
@@ -461,8 +475,11 @@ def main():
                 if c_only:  # separate options for each side
                     common, ox_only, c_only = "", common, c_only[0].split()
                 args = [*grid_opts.split(), *common.split(), "-log_view", *fe_opts]
-                ic, c = best([mpiexec, "-n", str(np), c_ex, *args, *c_only, *c_gpu, *c_opts,
-                              *C_OPTS], parse_c_ex, ex["iterations"])
+                try:
+                    ic, c = best([mpiexec, "-n", str(np), c_ex, *args, *c_only, *c_gpu, *c_opts,
+                                  *C_OPTS], parse_c_ex, ex["iterations"])
+                except subprocess.CalledProcessError:  # C fails (GAMG runs out of GPU memory)
+                    ic, c = "-", {}
                 io, o = best([mpiexec, "-n", str(np), ox_ex, *args, *ox_gpu, *ox_only.split()],
                              parse_ox_ex, ex["iterations"])
                 its = str(ic) if ic == io else f"{ic}/{io}"
@@ -470,6 +487,8 @@ def main():
                 for k in cols:
                     if k in c and k in o:
                         cells.append(f"{c[k]:6.3f} {o[k]:6.3f} {o[k] / c[k]:4.2f}")
+                    elif k in o and not c:
+                        cells.append(f"{'-':>6} {o[k]:6.3f} {'-':>4}")
                     else:
                         cells.append(f"{'-':>17}")
                 print(f"{np:>2} {grid:>9} {config:<10} {its:>4}  " + "  ".join(cells), flush=True)

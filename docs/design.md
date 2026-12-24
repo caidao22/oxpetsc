@@ -953,9 +953,10 @@ G1 and G2 come before M3.
     on `CsrMat`, which every operator type would need, and removing them in every method
     (the projected-Krylov approach), which departs from C's iterates.
 19. **Decided: multigrid in CUDA memory** (2026-12-16). The setup and the cycle run on the
-    device. Galerkin products take their pattern from cuSPARSE's SpGEMM and their values from
-    our kernel, one warp per row and one lane per entry, each entry summed in the host's
-    order, so they agree with the host to the bit. Transposes use cuSPARSE's csr2csc; `Da`
+    device. Galerkin products take their pattern from our own symbolic SpGEMM (decision 34)
+    and their values from our kernel, one warp per row and one lane per entry, each entry
+    summed in the host's order, so they agree with the host to the bit; rows of A with 64
+    entries or more on average take a block per row and atomic adds, whose order varies. Transposes use cuSPARSE's csr2csc; `Da`
     interpolations and smoothed aggregation (strength graph, aggregation, tentative
     interpolation, smoothing) have their own kernels. A matrix built on the device has no
     host copy until something reads one, which downloads it once. The cycle runs Chebyshev
@@ -982,8 +983,8 @@ G1 and G2 come before M3.
     per residual (a folder and manifest per application); compiling the residual at run time
     (rustc on every machine that runs it); colored passes with fewer derivatives per point
     (one residual evaluation per color); and the Jacobian on the host (a copy per Newton
-    step). Arithmetic gives the host's bits; `exp` and other libdevice functions may differ
-    from the host's by an ulp. As built: the program loads the PTX with
+    step). Arithmetic agrees with the host's to rounding: the GPU contracts multiplies and adds
+    (since 2026-12-23), and `exp` and other libdevice functions may differ by an ulp. As built: the program loads the PTX with
     `load_device_kernels(device_kernels!(file))`, which keys it by the function's type, and
     `GridResidual` on a communicator with a device runs the function there or reports why it
     cannot (no code, or a scalar other than `f64`); there is no host fallback, since the
@@ -1274,6 +1275,65 @@ G1 and G2 come before M3.
     inverse permutation of the matrix's, with the scalings swapped, but oxpetsc's adjoints
     solve with explicit transposes (no `PCApplyTranspose`), so each gets its own.
 
+34. **Decided: FE assembly in CUDA memory, by atomic adds** (2026-12-23). With `-device
+    cuda`, `FeResidual` evaluates the residual, the AD product, and the AD Jacobian on the
+    device from the model compiled to PTX, as grids do (decision 20).
+    - `FeModel`, `QuadPoint`, `FacetPoint`, and `Integrands` move to `oxpetsc-kernel` (no_std)
+      and are re-exported from oxpetsc-fe; so is the per-cell core (geometry, interpolation,
+      projection). `oxpetsc_build::fe_models(file, &[(name, C, D)])` compiles a model file;
+      `dirichlet` stays on the host, called once at setup.
+    - The space's tables (cell nodes, slots, geometry, tabulations, facets) go to the device
+      once. One launch takes the cells in mesh order (RCM, decision 25) and adds atomically
+      into the owned slots and the matrix values. A group of 1 to 32 threads takes a cell, a
+      thread a quadrature point for the integrands and a row for the element matrix, which it
+      sums in registers and merges into the CSR row through the cell's columns sorted in
+      shared memory. Groups take a lane per value or point, rounded up to a power of two
+      (4 for P1 tetrahedra, 8 for Q1 hexahedra, 16 for P2 tetrahedra, 32 for Q2 hexahedra),
+      and no more blocks run than fit at once. The pattern is built on the host from the
+      node graph and uploaded once.
+    - Atomic sums vary in the last place from run to run. `-fe_device_assembly colors` repeats
+      them: cells sorted by greedy colors (no two of a color share a node), a launch per
+      color, each with the narrowest groups that fill the device. On ex12 (CG with Jacobi,
+      one process), atomics take 0.21 to 0.74 of the colors' time for the Jacobian and 0.15 to
+      0.62 for the residual; on a Q2 hexahedral mesh the Jacobian takes 2.7 ms against 12.8.
+      Iterations do not change.
+    - The Rust loops and the NVRTC kernels that call them are merged into one PTX module and
+      compiled as a whole program, so ptxas inlines the loops. Linked separately (`cuLink`
+      or nvJitLink compile each input on its own), each call saved 800 bytes of registers to
+      local memory per thread: the P1 residual used 255 registers and took 4.3 ms on ex12's
+      cube, and now uses 158 to 196 and takes 1.4 ms with colors (0.9 ms with atomics).
+    - SNES first (ex12, ex17); then TS (ex45), whose models need `FeOde` on the device; then
+      mixed spaces and field split (ex62).
+    - As built for ex12 (2026-12-23): host and GPU take the same iterations on the test
+      meshes (P1 and P2, all cell types, 1, 2, and 4 processes). On a Q2 hexahedral mesh
+      (232k rows, 15M nonzeros, CG with Jacobi, one process) against C's CUDA build:
+      SNESSolve 0.20 s against 3.67 s, the Jacobian 0.027 s, two residuals 0.018 s, KSPSolve
+      0.12 s against 0.16 s. The Jacobian kernel takes 34 ms (57 before contraction and the
+      merged rows); a register cap (96 to 168) did not help.
+    - ex17, ex45, and ex62 followed: `FeOde` on the device, mixed spaces, and field split in
+      CUDA memory (index sets, submatrices refilled in place, `Sum` for `selfp`). Element
+      matrices larger than shared memory (Stokes on Q2 hexahedra) keep their rows in global
+      memory.
+    - Smoothed aggregation on Q2 elasticity (hexahedra, 757k rows) took 13.4 s to set up on
+      the device, mostly cuSPARSE's SpGEMM. Its pattern is now our own: a row's columns hash
+      into a 1024-slot shared table (a warp per row), an 8192-slot one (a block per row), or
+      a global slab, each a count pass and a fill pass, then a warp sort per row. Values come
+      from the product kernel, a block per row with atomic adds when A has 64 or more
+      entries a row. The strength graph merges sorted runs instead of sorting pairs (0.85 to
+      0.10 s), and `concat` builds patterns only. Setup takes 2.2 s, the whole solve 2.7 s.
+    - Results on one RTX 3090 against C's CUDA build (`bench.py`, `GPU=1`, atomic adds): ex12
+      totals 0.06 to 0.21 of C's time, SNESSolve 0.01 to 0.13, KSPSolve 0.35 to 0.80; ex17
+      totals 0.05 to 0.17, SNESSolve 0.03 to 0.08, KSPSolve 0.72 to 0.87 (GAMG runs out of
+      memory on the cube P2, Q2 quadrilateral, and Q2 hexahedral meshes, where ours takes 0.6
+      to 2.7 s); ex45 totals 0.01 to 0.16, KSPSolve 0.65 to 0.80 in 2-D and 0.81 to 1.13 in
+      3-D (1.08 to 2.28 before the merged module and atomics; the cube P2's 10 solves take
+      0.06 s each); ex62 totals 0.19 to 0.43, SNESSolve 0.20 to 0.49, KSPSolve 0.80 to 1.21,
+      where the Schur solves, not assembly, take the time.
+
+    The alternatives were assembly on the host with copies of the vector and the matrix, which
+    C's CUDA build does (DMPlex assembles on the host), and atomic adds, which are faster per
+    launch but change the order of the sums from run to run.
+
 ## 15. GPUs
 
 NVIDIA GPUs come first, through CUDA. The design keeps the parts of PETSc and other libraries
@@ -1464,7 +1524,7 @@ this one has one. GPU-aware MPI came in G3.
   are raw bytes, since cudarc has no device representation of `Complex`. Elementwise kernels
   were compiled without contracting multiplies and adds, to give the CPU's bits; since
   2026-12-22 they contract (`--fmad=true`), which saves 1 percent on ex2's CG and 3 to 5
-  percent on ex19 and ex29. Pointwise functions in Rust still give the host's bits. Reductions sum over a grid that depends only on the length, so
+  percent on ex19 and ex29. Pointwise functions in Rust contract too (since 2026-12-23). Reductions sum over a grid that depends only on the length, so
   they repeat exactly on any GPU, unlike cuBLAS, whose order depends on the number of SMs.
   Device allocation failure panics, as host allocation aborts; launch errors are recorded and
   returned by the next operation that returns a `Result`. `make check-cuda` runs the GPU tests.
@@ -1539,7 +1599,7 @@ kernels halved them on any number of processes (chosen 2026-12-17).
 - Matrices built on the device (`CsrMat::from_device_rows`, products, transposes) keep only
   the device copy; `blocks()` downloads the host blocks once on first use.
 - First products: B's remote rows are gathered on the device, A's blocks and B's rows are
-  joined into one CSR each, cuSPARSE's SpGEMM gives the pattern, rows are split into the
+  joined into one CSR each, our symbolic SpGEMM gives the pattern, rows are split into the
   diagonal and off-diagonal blocks on the device (off-process columns numbered on the host),
   and our values kernel fills them in the host's order. Transposes: the diagonal block by
   csr2csc, the off-diagonal block through the host when it has entries.
@@ -1548,9 +1608,9 @@ kernels halved them on any number of processes (chosen 2026-12-17).
   through the graph's star forest), tentative interpolation from per-aggregate Gram matrices,
   and smoothing with Jacobi or node-block scaling. Diagonal inverses and node-block inverses
   are computed there.
-- The stream-ordered memory pool keeps freed memory: SpGEMM asks for buffers of 1.5 GB at
-  2049x2049, and with the default release threshold the pool returned them at each
-  synchronization, so mapping them again took 40 ms per product.
+- The stream-ordered memory pool keeps freed memory: cuSPARSE's SpGEMM (used until decision
+  34) asked for buffers of 1.5 GB at 2049x2049, and with the default release threshold the
+  pool returned them at each synchronization, so mapping them again took 40 ms per product.
 - Coarse solvers: each process's rows of the coarse inverse, from transposed faer solves and
   applied in one kernel (`DenseRows`, the default up to 4096 rows), cuSOLVER's dense LU
   (`dense-lu`), or the host LU (`lu`, the default above 4096 rows).
@@ -1591,10 +1651,12 @@ kernels halved them on any number of processes (chosen 2026-12-17).
   residual, the AD product (on `Dual<f64, 1>`), and the AD Jacobian passes as `extern "C"`
   functions, and `Cuda::linked_function` links them with CUDA C entry points and the math
   wrappers (`CUDA_WRAPPERS`, libdevice) by `cuLink`, cached on disk. The ghost update stays on
-  the device: owned rows copied by a kernel, ghosts through the star forest. LLVM writes
-  `add.rn` and `mul.rn`, so nothing is contracted, and `gpu-check` finds residuals, Jacobians,
-  and products equal to the host's bit for bit (2-D box and star stencils of widths 1 to 3,
-  periodic or not, and a 3-D grid, on 1 to 4 processes).
+  the device: owned rows copied by a kernel, ghosts through the star forest. Stable Rust has
+  no fused multiply-add, and LLVM writes `add.rn` and `mul.rn`, which forbid contraction;
+  `oxpetsc-build` strips the rounding modes from the PTX so ptxas fuses them (FE Jacobians
+  take 0.63 of the time), and the CUDA C entry points contract too. `gpu-check` finds
+  residuals, Jacobians, and products equal to the host's to rounding (2-D box and star
+  stencils of widths 1 to 3, periodic or not, and a 3-D grid, on 1 to 4 processes).
 - ex19 runs its residual, AD Jacobian, and AD products on the device, also for rediscretized
   coarse Jacobians. Against C's CUDA build, with C's finite-difference Jacobian
   (`GPU=1 scripts/compare-snes.py ex19`): 126 configurations (Jacobi, block Jacobi, multigrid,

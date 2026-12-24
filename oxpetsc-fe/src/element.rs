@@ -44,6 +44,21 @@ pub(crate) struct Tabulation {
 }
 
 impl Tabulation {
+    /// The tabulations `tabs`, of the same nodes, one after another.
+    pub(crate) fn concat(tabs: impl Iterator<Item = Tabulation>) -> Tabulation {
+        let mut all = Tabulation {
+            nodes: 0,
+            values: Vec::new(),
+            grads: Vec::new(),
+        };
+        for t in tabs {
+            all.nodes = t.nodes;
+            all.values.extend(t.values);
+            all.grads.extend(t.grads);
+        }
+        all
+    }
+
     /// The basis of `cell` of `degree` at the points of `quad`, a rule on the same reference cell.
     pub(crate) fn new(cell: CellType, degree: usize, quad: &Quadrature) -> Tabulation {
         if cell.is_simplex() {

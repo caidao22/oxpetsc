@@ -16,10 +16,11 @@ mod node_blocks;
 mod operator;
 mod overlap;
 mod product;
+mod sum;
 mod transpose;
 
 pub use csr::Csr;
-pub use csr_mat::{CsrMat, InsertMode, JacobiStep, MatBuilder};
+pub use csr_mat::{CsrMat, InsertMode, JacobiStep, MatBuilder, SubmatrixMap};
 #[cfg(feature = "cuda")]
 pub use cuda::{DeviceBlock, DeviceRows};
 pub use dense::{DenseLu, DenseRows};
@@ -30,4 +31,5 @@ pub use node_blocks::NodeBlocks;
 pub use operator::Operator;
 pub use overlap::Overlap;
 pub use product::Product;
+pub use sum::Sum;
 pub use transpose::Transposer;

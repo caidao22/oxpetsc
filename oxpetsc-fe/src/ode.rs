@@ -77,6 +77,11 @@ pub struct FeOde<'a, T: RealScalar, M, const C: usize, const D: usize> {
     transposer: Option<Transposer<T>>,
     tdot: Option<Transposer<T>>,
     ksp: Ksp<T>,
+    // The model on the communicator's CUDA device, and whether its lumped mass has no zero row.
+    #[cfg(feature = "cuda")]
+    device: std::cell::RefCell<crate::device::OnDevice>,
+    #[cfg(feature = "cuda")]
+    lumped_ok: bool,
 }
 
 /// How the time derivative enters a residual: interpolated against the mass (consistent), or
@@ -99,6 +104,36 @@ type JacArgs<'v, B> = (
     &'v Params<'v, B>,
     bool,
 );
+
+/// The device's code for the selected terms.
+#[cfg(feature = "cuda")]
+fn sel_code(sel: Sel) -> u32 {
+    match sel {
+        None => 0,
+        Some(Part::Full) => 1,
+        Some(Part::Stiff) => 2,
+        Some(Part::Nonstiff) => 3,
+    }
+}
+
+/// The device's arguments of a stage of `part` with rate `shift (x - z)`.
+#[cfg(feature = "cuda")]
+fn stage_args<'v, T: RealScalar>(
+    t: f64,
+    part: Part,
+    shift: f64,
+    z: &'v Vector<T>,
+) -> crate::device::TimeArgs<'v> {
+    crate::device::TimeArgs {
+        t,
+        sel: sel_code(Some(part)),
+        c0: 0.0,
+        ra: -shift,
+        rb: shift,
+        cbt: f64::from(u8::from(rate_bc(part))),
+        z: Some(crate::residual::as_f64(z)),
+    }
+}
 
 /// `-F` of the selected terms.
 #[inline(always)]
@@ -202,6 +237,10 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
             transposer: None,
             tdot: None,
             ksp,
+            #[cfg(feature = "cuda")]
+            device: std::cell::RefCell::new(crate::device::OnDevice::Unknown),
+            #[cfg(feature = "cuda")]
+            lumped_ok: false,
         })
     }
 
@@ -279,7 +318,7 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
         let (x, v) = (self.ghost(u)?, self.ghost(u_t)?);
         let p = Params::new(self.params);
         let out = self.residual(t, Some(Part::Full), Mode::Consistent, &x, &v, &p, true);
-        r.cpu_mut()?.copy_from_slice(&out);
+        r.host_view_mut().copy_from_slice(&out);
         Ok(())
     }
 
@@ -319,7 +358,7 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
             Incompatible,
             "a vector does not have the space's layout"
         );
-        self.ghost_slice(u.cpu()?)
+        self.ghost_slice(&u.host_view())
     }
 
     fn ghost_slice(&self, u: &[T]) -> Result<Vec<T>> {
@@ -414,7 +453,7 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
             }
         }
         for f in cell::facets(s, c) {
-            let group = &s.natural_names()[f.group];
+            let group = &s.natural_names()[f.group as usize];
             for q in 0..s.facet_quad.len() {
                 let pt = cell::facet_point::<D, N>(s, c, f, q);
                 let qp = cell::quad_point(&pt, cell::interpolate(&pt, ue));
@@ -487,13 +526,13 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
         let (u, grad) = cell::interpolate::<B, C, D, N>(pt, ue);
         // Inputs: u[k] in lane k, grad[k][d] in lane C + k D + d, the rate in lane tl + k.
         let tl = C * (1 + D);
-        let qp = QuadPoint {
-            u: std::array::from_fn(|k| Dual::<B, L>::variable(u[k], k)),
-            grad: std::array::from_fn(|k| {
+        let qp = QuadPoint::new(
+            std::array::from_fn(|k| Dual::<B, L>::variable(u[k], k)),
+            std::array::from_fn(|k| {
                 std::array::from_fn(|d| Dual::variable(grad[k][d], C + k * D + d))
             }),
-            x: pt.x.map(|x| Dual::constant(B::from_f64(x))),
-        };
+            pt.x.map(|x| Dual::constant(B::from_f64(x))),
+        );
         let mut eq = FeTerms::new();
         eval(&qp, &mut eq);
         let mut r = select(sel, &eq);
@@ -559,7 +598,7 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
             Self::point_jacobian::<B, L, N>(&pt, cv, (sel, mode, false), coef, eval, ke);
         }
         for f in cell::facets(s, c) {
-            let group = &s.natural_names()[f.group];
+            let group = &s.natural_names()[f.group as usize];
             for q in 0..s.facet_quad.len() {
                 let pt = cell::facet_point::<D, N>(s, c, f, q);
                 let eval = |qp: &QuadPoint<_, C, D>, eq: &mut _| {
@@ -743,14 +782,14 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
     fn mass_solve(&mut self, d: Option<&[T]>, b: &[T], y: &mut Vector<T>) -> Result<()> {
         match d {
             Some(d) => {
-                for ((y, &b), &d) in y.cpu_mut()?.iter_mut().zip(b).zip(d) {
+                for ((y, &b), &d) in y.host_view_mut().iter_mut().zip(b).zip(d) {
                     *y = b / d;
                 }
                 Ok(())
             }
             None => {
                 let mut rhs = self.space.global_vector::<T>();
-                rhs.cpu_mut()?.copy_from_slice(b);
+                rhs.host_view_mut().copy_from_slice(b);
                 let m = self.mass.as_ref().expect("filled");
                 let info = self.ksp.solve(m, &rhs, y)?;
                 ensure!(
@@ -762,6 +801,159 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
                 Ok(())
             }
         }
+    }
+
+    /// The model on the communicator's CUDA device at time `t`, or `None` without a device.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    fn device(&self, t: f64) -> Result<Option<std::cell::RefMut<'_, crate::device::DeviceFe>>> {
+        let bc = || {
+            let (bc, bct) = self.bc::<f64>(t, &Params::new(self.params));
+            (bc, bct)
+        };
+        let d = crate::device::OnDevice::open::<T, M>(
+            &self.device,
+            self.space,
+            self.model,
+            || bc().0,
+            oxpetsc_dm::find_fe_time::<M, C, D>,
+        )?;
+        let Some(mut d) = d else { return Ok(None) };
+        d.set_time(t, self.params, bc)?;
+        Ok(Some(d))
+    }
+
+    /// The slope of `part` at `x` into `out` on the device; false without a device.
+    #[cfg(feature = "cuda")]
+    fn slope_device(
+        &mut self,
+        t: f64,
+        part: Part,
+        x: &Vector<T>,
+        out: &mut Vector<T>,
+    ) -> Result<bool> {
+        use crate::device::TimeArgs;
+        use crate::residual::{as_f64, as_f64_mut, mat_f64};
+        let lumped = self.lumped;
+        let ta = TimeArgs {
+            t,
+            sel: sel_code(Some(part)),
+            c0: 0.0,
+            ra: 0.0,
+            rb: 0.0,
+            cbt: f64::from(u8::from(!lumped && rate_bc(part))),
+            z: None,
+        };
+        let mut m = match (lumped, self.mass.take()) {
+            (true, m) => m,
+            (false, Some(m)) => Some(m),
+            (false, None) => Some(cell::create_matrix(self.space)?.0),
+        };
+        let mut b = self.space.global_vector::<T>();
+        let mut dg = lumped.then(|| self.space.global_vector::<T>());
+        let r = (|| -> Result<bool> {
+            let Some(mut d) = self.device(t)? else {
+                return Ok(false);
+            };
+            let _e = log_event!("FEResidual");
+            d.residual(self.space, as_f64(x), as_f64_mut(&mut b), Some(&ta))?;
+            match dg.as_mut() {
+                Some(dg) => {
+                    let one = TimeArgs {
+                        sel: 0,
+                        c0: 1.0,
+                        cbt: 0.0,
+                        ..ta
+                    };
+                    d.residual(self.space, as_f64(x), as_f64_mut(dg), Some(&one))?;
+                }
+                None => {
+                    let _e = log_event!("FEJacobianAD");
+                    let mass = TimeArgs {
+                        sel: 0,
+                        cbt: 0.0,
+                        ..ta
+                    };
+                    let m = mat_f64(m.as_mut().expect("consistent"));
+                    d.jacobian(
+                        self.space,
+                        as_f64(x),
+                        m,
+                        &self.ghost_cols,
+                        false,
+                        Some((&mass, [0.0, 1.0])),
+                    )?;
+                }
+            }
+            Ok(true)
+        })();
+        if m.is_some() {
+            self.mass = m;
+        }
+        if !r? {
+            return Ok(false);
+        }
+        b.scale(-T::one());
+        match dg {
+            Some(dg) => {
+                if !self.lumped_ok {
+                    // Interpolating 1 leaves roundoff where the host's row sums vanish.
+                    let comm = self.space.layout().comm();
+                    let h = dg.host_view();
+                    let big = h.iter().fold(0.0f64, |m, d| m.max(d.to_f64().abs()));
+                    let big = comm.all_reduce(big, ReduceOp::Max)?;
+                    let zeros = h.iter().filter(|d| d.to_f64().abs() <= 1e-12 * big).count() as f64;
+                    ensure!(
+                        comm.all_reduce(zeros, ReduceOp::Sum)? == 0.0,
+                        Unsupported,
+                        "the lumped mass has zero rows, as P2 elements do; use the consistent mass"
+                    );
+                    self.lumped_ok = true;
+                }
+                out.pointwise_divide(&b, &dg)?;
+            }
+            None => {
+                let m = self.mass.as_ref().expect("filled");
+                let info = self.ksp.solve(m, &b, out)?;
+                ensure!(
+                    info.reason.converged(),
+                    NotConverged,
+                    "the mass solve did not converge due to {:?}",
+                    info.reason
+                );
+            }
+        }
+        Ok(true)
+    }
+
+    /// The stage Jacobian on the device into the problem's matrix; false without a device.
+    #[cfg(feature = "cuda")]
+    fn stage_jacobian_device(
+        &mut self,
+        t: f64,
+        stage: Stage<'_, T>,
+        x: &Vector<T>,
+    ) -> Result<bool> {
+        let mut j = self.jac.take().expect("kept");
+        let r = (|| -> Result<bool> {
+            let Some(mut d) = self.device(t)? else {
+                return Ok(false);
+            };
+            let _e = log_event!("FEJacobianAD");
+            let ta = stage_args(t, stage.part, stage.shift, stage.z);
+            let (x, j) = (crate::residual::as_f64(x), crate::residual::mat_f64(&mut j));
+            d.jacobian(
+                self.space,
+                x,
+                j,
+                &self.ghost_cols,
+                false,
+                Some((&ta, [1.0, stage.shift])),
+            )?;
+            Ok(true)
+        })();
+        self.jac = Some(j);
+        r
     }
 
     fn mode(&self) -> Mode {
@@ -927,13 +1119,13 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
                 for q in 0..s.quadrature().len() {
                     let pt = cell::cell_point::<D, N>(s, c, q);
                     let (u, grad) = cell::interpolate::<B, C, D, N>(&pt, &ue);
-                    let qp = QuadPoint {
-                        u: std::array::from_fn(|k| Dual::<B, L>::variable(u[k], k)),
-                        grad: std::array::from_fn(|k| {
+                    let qp = QuadPoint::new(
+                        std::array::from_fn(|k| Dual::<B, L>::variable(u[k], k)),
+                        std::array::from_fn(|k| {
                             std::array::from_fn(|d| Dual::variable(grad[k][d], C + k * D + d))
                         }),
-                        x: pt.x.map(|x| Dual::constant(B::from_f64(x))),
-                    };
+                        pt.x.map(|x| Dual::constant(B::from_f64(x))),
+                    );
                     r.fill(Dual::constant(B::zero()));
                     match terminal {
                         true => cost.terminal(t, &qp, &pl, &mut r),
@@ -1029,6 +1221,22 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
     }
 
     fn eval(&mut self, t: f64, f: Fun<'_, T>, x: &Vector<T>, out: &mut Vector<T>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        match f {
+            Fun::Slope(part) => {
+                if self.slope_device(t, part, x, out)? {
+                    return Ok(());
+                }
+            }
+            Fun::Stage(st) => {
+                if let Some(mut d) = self.device(t)? {
+                    let _e = log_event!("FEResidual");
+                    let ta = stage_args(t, st.part, st.shift, st.z);
+                    let out = crate::residual::as_f64_mut(out);
+                    return d.residual(self.space, crate::residual::as_f64(x), out, Some(&ta));
+                }
+            }
+        }
         let xl = self.ghost(x)?;
         match f {
             Fun::Slope(part) => {
@@ -1036,7 +1244,7 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
                 out.copy_from(&s)
             }
             Fun::Stage(st) => {
-                let z = self.ghost_slice(st.z)?;
+                let z = self.ghost(st.z)?;
                 let v = stage_rate(st.shift, &xl, &z);
                 let p = Params::new(self.params);
                 let r = self.residual(
@@ -1048,7 +1256,7 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
                     &p,
                     rate_bc(st.part),
                 );
-                out.cpu_mut()?.copy_from_slice(&r);
+                out.host_view_mut().copy_from_slice(&r);
                 Ok(())
             }
         }
@@ -1071,9 +1279,9 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
                 self.slope_tangent(t, part, (&xl, &dxl), tan.dp, (&sl, d.as_deref()), out)
             }
             Fun::Stage(st) => {
-                let z = self.ghost_slice(st.z)?;
+                let z = self.ghost(st.z)?;
                 let dz = match tan.dz {
-                    Some(dz) => Some(self.ghost_slice(dz)?),
+                    Some(dz) => Some(self.ghost(dz)?),
                     None => None,
                 };
                 let xd = duals(&xl, Some(&dxl));
@@ -1089,7 +1297,7 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
                     &p,
                     rate_bc(st.part),
                 );
-                for (o, d) in out.cpu_mut()?.iter_mut().zip(tangents(&r)) {
+                for (o, d) in out.host_view_mut().iter_mut().zip(tangents(&r)) {
                     *o = d;
                 }
                 Ok(())
@@ -1104,20 +1312,33 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
         stage: Stage<'_, T>,
         x: &mut Vector<T>,
     ) -> Result<SnesInfo> {
-        let z = self.ghost_slice(stage.z)?;
+        #[cfg(feature = "cuda")]
+        let on_device = self.device(t)?.is_some();
+        #[cfg(not(feature = "cuda"))]
+        let on_device = false;
+        let z = if on_device {
+            Vec::new()
+        } else {
+            self.ghost(stage.z)?
+        };
         let mut f = StageFn {
             ode: self,
             t,
             part: stage.part,
             shift: stage.shift,
             z,
+            zv: stage.z,
         };
         snes.solve(&mut f, x)
     }
 
     fn jacobian(&mut self, t: f64, stage: Stage<'_, T>, x: &Vector<T>) -> Result<&CsrMat<T>> {
+        #[cfg(feature = "cuda")]
+        if self.stage_jacobian_device(t, stage, x)? {
+            return Ok(self.jac.as_ref().expect("kept"));
+        }
         let xl = self.ghost(x)?;
-        let z = self.ghost_slice(stage.z)?;
+        let z = self.ghost(stage.z)?;
         let v = stage_rate(stage.shift, &xl, &z);
         let p = Params::new(self.params);
         let (sel, coef) = (Some(stage.part), (1.0, stage.shift));
@@ -1153,9 +1374,9 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
         dx: &Vector<T>,
     ) -> Result<(&CsrMat<T>, &CsrMat<T>)> {
         let (xl, dxl) = (self.ghost(x)?, self.ghost(dx)?);
-        let z = self.ghost_slice(stage.z)?;
+        let z = self.ghost(stage.z)?;
         let dz = match tan.dz {
-            Some(dz) => Some(self.ghost_slice(dz)?),
+            Some(dz) => Some(self.ghost(dz)?),
             None => None,
         };
         let xd = duals(&xl, Some(&dxl));
@@ -1189,8 +1410,8 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
             return Ok(());
         }
         let xd = duals(&self.ghost(x)?, None);
-        let v = stage_rate(stage.shift, &xd, &duals(&self.ghost_slice(stage.z)?, None));
-        let w = w.cpu()?;
+        let v = stage_rate(stage.shift, &xd, &duals(&self.ghost(stage.z)?, None));
+        let w = w.host_view();
         let sel = (Some(stage.part), Mode::Consistent, rate_bc(stage.part));
         let sums = self.param_pass(
             t,
@@ -1225,19 +1446,19 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
         }
         let xd = duals(&self.ghost(x)?, Some(&self.ghost(dx)?));
         let dz = match tan.dz {
-            Some(dz) => Some(self.ghost_slice(dz)?),
+            Some(dz) => Some(self.ghost(dz)?),
             None => None,
         };
-        let zd = duals(&self.ghost_slice(stage.z)?, dz.as_deref());
+        let zd = duals(&self.ghost(stage.z)?, dz.as_deref());
         let v = stage_rate(stage.shift, &xd, &zd);
         let lift = |a: &[Dual<T, 1>]| a.iter().map(|&v| Dual::constant(v)).collect::<Vec<_>>();
         let (x2, v2) = (lift(&xd), lift(&v));
-        let (w0, w1) = (w.0.cpu()?, w.1.cpu()?);
+        let (w0, w1) = (w.0.host_view(), w.1.host_view());
         let dp: Vec<f64> = tan.dp.to_vec();
         let dp: &[f64] = &dp;
         let sel = (Some(stage.part), Mode::Consistent, rate_bc(stage.part));
         let sums = param_pass_dual(self, t, sel, dp, (&x2, &v2), |r, acc| {
-            for ((&a, &b), ri) in w0.iter().zip(w1).zip(r) {
+            for ((&a, &b), ri) in w0.iter().zip(w1.iter()).zip(r) {
                 let g = ri.derivatives()[0];
                 acc[0] += a * g.value();
                 acc[1] += b * g.value() + a * g.derivatives()[0];
@@ -1261,7 +1482,7 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
         let (xl, wl) = (self.ghost(x)?, self.ghost(w)?);
         let p = Params::new(self.params);
         let r = self.residual(t, None, Mode::Consistent, &xl, &wl, &p, false);
-        out.cpu_mut()?.copy_from_slice(&r);
+        out.host_view_mut().copy_from_slice(&r);
         Ok(())
     }
 
@@ -1278,7 +1499,7 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
         let wd = duals(&self.ghost(w)?, None);
         let p = Params::<Dual<T, 1>>::new(self.params).with_tangent(dp);
         let r = self.residual(t, None, Mode::Consistent, &xd, &wd, &p, false);
-        for (o, d) in out.cpu_mut()?.iter_mut().zip(tangents(&r)) {
+        for (o, d) in out.host_view_mut().iter_mut().zip(tangents(&r)) {
             *o = d;
         }
         Ok(())
@@ -1302,7 +1523,7 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
             ys.push(match w {
                 Some(w) => {
                     let mut y = x.duplicate();
-                    self.mass_solve(d.as_deref(), w.cpu()?, &mut y)?;
+                    self.mass_solve(d.as_deref(), &w.host_view(), &mut y)?;
                     Some(y)
                 }
                 None => None,
@@ -1385,10 +1606,14 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
                 continue;
             };
             let mut y = x.duplicate();
-            self.mass_solve(d.as_deref(), w.cpu()?, &mut y)?;
+            self.mass_solve(d.as_deref(), &w.host_view(), &mut y)?;
             let yl = self.ghost(&y)?;
             let ady: Vec<T> = match &ddot {
-                Some(dd) => dd.iter().zip(y.cpu()?).map(|(&a, &b)| a * b).collect(),
+                Some(dd) => dd
+                    .iter()
+                    .zip(y.host_view().iter())
+                    .map(|(&a, &b)| a * b)
+                    .collect(),
                 None => {
                     let r = self.residual(
                         t,
@@ -1404,7 +1629,7 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
             };
             let mut rhs: Vec<T> = ady.iter().map(|&v| -v).collect();
             if let Some(wd) = wd[c] {
-                for (r, &v) in rhs.iter_mut().zip(wd.cpu()?) {
+                for (r, &v) in rhs.iter_mut().zip(wd.host_view().iter()) {
                     *r += v;
                 }
             }
@@ -1575,7 +1800,7 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, I: FeCost<C, D> + ?Sized, const C: usi
         let p = Params::new(self.params);
         let g = self.cost_grads_any(cost, terminal, t, &xl, &p)?;
         for (out, g) in grads.iter_mut().zip(g) {
-            out.cpu_mut()?.copy_from_slice(&g);
+            out.host_view_mut().copy_from_slice(&g);
         }
         Ok(())
     }
@@ -1625,9 +1850,9 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, I: FeCost<C, D> + ?Sized, const C: usi
         let g = self.cost_grads_any(cost, terminal, t, &xd, &p)?;
         for ((out, outd), g) in grads.iter_mut().zip(gdots.iter_mut()).zip(g) {
             for ((o, od), v) in out
-                .cpu_mut()?
+                .host_view_mut()
                 .iter_mut()
-                .zip(outd.cpu_mut()?.iter_mut())
+                .zip(outd.host_view_mut().iter_mut())
                 .zip(g)
             {
                 (*o, *od) = (v.value(), v.derivatives()[0]);
@@ -1681,7 +1906,10 @@ struct StageFn<'p, 'a, T: RealScalar, M, const C: usize, const D: usize> {
     t: f64,
     part: Part,
     shift: f64,
+    // The stage's base, ghosted on the host unless the device runs the model.
     z: Vec<T>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    zv: &'p Vector<T>,
 }
 
 impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> NonlinearProblem<T>
@@ -1704,6 +1932,13 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> Nonlin
     }
 
     fn residual(&self, x: &Vector<T>, f: &mut Vector<T>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(mut d) = self.ode.device(self.t)? {
+            let _e = log_event!("FEResidual");
+            let ta = stage_args(self.t, self.part, self.shift, self.zv);
+            let f = crate::residual::as_f64_mut(f);
+            return d.residual(self.ode.space, crate::residual::as_f64(x), f, Some(&ta));
+        }
         let xl = self.ode.ghost(x)?;
         let v = stage_rate(self.shift, &xl, &self.z);
         let p = Params::new(self.ode.params);
@@ -1716,7 +1951,7 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> Nonlin
             &p,
             rate_bc(self.part),
         );
-        f.cpu_mut()?.copy_from_slice(&r);
+        f.host_view_mut().copy_from_slice(&r);
         Ok(())
     }
 
@@ -1725,6 +1960,17 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> Nonlin
     }
 
     fn jacobian(&mut self, x: &Vector<T>) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            let stage = Stage {
+                part: self.part,
+                shift: self.shift,
+                z: self.zv,
+            };
+            if self.ode.stage_jacobian_device(self.t, stage, x)? {
+                return Ok(());
+            }
+        }
         let xl = self.ode.ghost(x)?;
         let v = stage_rate(self.shift, &xl, &self.z);
         let p = Params::new(self.ode.params);
@@ -1747,6 +1993,18 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> Nonlin
 
     fn product(&self, x: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         let _e = log_event!("MatMultAD");
+        #[cfg(feature = "cuda")]
+        if let Some(mut d) = self.ode.device(self.t)? {
+            use crate::residual::{as_f64, as_f64_mut};
+            let ta = stage_args(self.t, self.part, self.shift, self.zv);
+            return d.product(
+                self.ode.space,
+                as_f64(x),
+                as_f64(a),
+                as_f64_mut(y),
+                Some(&ta),
+            );
+        }
         let xd = duals(&self.ode.ghost(x)?, Some(&self.ode.ghost(a)?));
         let zd = duals(&self.z, None);
         let v = stage_rate(self.shift, &xd, &zd);
@@ -1760,7 +2018,7 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> Nonlin
             &p,
             rate_bc(self.part),
         );
-        for (o, d) in y.cpu_mut()?.iter_mut().zip(tangents(&r)) {
+        for (o, d) in y.host_view_mut().iter_mut().zip(tangents(&r)) {
             *o = d;
         }
         Ok(())

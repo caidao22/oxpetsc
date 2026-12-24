@@ -634,8 +634,8 @@ impl<T: RealScalar, M: FvModel<C, D>, const C: usize, const D: usize> TimeProble
                 out.cpu_mut()?.copy_from_slice(&s);
             }
             Fun::Stage(st) => {
-                let n = st.z.len();
-                let v = stage_rate(st.shift, &xl[..n], st.z);
+                let z = st.z.cpu()?;
+                let v = stage_rate(st.shift, &xl[..z.len()], z);
                 let s = self.slope_terms(t, st.part, &xl, &p);
                 for ((o, v), s) in out.cpu_mut()?.iter_mut().zip(v).zip(s) {
                     *o = v - s;
@@ -664,9 +664,9 @@ impl<T: RealScalar, M: FvModel<C, D>, const C: usize, const D: usize> TimeProble
                 }
             }
             Fun::Stage(st) => {
-                let n = st.z.len();
-                let zd = duals(st.z, tan.dz);
-                let v = stage_rate(st.shift, &xd[..n], &zd);
+                let dz = tan.dz.map(|v| v.cpu()).transpose()?;
+                let zd = duals(st.z.cpu()?, dz);
+                let v = stage_rate(st.shift, &xd[..zd.len()], &zd);
                 let s = self.slope_terms(t, st.part, &xd, &p);
                 for ((o, v), s) in out.cpu_mut()?.iter_mut().zip(v).zip(s) {
                     *o = (v - s).derivatives()[0];
@@ -689,7 +689,7 @@ impl<T: RealScalar, M: FvModel<C, D>, const C: usize, const D: usize> TimeProble
             t,
             part: stage.part,
             shift: stage.shift,
-            z: stage.z.to_vec(),
+            z: stage.z.cpu()?.to_vec(),
         };
         snes.solve(&mut f, x)
     }

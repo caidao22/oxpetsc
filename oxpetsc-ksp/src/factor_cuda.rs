@@ -903,6 +903,7 @@ impl<T: Scalar> DeviceIlu<T> {
     }
 }
 
+#[cfg(feature = "faer")]
 /// A strictly triangular matrix by rows, and the diagonal's inverse (or a
 /// unit diagonal), for [`DeviceFactors`].
 pub(crate) struct HostTriangle<T> {
@@ -912,6 +913,7 @@ pub(crate) struct HostTriangle<T> {
     pub(crate) inv_diag: Option<Vec<T>>,
 }
 
+#[cfg(feature = "faer")]
 struct Triangle<T> {
     rowptr: DeviceArray<usize>,
     cols: DeviceArray<LocalIndex>,
@@ -920,6 +922,7 @@ struct Triangle<T> {
     schedule: Schedule,
 }
 
+#[cfg(feature = "faer")]
 /// The schedule of the rows of a triangle, and its columns with `payload` (an entry each) in
 /// the order the solves read them.
 fn ordered<V: Copy>(
@@ -958,6 +961,7 @@ fn ordered<V: Copy>(
     Ok((Schedule::with_levels(cuda, &level)?, c, p))
 }
 
+#[cfg(feature = "faer")]
 impl<T: Scalar> Triangle<T> {
     fn new(cuda: &Arc<Cuda>, t: &HostTriangle<T>, forward: bool) -> Result<Self> {
         let (schedule, cols, values) = ordered(cuda, &t.rowptr, &t.cols, &t.values, forward)?;
@@ -1001,6 +1005,7 @@ impl<T: Scalar> Triangle<T> {
     }
 }
 
+#[cfg(feature = "faer")]
 /// The factors of a direct solve in CUDA memory: `y = Q U^-1 L^-1 P x`, with `(P x)[i] =
 /// x[pre[i]]` and `(Q w)[i] = w[post[i]]`.
 pub(crate) struct DeviceFactors<T> {
@@ -1014,6 +1019,7 @@ pub(crate) struct DeviceFactors<T> {
     work: Mutex<[DeviceArray<T>; 3]>,
 }
 
+#[cfg(feature = "faer")]
 impl<T: Scalar> DeviceFactors<T> {
     /// Copies the factors to the device.
     ///

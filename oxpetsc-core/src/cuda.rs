@@ -211,8 +211,8 @@ impl Cuda {
 
     /// The kernel `name` of module `module`, linked on first use from the PTX `ptx`, such as
     /// Rust compiled for `nvptx64-nvidia-cuda`, and the CUDA C `source`, compiled by NVRTC for
-    /// separate linking, so each can call the other's `extern "C"` device functions. Neither
-    /// contracts multiplies and adds. Linked modules are kept on disk as [`Cuda::function`]'s.
+    /// separate linking, so each can call the other's `extern "C"` device functions. Both
+    /// contract multiplies and adds. Linked modules are kept on disk as [`Cuda::function`]'s.
     ///
     /// # Errors
     ///
@@ -354,10 +354,17 @@ impl Cuda {
     #[track_caller]
     fn load(&self, module: &str, source: &str) -> Result<Arc<CudaModule>> {
         let arch = format!("--gpu-architecture={}", self.arch);
-        let key = [source, "--fmad=true", &arch, &nvrtc_version()];
-        let path = cache_dir().map(|d| d.join(format!("{module}-{}.ptx", hash_hex(&key))));
-        if let Some(src) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
-            if let Ok(m) = self.ctx.load_module(Ptx::from_src(src)) {
+        let key = [
+            source,
+            "--fmad=true",
+            &arch,
+            &nvrtc_version(),
+            &driver_version(),
+        ];
+        // A cubin, since loading PTX compiles it again on each run (tens of milliseconds).
+        let path = cache_dir().map(|d| d.join(format!("{module}-{}.cubin", hash_hex(&key))));
+        if let Some(bin) = path.as_ref().and_then(|p| std::fs::read(p).ok()) {
+            if let Ok(m) = self.ctx.load_module(Ptx::from_binary(bin)) {
                 return Ok(m);
             }
         }
@@ -373,10 +380,13 @@ impl Cuda {
                 format!("NVRTC failed on {module}: {e:?}"),
             )
         })?;
+        let cubin = self.link_ptx(&[(&ptx.to_src(), module)])?;
         if let Some(p) = path {
-            store(&p, &ptx.to_src());
+            store_bytes(&p, &cubin);
         }
-        self.ctx.load_module(ptx).map_err(device_error)
+        self.ctx
+            .load_module(Ptx::from_binary(cubin))
+            .map_err(device_error)
     }
 
     /// Links module `module` from `ptx` and `source` ([`Cuda::linked_function`]), or loads it
@@ -384,14 +394,11 @@ impl Cuda {
     #[track_caller]
     fn link(&self, module: &str, ptx: &str, source: &str) -> Result<Arc<CudaModule>> {
         let arch = format!("--gpu-architecture={}", self.arch);
-        let mut driver = 0;
-        // SAFETY: the call writes one integer.
-        unsafe { sys::cuDriverGetVersion(&mut driver) };
-        let driver = format!("driver {driver}");
+        let driver = driver_version();
         let key = [
             ptx,
             source,
-            "-rdc=true --fmad=false",
+            "-rdc=true --fmad=true merged",
             &arch,
             &nvrtc_version(),
             &driver,
@@ -400,14 +407,26 @@ impl Cuda {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
-        let path = cache_dir().map(|d| d.join(format!("{file}-{}.cubin", hash_hex(&key))));
+        let hash = hash_hex(&key);
+        let path = cache_dir().map(|d| d.join(format!("{file}-{hash}.cubin")));
+        let merged_path = cache_dir().map(|d| d.join(format!("{file}-{hash}.ptx")));
+        // The merged PTX, compiled by the driver (whose own cache keeps the result).
+        if let Some(text) = merged_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+        {
+            if let Ok(m) = self.ctx.load_module(Ptx::from_src(text)) {
+                return Ok(m);
+            }
+        }
         if let Some(bin) = path.as_ref().and_then(|p| std::fs::read(p).ok()) {
             if let Ok(m) = self.ctx.load_module(Ptx::from_binary(bin)) {
                 return Ok(m);
             }
         }
+        // Contracted like the Rust PTX (oxpetsc-build strips its rounding modes).
         let options = CompileOptions {
-            fmad: Some(false),
+            fmad: Some(true),
             options: vec![arch, "-rdc=true".into()],
             ..Default::default()
         };
@@ -417,7 +436,18 @@ impl Cuda {
                 format!("NVRTC failed on {module}: {e:?}"),
             )
         })?;
-        let cubin = self.link_ptx(&[(ptx, "rust"), (&wrapper.to_src(), "wrapper")])?;
+        let wrapper = wrapper.to_src();
+        // One module, compiled as a whole program: ptxas then inlines the Rust loops into the
+        // kernels. Linked separately, each loop saves its registers to local memory per thread.
+        if let Some(text) = merge_ptx(ptx, &wrapper) {
+            if let Ok(m) = self.ctx.load_module(Ptx::from_src(text.clone())) {
+                if let Some(p) = merged_path {
+                    store_bytes(&p, text.as_bytes());
+                }
+                return Ok(m);
+            }
+        }
+        let cubin = self.link_ptx(&[(ptx, "rust"), (&wrapper, "wrapper")])?;
         if let Some(p) = path {
             store_bytes(&p, &cubin);
         }
@@ -620,13 +650,8 @@ pub fn cache_dir() -> Option<PathBuf> {
     Some(base.join("cuda"))
 }
 
-/// Writes `text` to `path` through a temporary file, so processes that compile the same module
+/// Writes `bytes` to `path` through a temporary file, so processes that compile the same module
 /// at once never read a partial file. Failures leave the cache without the entry.
-fn store(path: &std::path::Path, text: &str) {
-    store_bytes(path, text.as_bytes());
-}
-
-/// Writes `bytes` to `path`, as [`store`].
 fn store_bytes(path: &std::path::Path, bytes: &[u8]) {
     let Some(dir) = path.parent() else { return };
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
@@ -634,6 +659,98 @@ fn store_bytes(path: &std::path::Path, bytes: &[u8]) {
     if !ok || std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+/// The function that a PTX declaration or definition line names, if the line starts one with the
+/// linkage `linkage` (`.extern`, `.visible`).
+fn ptx_function<'a>(line: &'a str, linkage: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(linkage)?.trim_start();
+    let rest = rest
+        .strip_prefix(".func")
+        .or_else(|| rest.strip_prefix(".entry"))?
+        .trim_start();
+    // The return value, as in `(.param .b64 func_retval0) name`.
+    let rest = match rest.strip_prefix('(') {
+        Some(r) => r.split_once(')')?.1.trim_start(),
+        None => rest,
+    };
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
+/// One PTX module from the Rust PTX `rust` and the NVRTC PTX `wrapper` (with `-rdc`), each
+/// calling the other's functions: the wrapper's header, its code with its declarations of the
+/// Rust functions made visible, then the Rust code without its declarations of the wrapper's.
+/// `None` if the Rust code calls a function that neither defines.
+fn merge_ptx(rust: &str, wrapper: &str) -> Option<String> {
+    let header = |l: &str| {
+        let l = l.trim_start();
+        [".version", ".target", ".address_size"]
+            .iter()
+            .any(|h| l.starts_with(h))
+    };
+    let defined = |text: &str| -> std::collections::HashSet<String> {
+        text.lines()
+            .filter(|l| !l.trim_end().ends_with(';'))
+            .filter_map(|l| ptx_function(l, ".visible"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let (in_rust, in_wrapper) = (defined(rust), defined(wrapper));
+    let mut out = String::with_capacity(rust.len() + wrapper.len());
+    for l in wrapper.lines() {
+        if header(l) && !l.trim_start().starts_with(".version") {
+            out += l;
+            out.push('\n');
+        }
+    }
+    // The higher of the two PTX versions.
+    let version = |text: &str| {
+        text.lines().find_map(|l| {
+            let v = l.trim_start().strip_prefix(".version")?.trim();
+            let (a, b) = v.split_once('.')?;
+            Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
+        })
+    };
+    let (a, b) = version(rust)?.max(version(wrapper)?);
+    out.insert_str(0, &format!(".version {a}.{b}\n"));
+    for l in wrapper.lines().filter(|l| !header(l)) {
+        match ptx_function(l, ".extern") {
+            Some(name) if in_rust.contains(name) => {
+                out += ".visible";
+                out += &l[".extern".len()..];
+            }
+            _ => out += l,
+        }
+        out.push('\n');
+    }
+    let mut skipping = false;
+    for l in rust.lines().filter(|l| !header(l)) {
+        if !skipping {
+            match ptx_function(l, ".extern") {
+                Some(name) if in_wrapper.contains(name) => skipping = true,
+                Some(_) => return None,
+                None => {}
+            }
+        }
+        if skipping {
+            skipping = !l.trim_end().ends_with(';');
+            continue;
+        }
+        out += l;
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// The driver version, whose linker writes the cubins.
+fn driver_version() -> String {
+    let mut driver = 0;
+    // SAFETY: the call writes one integer.
+    unsafe { sys::cuDriverGetVersion(&mut driver) };
+    format!("driver {driver}")
 }
 
 /// The NVRTC version, which changes the code it generates.
@@ -664,4 +781,33 @@ fn hash_hex(parts: &[&str]) -> String {
 #[track_caller]
 fn device_error(e: DriverError) -> Error {
     Error::new(ErrorKind::Device, format!("CUDA driver: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_ptx;
+
+    const RUST: &str = ".version 6.0\n.target sm_60\n.address_size 64\n\
+        .extern .func  (.param .b64 func_retval0) oxp_sqrt\n(\n\t.param .b64 p\n)\n;\n\
+        .visible .func oxp_loop(\n\t.param .b64 a\n)\n{\n\tret;\n}\n";
+    const WRAPPER: &str = ".version 8.7\n.target sm_86\n.address_size 64\n\
+        .extern .func oxp_loop\n(\n\t.param .b64 a\n)\n;\n\
+        .visible .func  (.param .b64 func_retval0) oxp_sqrt(\n\t.param .b64 p\n)\n{\n\tret;\n}\n\
+        .visible .entry k(\n)\n{\n\tret;\n}\n";
+
+    #[test]
+    fn merges_into_one_module() {
+        let m = merge_ptx(RUST, WRAPPER).expect("every call is defined");
+        assert!(m.starts_with(".version 8.7\n.target sm_86\n.address_size 64\n"));
+        assert_eq!(m.matches(".version").count(), 1);
+        assert!(!m.contains(".extern"));
+        assert!(m.contains(".visible .func oxp_loop\n(\n\t.param .b64 a\n)\n;"));
+        assert_eq!(m.matches("oxp_sqrt").count(), 1);
+    }
+
+    #[test]
+    fn leaves_unknown_calls_to_the_linker() {
+        let rust = RUST.replace("oxp_sqrt", "oxp_other");
+        assert!(merge_ptx(&rust, WRAPPER).is_none());
+    }
 }

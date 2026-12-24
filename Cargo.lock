@@ -640,6 +640,7 @@ version = "0.1.0"
 dependencies = [
  "oxpetsc-core",
  "oxpetsc-dm",
+ "oxpetsc-kernel",
  "oxpetsc-ksp",
  "oxpetsc-mat",
  "oxpetsc-snes",
@@ -710,6 +711,7 @@ version = "0.1.0"
 dependencies = [
  "oxpetsc-core",
  "oxpetsc-dm",
+ "oxpetsc-kernel",
  "oxpetsc-ksp",
  "oxpetsc-mat",
  "oxpetsc-snes",

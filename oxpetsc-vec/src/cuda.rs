@@ -152,6 +152,7 @@ extern "C" __global__ void maxpy_##S(T* y, int k, int first, MaxpyArgs<R> p, u64
 extern "C" __global__ void pmult_##S(T* w, const T* x, const T* y, u64 n) { LOOP(i, n) w[i] = x[i] * y[i]; } \
 extern "C" __global__ void gather_##S(const T* x, const u64* idx, u64 n, T* out) { LOOP(i, n) out[i] = x[idx[i]]; } \
 extern "C" __global__ void scatter_##S(const T* in, const u64* idx, u64 n, T* out) { LOOP(i, n) out[idx[i]] = in[i]; } \
+extern "C" __global__ void gadd_##S(const T* x, const u64* idx, u64 n, T* out) { LOOP(i, n) out[i] = out[i] + x[idx[i]]; } \
 extern "C" __global__ void radd_##S(const T* in, const u64* roots, const u64* ptr, const u64* pos, u64 n, T* y) { \
   LOOP(u, n) { u64 r = roots[u]; T v = y[r]; for (u64 p = ptr[u]; p < ptr[u + 1]; p++) v = v + in[pos[p]]; y[r] = v; } } \
 extern "C" __global__ void pdiv_##S(T* w, const T* x, const T* y, u64 n) { LOOP(i, n) w[i] = x[i] / y[i]; } \
@@ -293,6 +294,19 @@ fn run(
     blocks: u32,
     args: &[Arg],
 ) -> std::result::Result<(), DriverError> {
+    run_shared(cuda, f, blocks, NT, 0, args)
+}
+
+/// Launches `f` with `blocks` blocks of `threads` threads and `shared` bytes of dynamic shared
+/// memory per block.
+fn run_shared(
+    cuda: &Cuda,
+    f: &CudaFunction,
+    blocks: u32,
+    threads: u32,
+    shared: u32,
+    args: &[Arg],
+) -> std::result::Result<(), DriverError> {
     let mut b = cuda.stream().launch_builder(f);
     for a in args {
         match a {
@@ -304,8 +318,8 @@ fn run(
     }
     let cfg = LaunchConfig {
         grid_dim: (blocks, 1, 1),
-        block_dim: (NT, 1, 1),
-        shared_mem_bytes: 0,
+        block_dim: (threads, 1, 1),
+        shared_mem_bytes: shared,
     };
     // SAFETY: callers pass the arguments the kernel declares, with every address naming a live
     // buffer that holds the entries the kernel touches; the one stream orders the launch after
@@ -370,6 +384,65 @@ pub unsafe fn launch_linked(
     let f = cuda.linked_function(module, ptx, source, kernel)?;
     let blocks = (launch_threads(len) / NT as usize) as u32;
     cuda.result(run(cuda, &f, blocks, args))
+}
+
+/// As [`launch_linked`], with `blocks` blocks of `threads` threads and `shared` bytes of dynamic
+/// shared memory per block.
+///
+/// # Safety
+///
+/// As [`launch`]; the kernel must use at most `shared` bytes of its dynamic shared memory.
+///
+/// # Errors
+///
+/// `Device` if the module does not link, the device lacks the shared memory, or the launch
+/// fails.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_linked_shared(
+    cuda: &Cuda,
+    module: &'static str,
+    ptx: &str,
+    source: &str,
+    kernel: &str,
+    (blocks, threads, shared): (u32, u32, u32),
+    args: &[KernelArg],
+) -> Result<()> {
+    if blocks == 0 {
+        return Ok(());
+    }
+    let f = cuda.linked_function(module, ptx, source, kernel)?;
+    if shared > 48 * 1024 {
+        use cudarc::driver::sys::CUfunction_attribute_enum as A;
+        let attr = A::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
+        cuda.result(f.set_attribute(attr, shared as i32))?;
+    }
+    cuda.result(run_shared(cuda, &f, blocks, threads, shared, args))
+}
+
+/// The blocks of `threads` threads and `shared` bytes that the device runs at once for kernel
+/// `kernel` of [`launch_linked_shared`]'s module. Grid-stride kernels launched with no more
+/// pay the Rust loop's register saves once per thread, not once per item.
+///
+/// # Errors
+///
+/// `Device` if linking or the driver fails.
+#[track_caller]
+pub fn resident_blocks(
+    cuda: &Cuda,
+    module: &'static str,
+    ptx: &str,
+    source: &str,
+    kernel: &str,
+    threads: u32,
+    shared: u32,
+) -> Result<u32> {
+    let f = cuda.linked_function(module, ptx, source, kernel)?;
+    let per_sm = cuda.result(f.occupancy_max_active_blocks_per_multiprocessor(
+        threads,
+        shared as usize,
+        None,
+    ))?;
+    Ok(per_sm.max(1) * cuda.multiprocessors()? as u32)
 }
 
 /// Whether `T` is plain data that device buffers may hold: the vector scalar types and the
@@ -881,6 +954,16 @@ impl DevVec {
         // like y, and reads and writes y.
         let r = self.cuda.timed(|| unsafe { b.launch(cfg) }.map(|_| ()));
         self.cuda.record(r);
+    }
+
+    /// `self[k] = x[idx[k]]` (`gather`), `self[k] += x[idx[k]]` (`gadd`), or
+    /// `x[idx[k]] = self[k]` (`scatter`), with `idx` the address of `self.len` indices into `x`.
+    pub(crate) fn indexed(&self, name: &str, x: &DevVec, idx: u64) {
+        let (a, b) = match name {
+            "scatter" => (self.ptr(), x.ptr()),
+            _ => (x.ptr(), self.ptr()),
+        };
+        self.elementwise(name, &[a, Arg::U64(idx), self.n(), b]);
     }
 
     /// `self[i] = x[i] op y[i]`, with the product for `pmult` and the quotient for `pdiv`.

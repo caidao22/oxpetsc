@@ -647,6 +647,14 @@ impl<T: Scalar> LocalPc<T> for Jacobi<T> {
         Ok(())
     }
 
+    // The inverse from the matrix's memory, without a host copy of a device-built matrix.
+    #[track_caller]
+    fn setup_device_block(&mut self, pmat: &CsrMat<T>) -> Result<()> {
+        self.inverse = Vec::new();
+        self.vector = Some(pmat.diagonal_inverse()?);
+        Ok(())
+    }
+
     #[track_caller]
     fn apply_vectors(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         let Some(d) = &self.vector else {

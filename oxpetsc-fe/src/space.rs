@@ -27,16 +27,8 @@ struct Constraint {
     components: Option<Vec<usize>>,
 }
 
-/// A boundary facet with natural terms: its local facet in its cell (for a simplex, the vertex
-/// it is opposite), its group, and for simplices the factor from reference to physical facet
-/// measure and the outward unit normal.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Facet {
-    pub(crate) skip: usize,
-    pub(crate) group: usize,
-    pub(crate) scale: f64,
-    pub(crate) normal: [f64; 3],
-}
+pub(crate) use oxpetsc_kernel::fe::cell::Facet;
+use oxpetsc_kernel::fe::cell::{Tab, Tables};
 
 /// A field of a [`Space`]: consecutive components of one degree, whose owned values are
 /// consecutive in the global vector.
@@ -69,6 +61,23 @@ oxpetsc_core::option_choices!(Reorder {
     "none" => Reorder::None,
 });
 
+/// How the GPU adds the cells' terms into vectors and matrices (`-fe_device_assembly`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum DeviceAssembly {
+    /// One launch over the cells in mesh order with atomic adds: fastest, but sums vary in
+    /// the last place from run to run.
+    #[default]
+    Atomic,
+    /// One launch per color of cells that share no node: the same sums on every run.
+    Colors,
+}
+
+oxpetsc_core::option_choices!(DeviceAssembly {
+    "atomic" => DeviceAssembly::Atomic,
+    "colors" => DeviceAssembly::Colors,
+});
+
 /// Builds a [`Space`].
 #[derive(Clone, Debug)]
 pub struct SpaceBuilder<'m> {
@@ -81,6 +90,7 @@ pub struct SpaceBuilder<'m> {
     constraints: Vec<Constraint>,
     natural: Vec<String>,
     reorder: Reorder,
+    assembly: DeviceAssembly,
 }
 
 /// A [`SpaceBuilder`]'s settings without its mesh, to build the same space on other meshes.
@@ -93,6 +103,7 @@ pub(crate) struct Spec {
     constraints: Vec<Constraint>,
     natural: Vec<String>,
     reorder: Reorder,
+    assembly: DeviceAssembly,
 }
 
 impl Spec {
@@ -108,6 +119,7 @@ impl Spec {
             constraints: self.constraints.clone(),
             natural: self.natural.clone(),
             reorder: self.reorder,
+            assembly: self.assembly,
         }
         .build()
     }
@@ -125,6 +137,7 @@ impl<'m> SpaceBuilder<'m> {
             constraints: Vec::new(),
             natural: Vec::new(),
             reorder: Reorder::default(),
+            assembly: DeviceAssembly::default(),
         }
     }
 
@@ -134,7 +147,13 @@ impl<'m> SpaceBuilder<'m> {
         self
     }
 
-    /// Takes the settings the options give: `-fe_reorder`.
+    /// Sets how the GPU assembles; atomic adds in one launch by default.
+    pub fn device_assembly(mut self, assembly: DeviceAssembly) -> Self {
+        self.assembly = assembly;
+        self
+    }
+
+    /// Takes the settings the options give: `-fe_reorder` and `-fe_device_assembly`.
     ///
     /// # Errors
     ///
@@ -143,6 +162,11 @@ impl<'m> SpaceBuilder<'m> {
     pub fn from_options(mut self, options: &Options) -> Result<Self> {
         options.section("Finite element spaces");
         self.reorder = options.read("fe_reorder", self.reorder, "order of the owned nodes")?;
+        self.assembly = options.read(
+            "fe_device_assembly",
+            self.assembly,
+            "GPU assembly: atomic adds, or colors for the same sums on every run",
+        )?;
         Ok(self)
     }
 
@@ -569,17 +593,16 @@ impl<'m> SpaceBuilder<'m> {
             }
         };
         let nfacets = facets_of.len();
-        let facet_tabs = (0..nfacets)
-            .map(|f| Tabulation::new(cell, self.degree, &on_facet(f)))
-            .collect();
+        let facet_tab = Tabulation::concat(
+            (0..nfacets).map(|f| Tabulation::new(cell, self.degree, &on_facet(f))),
+        );
         // The multilinear map of quadrilaterals and hexahedra at the points.
-        let (geo_tab, geo_facet_tabs) = if tensor {
-            let facets = (0..nfacets)
-                .map(|f| Tabulation::new(cell, 1, &on_facet(f)))
-                .collect();
+        let (geo_tab, geo_facet_tab) = if tensor {
+            let facets =
+                Tabulation::concat((0..nfacets).map(|f| Tabulation::new(cell, 1, &on_facet(f))));
             (Some(Tabulation::new(cell, 1, &quad)), facets)
         } else {
-            (None, Vec::new())
+            (None, Tabulation::concat(std::iter::empty()))
         };
         let mixed = low.iter().any(|&l| l);
         let spec = Spec {
@@ -590,6 +613,7 @@ impl<'m> SpaceBuilder<'m> {
             constraints: self.constraints.clone(),
             natural: self.natural.clone(),
             reorder: self.reorder,
+            assembly: self.assembly,
         };
         Ok(Space {
             mesh,
@@ -615,10 +639,10 @@ impl<'m> SpaceBuilder<'m> {
             sf,
             geometry,
             geo_tab,
-            geo_facet_tabs,
+            geo_facet_tab,
             natural: self.natural,
             facet_quad,
-            facet_tabs,
+            facet_tab,
             facet_ptr,
             facets,
         })
@@ -627,7 +651,7 @@ impl<'m> SpaceBuilder<'m> {
     /// The facets of the natural groups on this process's cells, by cell. Each facet belongs to
     /// one cell, and the processes that have the cell integrate it for the rows they own.
     #[track_caller]
-    fn natural_facets(&self, geometry: &[f64]) -> Result<(Vec<usize>, Vec<Facet>)> {
+    fn natural_facets(&self, geometry: &[f64]) -> Result<(Vec<u32>, Vec<Facet>)> {
         let mesh = self.mesh;
         let (dim, ncells) = (mesh.dim(), mesh.num_cells());
         let tensor = !mesh.cell_type().is_simplex();
@@ -659,8 +683,8 @@ impl<'m> SpaceBuilder<'m> {
                     if tensor {
                         // The normal and measure vary along the facet: computed at each point.
                         by_cell[c].push(Facet {
-                            skip,
-                            group: g,
+                            skip: skip as u32,
+                            group: g as u32,
                             scale: 0.0,
                             normal: [0.0; 3],
                         });
@@ -684,8 +708,8 @@ impl<'m> SpaceBuilder<'m> {
                     let len = normal.iter().map(|x| x * x).sum::<f64>().sqrt();
                     normal.iter_mut().for_each(|x| *x /= len);
                     by_cell[c].push(Facet {
-                        skip,
-                        group: g,
+                        skip: skip as u32,
+                        group: g as u32,
                         scale: mesh.simplex_measure(s) * factorial,
                         normal,
                     });
@@ -696,7 +720,7 @@ impl<'m> SpaceBuilder<'m> {
         let mut facets = Vec::new();
         for list in by_cell {
             facets.extend(list);
-            ptr.push(facets.len());
+            ptr.push(facets.len() as u32);
         }
         Ok((ptr, facets))
     }
@@ -854,11 +878,11 @@ pub struct Space<'m> {
     components: usize,
     fields: Vec<Field>,
     // Per component: whether its degree is below the space's, and whether any is.
-    low: Vec<bool>,
+    pub(crate) low: Vec<bool>,
     pub(crate) mixed: bool,
     pub(crate) spec: Spec,
     // The local vertices of the entity of each node of a cell.
-    entities: Vec<Vec<usize>>,
+    pub(crate) entities: Vec<Vec<usize>>,
     quad: Quadrature,
     pub(crate) tab: Tabulation,
     pub(crate) cell_nodes: Vec<u32>,
@@ -880,12 +904,12 @@ pub struct Space<'m> {
     pub(crate) geometry: Vec<f64>,
     // Quadrilaterals and hexahedra: the multilinear map at the cell and facet points.
     pub(crate) geo_tab: Option<Tabulation>,
-    pub(crate) geo_facet_tabs: Vec<Tabulation>,
+    pub(crate) geo_facet_tab: Tabulation,
     natural: Vec<String>,
     pub(crate) facet_quad: Quadrature,
-    // Per facet of a cell, the basis at the facet rule's points.
-    pub(crate) facet_tabs: Vec<Tabulation>,
-    pub(crate) facet_ptr: Vec<usize>,
+    // The basis at the facet rule's points on each local facet, facet after facet.
+    pub(crate) facet_tab: Tabulation,
+    pub(crate) facet_ptr: Vec<u32>,
     pub(crate) facets: Vec<Facet>,
 }
 
@@ -898,6 +922,11 @@ impl<'m> Space<'m> {
     /// The dimension of the mesh.
     pub fn dim(&self) -> usize {
         self.mesh.dim()
+    }
+
+    /// How the GPU assembles.
+    pub fn device_assembly(&self) -> DeviceAssembly {
+        self.spec.assembly
     }
 
     /// The polynomial degree, the highest of the fields'.
@@ -1060,8 +1089,7 @@ impl<'m> Space<'m> {
     ///
     /// # Errors
     ///
-    /// - `Incompatible` if `u` does not have the space's layout.
-    /// - `Unsupported` if `u` is in a memory space without CPU kernels.
+    /// `Incompatible` if `u` does not have the space's layout.
     #[track_caller]
     pub fn interpolate<T: Scalar>(
         &self,
@@ -1073,7 +1101,7 @@ impl<'m> Space<'m> {
             Incompatible,
             "u does not have the space's layout"
         );
-        let u = u.cpu_mut()?;
+        let mut u = u.host_view_mut();
         let nc = self.components;
         let owned = 0..self.owned_free as i64;
         for (n, slots) in self.slots.chunks_exact(nc).enumerate() {
@@ -1110,8 +1138,32 @@ impl<'m> Space<'m> {
         &self.ghosts
     }
 
-    pub(crate) fn cell_stride(&self) -> usize {
-        1 + self.dim() * self.dim()
+    /// The tables the cell loops read.
+    #[inline(always)]
+    pub(crate) fn tables(&self) -> Tables<'_> {
+        fn tab(t: &Tabulation) -> Tab<'_> {
+            Tab {
+                values: &t.values,
+                grads: &t.grads,
+            }
+        }
+        Tables {
+            nodes: self.tab.nodes,
+            verts: self.mesh.cell_type().vertices(),
+            cells: self.mesh.cells(),
+            coords: self.mesh.coordinates(),
+            weights: self.quad.weights(),
+            bary: self.quad.barycentrics(),
+            tab: tab(&self.tab),
+            geometry: &self.geometry,
+            geo: self.geo_tab.as_ref().map(tab),
+            facet_weights: self.facet_quad.weights(),
+            facet_bary: self.facet_quad.barycentrics(),
+            facet_tab: tab(&self.facet_tab),
+            geo_facet_tab: tab(&self.geo_facet_tab),
+            facet_ptr: &self.facet_ptr,
+            facets: &self.facets,
+        }
     }
 
     /// The vertices of the entity of node `n`, for a node that is not a vertex.
