@@ -103,7 +103,7 @@ selects the launcher.
   own file to PTX), `load_device_kernels(device_kernels!(file))`, linked with CUDA C at run
   time; bit for bit with the host. Grid matrices are assembled on the device
   (`Da::create_matrix`, and the AD Jacobian's positions). ex19 matches C's CUDA build in 126
-  configurations; totals 0.25 to 0.55 of C's, SNESSolve 0.27 to 0.43, Jacobian 0.02 to 0.07.
+  configurations; totals 0.22 to 0.47 of C's, SNESSolve 0.23 to 0.37, Jacobian 0.02 to 0.07.
   CUDA Graphs are not done: fused smoother steps cut the launches instead (design section 15).
 - Known gaps: VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
   vector width). The ex2 matrix product is up to 7 percent slower on 2 and 4 processes. In ex19,
@@ -148,8 +148,9 @@ selects the launcher.
   in one launch (`-fe_device_assembly colors` for repeatable sums), `FeOde`, mixed spaces,
   and field split in CUDA memory; sparse product patterns by our own
   hashed SpGEMM (no cuSPARSE). Against C's CUDA build: totals 0.05 to 0.21 (ex12, ex17), 0.01
-  to 0.16 (ex45), 0.19 to 0.43 (ex62); C's GAMG runs out of GPU memory on ex17's largest
-  meshes. ex45's 3-D solves take 0.81 to 1.13 of C's time, ex62's KSPSolve 0.80 to 1.21.
+  to 0.16 (ex45), 0.16 to 0.39 (ex62); C's GAMG runs out of GPU memory on ex17's largest
+  meshes. ex45's 3-D solves take 0.81 to 1.13 of C's time, ex62's KSPSolve 0.63 to 0.97
+  (lane groups per row in products).
 - M4 step 1 is done: `Mesh` in `oxpetsc-dm` (triangles and tetrahedra, Gmsh MSH 2.2 and 4.1
   reader, VTU writer); test meshes are in `oxpetsc-dm/meshes`.
 - Solvers take problems through traits (decision 13): `Snes::solve(&mut problem, &mut x)` with

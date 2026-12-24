@@ -139,11 +139,11 @@ this figure from its logs.
   0.34, and 0.40 to 0.56 of cuDSS's. hypre's BoomerAMG on the GPU: whole runs
   0.73 to 0.80, setup 0.68 to 0.85. Multigrid with multicolor Gauss-Seidel against C's SOR
   (which runs on the CPU): whole runs 0.52 to 0.57, solves 0.07 to 0.09. ex19 with its
-  residual, AD Jacobian, and matrix assembly on the GPU: whole runs 0.25 to 0.55 of C's time,
-  Newton solves 0.27 to 0.43, Jacobians 0.02 to 0.07 of C's finite-difference ones; with ILU(0),
+  residual, AD Jacobian, and matrix assembly on the GPU: whole runs 0.22 to 0.47 of C's time,
+  Newton solves 0.23 to 0.37, Jacobians 0.02 to 0.07 of C's finite-difference ones; with ILU(0),
   whole runs 0.17 to 0.24. Finite elements with residuals and AD Jacobians assembled on the
-  GPU: whole runs 0.05 to 0.21 of C's time on ex12 and ex17, 0.01 to 0.16 on ex45, and 0.19
-  to 0.43 on ex62 (Stokes, field split); C's GAMG runs out of GPU memory on ex17's largest
+  GPU: whole runs 0.05 to 0.21 of C's time on ex12 and ex17, 0.01 to 0.16 on ex45, and 0.16
+  to 0.39 on ex62 (Stokes, field split); C's GAMG runs out of GPU memory on ex17's largest
   meshes, where smoothed aggregation solves in 0.6 to 2.7 s.
 - On unstructured meshes (ex12, ex17, ex45), finite element residuals take 0.04 to 0.20 of C's
   time and AD Jacobians 0.08 to 0.54 of C's hand-written ones; explicit steps of the heat
@@ -176,8 +176,7 @@ this figure from its logs.
   setup 0.04 to 0.22 and solves 0.10 to 0.84. ex62 with the Stokes velocity on multigrid
   takes 0.34 to 0.64 of the time of C's with GAMG.
 - Known gaps: on the GPU, VecMDot takes 0.98 to 1.22 times C's time and MatMult 1.13 to 1.34
-  (ex2, kernel times), ex45's short solves in 3-D up to 1.13, and ex62's Schur solves up to
-  1.21. Multicolor Gauss-Seidel can
+  (ex2, kernel times), and ex45's short solves in 3-D up to 1.13. Multicolor Gauss-Seidel can
   take an iteration more than C's sequential SOR. On the CPU, VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS.
 
 ## Tested against PETSc

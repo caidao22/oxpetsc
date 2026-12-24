@@ -272,6 +272,10 @@ Changes that users see. oxpetsc has not had a release yet.
 - CUDA kernels contract multiplies and adds (`--fmad=true`): faster, and results differ from
   the CPU's in rounding. `-device_mat_mult cpu_order` keeps the CPU's order of summation, no
   longer its bits.
+- Device products and Jacobi steps of blocks with 8 or more entries a row on average give
+  each row a group of lanes, in place of cuSPARSE or a thread a row; the dense coarse inverse
+  spreads each row over a block's threads. ex62's KSPSolve takes 0.63 to 0.97 of C's time
+  (0.80 to 1.21 before), ex19's multigrid solve at 769x769 0.85 of its earlier time.
 
 ### Finite elements on GPUs
 

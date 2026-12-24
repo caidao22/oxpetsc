@@ -1327,8 +1327,8 @@ G1 and G2 come before M3.
       memory on the cube P2, Q2 quadrilateral, and Q2 hexahedral meshes, where ours takes 0.6
       to 2.7 s); ex45 totals 0.01 to 0.16, KSPSolve 0.65 to 0.80 in 2-D and 0.81 to 1.13 in
       3-D (1.08 to 2.28 before the merged module and atomics; the cube P2's 10 solves take
-      0.06 s each); ex62 totals 0.19 to 0.43, SNESSolve 0.20 to 0.49, KSPSolve 0.80 to 1.21,
-      where the Schur solves, not assembly, take the time.
+      0.06 s each); ex62 totals 0.16 to 0.39, SNESSolve 0.16 to 0.43, KSPSolve 0.63 to 0.97
+      (0.80 to 1.21 before lane groups in products, below).
 
     The alternatives were assembly on the host with copies of the vector and the matrix, which
     C's CUDA build does (DMPlex assembles on the host), and atomic adds, which are faster per
@@ -1534,7 +1534,12 @@ this one has one. GPU-aware MPI came in G3.
   thread per row, summing in column order as the CPU loop does (the CPU's bits until kernels
   contracted multiply-adds). Blocks under 2^20
   entries always use that kernel (G3): one launch against cuSPARSE's two or three, which makes
-  ex29's W-cycles 0.72 of the time. The row partition of `ALG2` is made once per block
+  ex29's W-cycles 0.72 of the time. Rows of 8 entries or more on average take a group of
+  lanes each (a power of two up to 32, about a quarter of the mean), in products and in the
+  Jacobi step, at any size: ex19's multigrid solve at 769x769 takes 0.236 s against 0.277 with
+  cuSPARSE, ex17's Jacobi solves 0.77 to 0.90 of the time. Smoothed aggregation's restriction
+  on ex62 (897 rows of about 2,200 entries) took 197 us a product with a thread a row and 21
+  with groups. The dense coarse inverse takes 4 rows a block, its threads over the columns. The row partition of `ALG2` is made once per block
   (`cusparseSpMV_preprocess`), not at each product. cudarc has only raw
   cuSPARSE bindings, so small wrappers own the handle and descriptors. `Cuda` holds one
   cuSPARSE handle on its stream, made on first use and shared by the matrices of the process
@@ -1702,8 +1707,8 @@ kernels halved them on any number of processes (chosen 2026-12-17).
   iteration halve (10380 per W-cycle iteration at 2049x2049), and W-cycle iterations take
   41.7 ms against 58.7 ms. Timing (`GPU=1 scripts/bench.py`): ex29 totals 0.46 to 0.59 of C's,
   KSPSolve 0.69 to 0.72 with V-cycles and 0.36 to 0.38 with W-cycles (with
-  `-log_view_gpu_time` 0.58 to 0.66 and 0.37); ex19 totals 0.25 to 0.55, SNESSolve 0.27 to
-  0.43, KSPSolve 0.60 to 0.83 with GPU times; ex2 with smoothed aggregation against GAMG,
+  `-log_view_gpu_time` 0.58 to 0.66 and 0.37); ex19 totals 0.22 to 0.47, SNESSolve 0.23 to
+  0.37 (with lane groups, section 15), KSPSolve 0.60 to 0.83 with GPU times; ex2 with smoothed aggregation against GAMG,
   totals 0.31 to 0.45, KSPSolve 0.59 to 0.63.
 
 **Factors in CUDA memory** (2026-12-22, decision 28). Block Jacobi and additive Schwarz run

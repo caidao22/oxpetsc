@@ -48,6 +48,30 @@ CSRMV(d, double)
 CSRMV(c, cx<float>)
 CSRMV(z, cx<double>)
 
+template <class T> __device__ __forceinline__ T shfl_down(T v, int s, int g) { return __shfl_down_sync(0xffffffffu, v, s, g); }
+template <class R> __device__ __forceinline__ cx<R> shfl_down(cx<R> v, int s, int g) {
+  v.re = __shfl_down_sync(0xffffffffu, v.re, s, g); v.im = __shfl_down_sync(0xffffffffu, v.im, s, g); return v;
+}
+// As csrmv, with a group of g lanes (a power of two up to 32) per row, for long rows.
+#define CSRMVG(S, T) \
+extern "C" __global__ void csrmvg_##S(u64 nrows, const idx* rowptr, const idx* cols, const T* vals, \
+    const T* x, T* y, int add, int g) { \
+  u64 tid = blockIdx.x * (u64)blockDim.x + threadIdx.x, groups = (u64)blockDim.x * gridDim.x / g; \
+  int lane = threadIdx.x & (g - 1); \
+  for (u64 i0 = (tid & ~(u64)31) / g; i0 < nrows; i0 += groups) { \
+    u64 i = i0 + (threadIdx.x & 31) / g; \
+    bool live = i < nrows; \
+    idx start = live ? rowptr[i] : 0, end = live ? rowptr[i + 1] : 0; \
+    T s = mk<T>(0, 0); \
+    for (idx k = start + lane; k < end; k += g) s = s + vals[k] * x[cols[k]]; \
+    for (int w = g / 2; w > 0; w >>= 1) s = s + shfl_down(s, w, g); \
+    if (live && lane == 0 && !(add && start == end)) y[i] = add ? y[i] + s : s; \
+  } }
+CSRMVG(s, float)
+CSRMVG(d, double)
+CSRMVG(c, cx<float>)
+CSRMVG(z, cx<double>)
+
 // A Jacobi smoother step, as CsrMat::jacobi_step: v is the row product (mode 0), y plus it
 // (mode 1, empty rows left alone), or y (mode 2), and out = a x0 + b x1 + c d (rhs - v), in
 // the order of csrmv, aypx, pmult, and axpbypcz or axpby.
@@ -73,6 +97,33 @@ CSRSTEP(s, float, float)
 CSRSTEP(d, double, double)
 CSRSTEP(c, cx<float>, float)
 CSRSTEP(z, cx<double>, double)
+
+// As csrstep, with g lanes per row as csrmvg (mode 0 or 1).
+#define CSRSTEPG(S, T, R) \
+extern "C" __global__ void csrstepg_##S(u64 nrows, const idx* rowptr, const idx* cols, \
+    const T* vals, const T* x, const T* y, int mode, const T* rhs, const T* d, const T* x0, \
+    const T* x1, R ar, R ai, R br, R bi, R cr, R ci, T* out, int g) { \
+  T a = mk<T>(ar, ai), b = mk<T>(br, bi), c = mk<T>(cr, ci); \
+  u64 tid = blockIdx.x * (u64)blockDim.x + threadIdx.x, groups = (u64)blockDim.x * gridDim.x / g; \
+  int lane = threadIdx.x & (g - 1); \
+  for (u64 i0 = (tid & ~(u64)31) / g; i0 < nrows; i0 += groups) { \
+    u64 i = i0 + (threadIdx.x & 31) / g; \
+    bool live = i < nrows; \
+    idx start = live ? rowptr[i] : 0, end = live ? rowptr[i + 1] : 0; \
+    T s = mk<T>(0, 0); \
+    for (idx k = start + lane; k < end; k += g) s = s + vals[k] * x[cols[k]]; \
+    for (int w = g / 2; w > 0; w >>= 1) s = s + shfl_down(s, w, g); \
+    if (live && lane == 0) { \
+      T v = mode == 0 ? s : (start == end ? y[i] : y[i] + s); \
+      T t = d[i] * (rhs[i] + mk<T>(-1, 0) * v); \
+      T u = x0 ? a * x0[i] + b * x1[i] : b * x1[i]; \
+      out[i] = u + c * t; \
+    } \
+  } }
+CSRSTEPG(s, float, float)
+CSRSTEPG(d, double, double)
+CSRSTEPG(c, cx<float>, float)
+CSRSTEPG(z, cx<double>, double)
 
 // The first position in c[lo..hi], increasing, that is not below k.
 __device__ __forceinline__ idx find(const idx* c, idx lo, idx hi, idx k) {
@@ -321,13 +372,25 @@ extern "C" __global__ void filled_rows(u64 nrows, const idx* rowptr, u64* count)
   add_count(count, mine);
 }
 
-// y = M b for nrows rows of M, stored by columns, one thread per row.
+// y = M b for nrows rows of M, stored by columns: a block per DR rows, its threads split the
+// columns and sum in a fixed order.
+#define DR 4
 #define DENSE(S, T) \
 extern "C" __global__ void dense_##S(u64 nrows, u64 ncols, const T* m, const T* b, T* y) { \
-  LOOP(i, nrows) { \
+  __shared__ T sh[NT]; \
+  int r = threadIdx.x % DR, part = threadIdx.x / DR; \
+  for (u64 i0 = blockIdx.x * (u64)DR; i0 < nrows; i0 += (u64)DR * gridDim.x) { \
+    u64 i = i0 + r; \
     T s = mk<T>(0, 0); \
-    for (u64 j = 0; j < ncols; j++) s = s + m[j * nrows + i] * b[j]; \
-    y[i] = s; \
+    if (i < nrows) for (u64 j = part; j < ncols; j += NT / DR) s = s + m[j * nrows + i] * b[j]; \
+    sh[threadIdx.x] = s; \
+    __syncthreads(); \
+    for (int w = NT / 2; w >= DR; w >>= 1) { \
+      if (threadIdx.x < w) sh[threadIdx.x] = sh[threadIdx.x] + sh[threadIdx.x + w]; \
+      __syncthreads(); \
+    } \
+    if (threadIdx.x < DR && i < nrows) y[i] = sh[threadIdx.x]; \
+    __syncthreads(); \
   } }
 DENSE(s, float)
 DENSE(d, double)
@@ -481,6 +544,10 @@ pub(crate) struct DevCsr<T> {
 /// cuSPARSE.
 const ROW_KERNEL_NNZ: usize = 1 << 20;
 
+/// Rows per block of the dense product (`DR` in `dense_S`), and the block's threads.
+const DENSE_ROWS: usize = 4;
+const NT: usize = 256;
+
 impl<T: Scalar> DevCsr<T> {
     #[track_caller]
     pub(crate) fn new(cuda: &Arc<Cuda>, a: &Csr<T>) -> Result<Self> {
@@ -623,26 +690,77 @@ impl<T: Scalar> DevCsr<T> {
             return Ok(());
         }
         if self.row_kernel(cuda, kernel)? {
-            return self.mult_rows(cuda, x, y, add);
+            if kernel == MatMultKernel::CpuOrder {
+                return self.mult_rows(cuda, x, y, add);
+            }
+            return self.mult_groups(cuda, x, y, add);
         }
         cuda.with_cusparse(|h| self.mult_library(cuda, h, x, y, add))
     }
 
-    /// Whether products take the row kernel: blocks below ROW_KERNEL_NNZ entries, one launch
-    /// against cuSPARSE's two or three. cuSPARSE's CSR_ALG2 (CUDA 12.8) drops `y` from
-    /// `y += A x` when one row has entries.
+    /// Lanes per row: a quarter of the mean row length, a power of two up to a warp, or 1 below
+    /// 8 entries. On the RTX 3090, groups beat cuSPARSE from 8 (ex19, ex17, ex62's velocity),
+    /// and restrictions from smoothed aggregation have few rows of thousands of entries.
+    fn group(&self) -> usize {
+        let mean = self.nnz / self.nrows.max(1);
+        if mean < 8 {
+            return 1;
+        }
+        (mean / 4).next_power_of_two().min(32)
+    }
+
+    /// The product with [`Self::group`] lanes per row, or with [`Self::mult_rows`].
+    fn mult_groups(&self, cuda: &Cuda, x: u64, y: u64, add: bool) -> Result<()> {
+        let g = self.group();
+        if g < 2 {
+            return self.mult_rows(cuda, x, y, add);
+        }
+        let kernel = format!("csrmvg_{}", suffix::<T>().expect("checked at the copy"));
+        // SAFETY: as csrmv_S in mult_rows; the launch has g threads per row.
+        unsafe {
+            launch(
+                cuda,
+                MODULE,
+                source(),
+                &kernel,
+                self.nrows * g,
+                &[
+                    KernelArg::U64(self.nrows as u64),
+                    KernelArg::U64(self.rowptr.ptr()),
+                    KernelArg::U64(self.cols.ptr()),
+                    KernelArg::U64(self.values.ptr()),
+                    KernelArg::U64(x),
+                    KernelArg::U64(y),
+                    KernelArg::I32(add.into()),
+                    KernelArg::I32(g as i32),
+                ],
+            )
+        }
+    }
+
+    /// Whether products take the row kernels: blocks below ROW_KERNEL_NNZ entries, one launch
+    /// against cuSPARSE's two or three, and blocks whose rows take lane groups. cuSPARSE's
+    /// CSR_ALG2 (CUDA 12.8) drops `y` from `y += A x` when one row has entries.
     fn row_kernel(&mut self, cuda: &Arc<Cuda>, kernel: MatMultKernel) -> Result<bool> {
-        Ok(
-            kernel == MatMultKernel::CpuOrder
-                || self.nnz < ROW_KERNEL_NNZ
-                || self.filled(cuda)? < 2,
-        )
+        Ok(kernel == MatMultKernel::CpuOrder
+            || self.nnz < ROW_KERNEL_NNZ
+            || self.group() > 1
+            || self.filled(cuda)? < 2)
     }
 
     /// The Jacobi step's update with this block's product of `x` (`mode` 0), `y` plus it (1),
     /// or `y` alone (2), as `csrstep_S`.
-    fn step_rows(&self, cuda: &Cuda, x: u64, y: u64, mode: i32, s: &StepArgs) -> Result<()> {
-        let kernel = format!("csrstep_{}", suffix::<T>().expect("checked at the copy"));
+    fn step_rows(
+        &self,
+        cuda: &Cuda,
+        kernel: MatMultKernel,
+        (x, y, mode): (u64, u64, i32),
+        s: &StepArgs,
+    ) -> Result<()> {
+        let cpu = kernel == MatMultKernel::CpuOrder;
+        let g = if mode == 2 || cpu { 1 } else { self.group() };
+        let name = if g > 1 { "csrstepg" } else { "csrstep" };
+        let f = format!("{name}_{}", suffix::<T>().expect("checked at the copy"));
         let mut args = vec![
             KernelArg::U64(self.nrows as u64),
             KernelArg::U64(self.rowptr.ptr()),
@@ -653,9 +771,13 @@ impl<T: Scalar> DevCsr<T> {
             KernelArg::I32(mode),
         ];
         args.extend_from_slice(&s.0);
+        if g > 1 {
+            args.push(KernelArg::I32(g as i32));
+        }
         // SAFETY: csrstep_S reads the block as csrmv_S (unless mode is 2), and y, rhs, d, x0
-        // (if not null), and x1 at the nrows rows, and writes out there.
-        unsafe { launch(cuda, MODULE, source(), &kernel, self.nrows, &args) }
+        // (if not null), and x1 at the nrows rows, and writes out there; csrstepg_S as well,
+        // with g threads per row.
+        unsafe { launch(cuda, MODULE, source(), &f, self.nrows * g, &args) }
     }
 
     /// The product with one thread per row, in the CPU's order.
@@ -948,15 +1070,17 @@ impl<T: Scalar> DeviceCopy<T> {
         let pending = a.sf.bcast_device_begin(step.x1, &mut d.buffers)?;
         if d.offd.nnz == 0 && d.diag.row_kernel(cuda, d.kernel)? {
             pending.end(&mut d.ghosts)?;
-            return d.diag.step_rows(cuda, x1, 0, 0, &args);
+            return d.diag.step_rows(cuda, d.kernel, (x1, 0, 0), &args);
         }
         d.diag.mult(cuda, d.kernel, x1, wp, false)?;
         pending.end(&mut d.ghosts)?;
         if d.offd.nnz > 0 && d.offd.row_kernel(cuda, d.kernel)? {
-            return d.offd.step_rows(cuda, d.ghosts.ptr(), wp, 1, &args);
+            return d
+                .offd
+                .step_rows(cuda, d.kernel, (d.ghosts.ptr(), wp, 1), &args);
         }
         d.offd.mult(cuda, d.kernel, d.ghosts.ptr(), wp, true)?;
-        d.offd.step_rows(cuda, 0, wp, 2, &args)
+        d.offd.step_rows(cuda, d.kernel, (0, wp, 2), &args)
     }
 
     /// `sweeps` symmetric multicolor Gauss-Seidel sweeps ([`ColorSweep`]) with `x` and `b` in
@@ -1550,14 +1674,15 @@ impl<T: Scalar> DeviceDense<T> {
             bail!(Unsupported, "a device product needs vectors in CUDA memory");
         };
         let nrows = y.layout().local_size();
-        // SAFETY: dense_S reads m[0..nrows * ncols] and b[0..ncols], and writes y[0..nrows].
+        // SAFETY: dense_S reads m[0..nrows * ncols] and b[0..ncols], and writes y[0..nrows];
+        // a block of NT threads takes DENSE_ROWS rows.
         unsafe {
             launch(
                 cuda,
                 MODULE,
                 source(),
                 &format!("dense_{s}"),
-                nrows,
+                nrows.div_ceil(DENSE_ROWS) * NT,
                 &[
                     KernelArg::U64(nrows as u64),
                     KernelArg::U64(db.len() as u64),

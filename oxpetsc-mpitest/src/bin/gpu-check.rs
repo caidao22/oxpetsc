@@ -42,10 +42,15 @@ mod coupled;
 
 /// A matrix with empty rows, pairs of rows with the same columns, and off-process columns.
 fn matrix<T: Scalar>(layout: &Arc<Layout>) -> Result<oxpetsc::CsrMat<T>> {
+    wide_rows(layout, 1)
+}
+
+/// As [`matrix`], with `width` times the entries in each row.
+fn wide_rows<T: Scalar>(layout: &Arc<Layout>, width: i64) -> Result<oxpetsc::CsrMat<T>> {
     let n = layout.global_size();
     let mut b = MatBuilder::square(layout);
     for g in layout.start()..layout.end() {
-        for k in 0..(g / 2) % 4 {
+        for k in 0..(g / 2) % 4 * width {
             let v = T::from_parts(1.0 + 0.1 * g as f64 - 0.3 * k as f64, 0.2 * k as f64 - 0.05);
             b.add(g, (g / 2 * 7 + k * 13) % n, v)?;
         }
@@ -91,16 +96,17 @@ fn assert_rows_close<T: Scalar>(
     }
 }
 
-/// Products and diagonals agree to rounding, also after values change.
-fn products<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
+/// Products and diagonals agree to rounding, also after values change; with `width` times the
+/// entries in each row (rows of 8 or more take lane groups on the GPU).
+fn products<T: Scalar>(host: &Comm, gpu: &Comm, width: i64) -> Result<()> {
     let tol = if size_of::<T::Real>() == 4 {
         1e-5
     } else {
         1e-13
-    };
-    let n = 61;
+    } * width as f64; // Long rows sum in another order.
+    let n = 61 * width;
     let (lh, ld) = (Layout::from_global(host, n)?, Layout::from_global(gpu, n)?);
-    let (mut ah, mut ad) = (matrix::<T>(&lh)?, matrix::<T>(&ld)?);
+    let (mut ah, mut ad) = (wide_rows::<T>(&lh, width)?, wide_rows::<T>(&ld, width)?);
     let x = local_values::<T>(&lh, 3.0);
     let (xh, xd) = (Vector::from_vec(&lh, x.clone())?, Vector::from_vec(&ld, x)?);
     let (mut yh, mut yd) = (
@@ -110,6 +116,9 @@ fn products<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
     for _ in 0..2 {
         ah.mult(&xh, &mut yh)?;
         ad.mult(&xd, &mut yd)?;
+        // Sums too, which leave empty rows alone.
+        ah.mult_add(&xh, &mut yh)?;
+        ad.mult_add(&xd, &mut yd)?;
         let (h, d) = (yh.host_view(), yd.host_view());
         for (a, b) in h.iter().zip(d.iter()) {
             let err = (*a - *b).abs_sqr().to_f64().sqrt();
@@ -995,9 +1004,11 @@ fn main() -> Result<()> {
     bcast::<Complex<f32>>(world, &gpu)?;
     let exact = world.with_device(gpu.device().clone().with_mat_mult(MatMultKernel::CpuOrder));
     for comm in [&gpu, &exact] {
-        products::<f64>(world, comm)?;
-        products::<f32>(world, comm)?;
-        products::<Complex<f64>>(world, comm)?;
+        for width in [1, 20] {
+            products::<f64>(world, comm, width)?;
+            products::<f32>(world, comm, width)?;
+            products::<Complex<f64>>(world, comm, width)?;
+        }
     }
     formed::<f64>(world, &gpu)?;
     formed::<f32>(world, &gpu)?;
@@ -1028,7 +1039,7 @@ fn main() -> Result<()> {
         let direct = world.with_device(gpu.device().clone().with_gpu_aware_mpi(true));
         bcast::<f64>(world, &direct)?;
         bcast::<Complex<f32>>(world, &direct)?;
-        products::<f64>(world, &direct)?;
+        products::<f64>(world, &direct, 20)?;
         point_functions(world, &direct)?;
         local_solvers(world, &direct)?;
         assert_eq!(multigrid(world, &direct)?, mg);
