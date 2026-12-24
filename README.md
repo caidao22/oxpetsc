@@ -196,7 +196,7 @@ tier, which covers each configuration once on some grid and process count, in ab
 | [`ex20adj`](oxpetsc/examples/ex20adj.rs) | van der Pol, sensitivities | 29 | time steps, including adaptive RK and ARKIMEX; gradients for the initial state and `mu`, with every checkpoint schedule |
 | [`ex5adj`](oxpetsc/examples/ex5adj.rs) | Gray-Scott on a periodic 2-D grid | 63 | time steps, including adaptive DIRK and BDF and multigrid stage solves; the gradient for the initial state at every grid point |
 | [`ex9adj`](oxpetsc/examples/ex9adj.rs) | generator swing equation with a fault | 14 | an integral cost and its gradients for the initial state and a parameter |
-| [`ex12`](oxpetsc/examples/ex12.rs) | Poisson on unstructured meshes, P1, P2, Q1, and Q2 | 450 | Newton and linear steps, also with multigrid on refined meshes; error and residual at the exact solution |
+| [`ex12`](oxpetsc/examples/ex12.rs) | Poisson on unstructured meshes, P1, P2, Q1, and Q2 | 447 | Newton and linear steps, also with multigrid on refined meshes; error and residual at the exact solution |
 | [`ex17`](oxpetsc/examples/ex17.rs) | linear elasticity on unstructured meshes | 332 | linear steps, also with multigrid on refined meshes; error, residual, and Taylor test at the exact solution |
 | [`ex62`](oxpetsc/examples/ex62.rs) | Stokes with Taylor-Hood P2-P1 and Q2-Q1, field split | 255 | Newton and linear steps with additive, multiplicative, and Schur splits, and the velocity by multigrid on refined meshes; each field's error and the residual at the exact solution |
 | [`ex45`](oxpetsc/examples/ex45.rs) | heat equation on unstructured meshes | 344 | time steps with implicit and explicit methods, lumped and consistent mass; errors at each step |

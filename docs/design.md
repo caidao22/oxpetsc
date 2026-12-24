@@ -714,7 +714,7 @@ G1 and G2 come before M3.
 - Refinement and multigrid on its levels (decision 24): `-dm_refine` and `-dm_refine_hierarchy`
   refine the distributed Gmsh mesh in place, and `-pc_type mg` takes the refined levels with
   Galerkin coarse operators, the field's levels in a field split. ex12, ex17, and ex62 match
-  PCMG on refined DMPlex meshes in 138, 92, and 40 more configurations (450, 332, and 255) on 1,
+  PCMG on refined DMPlex meshes in 138, 92, and 40 more configurations (447, 332, and 255) on 1,
   2, and 4 processes. The compare lets ours take fewer linear iterations than C (11 ex17 P2
   cases, where Chebyshev's noise differs) and stops ours at the coarsest mesh as PCMG does
   (`-mg_aggregate_coarse false`). C's nested interpolation fails on the refined P1 tetrahedral
