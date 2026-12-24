@@ -23,6 +23,8 @@ mod null_space;
 #[cfg(feature = "faer")]
 mod order;
 mod pc;
+#[cfg(feature = "faer")]
+mod supernodal;
 #[cfg(all(feature = "cuda", feature = "faer"))]
 mod supernodal_cuda;
 

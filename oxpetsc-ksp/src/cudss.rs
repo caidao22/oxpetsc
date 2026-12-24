@@ -66,16 +66,6 @@ fn value_type<T: Scalar>() -> Result<i32> {
     )
 }
 
-/// Host threads for reorderings: the cores over the processes on this node.
-pub(crate) fn default_threads() -> usize {
-    let local = ["MPI_LOCALNRANKS", "OMPI_COMM_WORLD_LOCAL_SIZE"]
-        .iter()
-        .find_map(|v| std::env::var(v).ok()?.parse::<usize>().ok())
-        .unwrap_or(1);
-    let cores = std::thread::available_parallelism().map_or(1, |c| c.get());
-    (cores / local.max(1)).max(1)
-}
-
 impl<T: Scalar> CudssFactors<T> {
     /// Copies the pattern of `src` and analyzes it.
     ///
@@ -126,7 +116,7 @@ impl<T: Scalar> CudssFactors<T> {
             (Factorization::Cholesky, true) => cudss::MTYPE_HPD,
         };
         let deterministic = i32::from(config.deterministic);
-        let threads = config.threads.unwrap_or_else(default_threads) as i32;
+        let threads = config.threads.unwrap_or_else(crate::order::default_threads) as i32;
         let objects = cuda.with_cudss(|api, h, threaded| {
             let mut o = Objects {
                 config: std::ptr::null_mut(),

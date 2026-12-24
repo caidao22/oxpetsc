@@ -49,6 +49,10 @@ Changes that users see. oxpetsc has not had a release yet.
   `f64`, and their complex types. The analysis of a pattern is reused.
 - Cholesky orders by nested dissection, as C PETSc does, in place of faer's AMD: its factors
   have 0.6 to 0.8 of the entries, and setups and solves are faster.
+- LU on the host is our own supernodal factorization in nested dissection order with static
+  pivots (`-pc_factor_mat_solver_type oxpetsc`, the default); faer's pivoting LU is
+  `-pc_factor_mat_solver_type faer`. Setup takes 0.20 to 0.45 of C PETSc's time, solves 0.99
+  to 1.20, and matchings (`-pc_matching`) handle zero diagonals.
 
 ### Multigrid (M5)
 

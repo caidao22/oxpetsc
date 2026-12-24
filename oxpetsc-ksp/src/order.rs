@@ -463,6 +463,16 @@ impl Dissection<'_> {
     }
 }
 
+/// Host threads for reorderings: the cores over the processes on this node.
+pub(crate) fn default_threads() -> usize {
+    let local = ["MPI_LOCALNRANKS", "OMPI_COMM_WORLD_LOCAL_SIZE"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok()?.parse::<usize>().ok())
+        .unwrap_or(1);
+    let cores = std::thread::available_parallelism().map_or(1, |c| c.get());
+    (cores / local.max(1)).max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

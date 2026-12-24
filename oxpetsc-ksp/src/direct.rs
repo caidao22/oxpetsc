@@ -1,4 +1,4 @@
-//! Sparse direct factorizations from the faer crate.
+//! Sparse direct factorizations: our supernodal LU, and faer's LU and Cholesky.
 
 use crate::pc::LocalPc;
 use faer::dyn_stack::{MemBuffer, MemStack};
@@ -13,23 +13,26 @@ use std::sync::Mutex;
 /// The factorization a [`Direct`] computes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Factorization {
-    /// LU with partial pivoting and a column ordering (PETSc's `-pc_type lu`).
+    /// LU (PETSc's `-pc_type lu`): by default oxpetsc's supernodal LU in nested dissection
+    /// order with static pivots, or faer's with partial pivoting ([`DirectConfig::solver`]).
     Lu,
     /// Cholesky `L L^H` of a Hermitian positive definite matrix with a fill-reducing ordering
     /// (PETSc's `-pc_type cholesky`).
     Cholesky,
 }
 
-/// The library that factors for vectors in CUDA memory.
+/// The library that factors LU, and Cholesky for vectors in CUDA memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FactorSolver {
-    /// faer on the host; the solves run on the device.
+    /// faer: LU with partial pivoting in COLAMD order on the host. For vectors in CUDA memory
+    /// the factors are computed on the host and the solves run on the device.
     Faer,
     /// NVIDIA's cuDSS, loaded at run time: analysis, factorization, and solves on the device.
     Cudss,
-    /// oxpetsc's own kernels: the ordering and symbolic factorization on the host, the
-    /// numeric factorization and solves on the device. LU pivots statically: tiny pivots are
-    /// raised to `sqrt(eps)` times the largest entry, without row exchanges.
+    /// oxpetsc's own supernodal factorization in nested dissection order, on the host or, for
+    /// vectors in CUDA memory, on the device (the analysis stays on the host). LU pivots
+    /// statically: tiny pivots are raised to `sqrt(eps)` times the largest entry, without row
+    /// exchanges.
     Oxpetsc,
 }
 
@@ -43,13 +46,13 @@ option_choices!(FactorSolver {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DirectConfig {
-    /// The library for vectors in CUDA memory: by default oxpetsc's (faer for scalar types
-    /// without CUDA kernels). Host memory always uses faer.
+    /// The library: by default oxpetsc's (faer for scalar types without CUDA kernels in CUDA
+    /// memory). Cholesky in host memory always uses faer's.
     pub solver: Option<FactorSolver>,
     /// cuDSS: factors and solves that repeat bit for bit, whose solves take up to twice as long.
     pub deterministic: bool,
-    /// The host threads of the reordering in CUDA memory (cuDSS's and oxpetsc's); by default
-    /// the cores over the processes on the node.
+    /// The host threads of the reordering (cuDSS's and oxpetsc's); by default the cores over
+    /// the processes on the node.
     pub threads: Option<usize>,
 }
 
@@ -73,11 +76,7 @@ impl DirectConfig {
         opts.section("Direct solves (LU, Cholesky)");
         let o = opts.with_prefix("pc_factor_");
         self.solver = o
-            .read_optional(
-                "mat_solver_type",
-                "oxpetsc in CUDA memory",
-                "library that factors",
-            )?
+            .read_optional("mat_solver_type", "oxpetsc", "library that factors")?
             .or(self.solver);
         self.deterministic = o.read(
             "cudss_deterministic",
@@ -88,20 +87,22 @@ impl DirectConfig {
             .read_optional(
                 "threads",
                 "the cores over the processes on the node",
-                "host threads of the reordering in CUDA memory",
+                "host threads of the reordering",
             )?
             .or(self.threads);
         Ok(self)
     }
 }
 
-/// A sparse direct solve, `B = A^-1`, by the faer crate (PETSc's `-pc_type lu` and
-/// `-pc_type cholesky`).
+/// A sparse direct solve, `B = A^-1` (PETSc's `-pc_type lu` and `-pc_type cholesky`), by
+/// oxpetsc's supernodal LU or the faer crate.
 ///
 /// The analysis of the pattern (ordering and symbolic factorization) is kept while the matrix
 /// keeps its [`Csr::pattern_id`], so a new setup with new values only factors again. As with
 /// [`Ilu0`](crate::Ilu0), the analyses of two patterns are kept. faer supports `f32`, `f64`, and
-/// their complex types; other scalar types give `Unsupported`.
+/// their complex types; other scalar types give `Unsupported`. Our LU does not exchange rows,
+/// so [`Matched`](crate::Matched) puts large entries on the diagonal first where some are
+/// missing or small.
 ///
 /// For vectors in CUDA memory ([`LocalPc::setup_device`]), LU and Cholesky factor and solve on
 /// the device by oxpetsc's kernels, or by cuDSS on request ([`DirectConfig::solver`]). With
@@ -110,7 +111,6 @@ impl DirectConfig {
 /// keeps its supernodal LU factors private.
 pub struct Direct<T> {
     kind: Factorization,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     config: DirectConfig,
     #[cfg(feature = "cuda")]
     cudss: Option<crate::cudss::CudssFactors<T>>,
@@ -149,6 +149,8 @@ impl<F> Default for Slots<F> {
 }
 
 enum Symbolic {
+    // oxpetsc's LU, whose analysis is in its numeric part.
+    Supernodal,
     Lu(lu::SymbolicLu<usize>),
     // The column order of a simplicial LU, forward and inverse.
     Columns(Vec<usize>, Vec<usize>),
@@ -156,6 +158,7 @@ enum Symbolic {
 }
 
 enum Numeric<F> {
+    Supernodal(Box<crate::supernodal::SupernodalLu<F>>),
     Lu(Box<lu::NumericLu<usize, F>>),
     // Simplicial LU, whose factors a device can solve with, and the row permutation.
     SimplicialLu(
@@ -179,8 +182,8 @@ struct Factors<F> {
     symbolic: Symbolic,
     numeric: Numeric<F>,
     factor_scratch: MemBuffer,
-    // The right-hand side in faer's type and the solve's workspace.
-    solve: Mutex<(Vec<F>, MemBuffer)>,
+    // The right-hand side in faer's type, the solve's workspace, and gathered rows.
+    solve: Mutex<(Vec<F>, MemBuffer, Vec<F>)>,
 }
 
 fn faer_error(e: FaerError) -> oxpetsc_core::Error {
@@ -193,7 +196,12 @@ fn faer_error(e: FaerError) -> oxpetsc_core::Error {
 impl<F: Scalar + ComplexField> Factors<F> {
     /// Orders and factors the pattern of `a` symbolically.
     #[track_caller]
-    fn analyze<T: Scalar>(kind: Factorization, a: &Csr<T>, device: bool) -> Result<Self> {
+    fn analyze<T: Scalar>(
+        kind: Factorization,
+        a: &Csr<T>,
+        device: bool,
+        ours: Option<usize>,
+    ) -> Result<Self> {
         let n = a.nrows();
         let rowptr = a.rowptr().to_vec();
         let cols: Vec<usize> = a.col_indices().iter().map(|&c| c as usize).collect();
@@ -209,6 +217,13 @@ impl<F: Scalar + ComplexField> Factors<F> {
                 let solve = lu::simplicial::solve_in_place_scratch::<usize, F>(n, 1, par);
                 let numeric = Numeric::SimplicialLu(Box::default(), vec![0; n], vec![0; n]);
                 (Symbolic::Columns(fwd, inv), numeric, factor, solve)
+            }
+            Factorization::Lu if ours.is_some() => {
+                let threads = ours.expect("checked by the guard");
+                let lu = crate::supernodal::SupernodalLu::new(n, &rowptr, &cols, threads)?;
+                let numeric = Numeric::Supernodal(Box::new(lu));
+                let none = faer::dyn_stack::StackReq::EMPTY;
+                (Symbolic::Supernodal, numeric, none, none)
             }
             Factorization::Lu => {
                 let s =
@@ -255,7 +270,7 @@ impl<F: Scalar + ComplexField> Factors<F> {
             symbolic,
             numeric,
             factor_scratch: MemBuffer::new(factor),
-            solve: Mutex::new((vec![F::zero(); n], MemBuffer::new(solve))),
+            solve: Mutex::new((vec![F::zero(); n], MemBuffer::new(solve), Vec::new())),
         })
     }
 
@@ -269,6 +284,9 @@ impl<F: Scalar + ComplexField> Factors<F> {
         let mat = SparseColMatRef::new(pattern, &self.values);
         let stack = MemStack::new(&mut self.factor_scratch);
         match (&self.symbolic, &mut self.numeric) {
+            (Symbolic::Supernodal, Numeric::Supernodal(lu)) => {
+                lu.factor(&self.values);
+            }
             (Symbolic::Lu(s), Numeric::Lu(numeric)) => {
                 match s.factorize_numeric_lu(numeric, mat, Par::Seq, stack, Default::default()) {
                     Ok(_) => {}
@@ -329,7 +347,11 @@ impl<F: Scalar + ComplexField> Factors<F> {
     /// Solves `A y = x`, or `A^T y = x` with `transpose`.
     fn solve<T: Scalar>(&self, x: &[T], y: &mut [T], transpose: bool) {
         let mut scratch = self.solve.lock().expect("a solve does not panic");
-        let (rhs, buffer) = &mut *scratch;
+        let (rhs, buffer, gathered) = &mut *scratch;
+        if let Numeric::Supernodal(lu) = &self.numeric {
+            lu.solve(x, y, transpose, rhs, gathered);
+            return;
+        }
         if let (Symbolic::Cholesky(s), Numeric::Cholesky(values, inv_diag)) =
             (&self.symbolic, &self.numeric)
         {
@@ -387,6 +409,7 @@ impl<F: Scalar + ComplexField> Factors<F> {
     /// solves count none.
     fn flops(&self) -> f64 {
         match &self.numeric {
+            Numeric::Supernodal(lu) => 2.0 * lu.nnz() as f64,
             Numeric::Lu(_) => 0.0,
             Numeric::SimplicialLu(numeric, _, _) => {
                 let nnz = numeric.l_factor_unsorted().compute_nnz()
@@ -654,14 +677,20 @@ fn supernodal_solve<F: Scalar, T: Scalar>(
 
 impl<F: Scalar + ComplexField> Slots<F> {
     #[track_caller]
-    fn setup<T: Scalar>(&mut self, kind: Factorization, a: &Csr<T>, device: bool) -> Result<f64> {
+    fn setup<T: Scalar>(
+        &mut self,
+        kind: Factorization,
+        a: &Csr<T>,
+        device: bool,
+        ours: Option<usize>,
+    ) -> Result<f64> {
         let key = Some((a.pattern_id(), device));
         let key_of = |f: &Option<Factors<F>>| f.as_ref().map(|f| (f.pattern, f.device));
         if key_of(&self.current) != key {
             std::mem::swap(&mut self.current, &mut self.other);
             if key_of(&self.current) != key {
                 self.current = None;
-                self.current = Some(Factors::analyze(kind, a, device)?);
+                self.current = Some(Factors::analyze(kind, a, device, ours)?);
             }
         }
         let factors = self
@@ -718,6 +747,11 @@ impl<T: Scalar> Direct<T> {
         self.solve(x, y, true);
     }
 
+    /// Whether host LU is ours.
+    fn ours_on_host(&self) -> bool {
+        self.kind == Factorization::Lu && self.config.solver != Some(FactorSolver::Faer)
+    }
+
     /// The library that factors for vectors in CUDA memory.
     #[cfg(feature = "cuda")]
     #[track_caller]
@@ -751,7 +785,7 @@ impl<T: Scalar> Direct<T> {
             let threads = self
                 .config
                 .threads
-                .unwrap_or_else(crate::cudss::default_threads);
+                .unwrap_or_else(crate::order::default_threads);
             self.native = Some(crate::supernodal_cuda::SupernodalFactors::new(
                 cuda, self.kind, pattern, src, threads,
             )?);
@@ -812,6 +846,11 @@ impl<T: Scalar> LocalPc<T> for Direct<T> {
             n,
             a.ncols()
         );
+        let ours = (!self.device && self.ours_on_host()).then(|| {
+            self.config
+                .threads
+                .unwrap_or_else(crate::order::default_threads)
+        });
         let bits = 8 * std::mem::size_of::<T::Real>();
         let typed = match &mut self.typed {
             Some(typed) => typed,
@@ -825,10 +864,10 @@ impl<T: Scalar> LocalPc<T> for Direct<T> {
         };
         let device = self.device;
         self.flops = match typed {
-            Typed::F32(s) => s.setup(self.kind, a, device)?,
-            Typed::F64(s) => s.setup(self.kind, a, device)?,
-            Typed::C32(s) => s.setup(self.kind, a, device)?,
-            Typed::C64(s) => s.setup(self.kind, a, device)?,
+            Typed::F32(s) => s.setup(self.kind, a, device, ours)?,
+            Typed::F64(s) => s.setup(self.kind, a, device, ours)?,
+            Typed::C32(s) => s.setup(self.kind, a, device, ours)?,
+            Typed::C64(s) => s.setup(self.kind, a, device, ours)?,
         };
         Ok(())
     }
@@ -913,7 +952,7 @@ impl<T: Scalar> LocalPc<T> for Direct<T> {
             return !matches!(self.device_solver(), Ok(FactorSolver::Oxpetsc));
         }
         let _ = device;
-        true
+        !self.ours_on_host()
     }
 
     #[cfg(feature = "cuda")]
@@ -1006,6 +1045,15 @@ mod tests {
         norm(&r) / norm(&b)
     }
 
+    /// faer's LU, which exchanges rows.
+    fn faer_lu<T: Scalar>() -> Direct<T> {
+        let config = DirectConfig {
+            solver: Some(FactorSolver::Faer),
+            ..Default::default()
+        };
+        Direct::with_config(Factorization::Lu, config)
+    }
+
     /// A nonsymmetric matrix that needs pivoting in some rows.
     fn nonsymmetric(i: usize, j: usize, seed: f64) -> f64 {
         let h = ((i * 7 + j * 3) as f64 * seed).sin();
@@ -1017,7 +1065,7 @@ mod tests {
         let a = grid(9, |i, j| nonsymmetric(i, j, 0.3));
         let n = a.nrows();
         let x: Vec<f64> = (0..n).map(|i| (0.3 * i as f64).sin()).collect();
-        let mut pc = Direct::new(Factorization::Lu);
+        let mut pc = faer_lu();
         pc.setup(&a)?;
         let mut y = vec![0.0; n];
         pc.apply_transpose(&x, &mut y);
@@ -1046,22 +1094,72 @@ mod tests {
             for kind in [Factorization::Lu, Factorization::Cholesky] {
                 let spd = grid(m, |i, j| if i == j { 4.0 } else { -1.0 });
                 let a = if kind == Factorization::Lu { &a } else { &spd };
-                let mut pc = Direct::new(kind);
+                let mut pc = if kind == Factorization::Lu {
+                    faer_lu()
+                } else {
+                    Direct::new(kind)
+                };
                 pc.setup(a)?;
                 assert!(residual(&pc, a) < 1e-11, "{kind:?} on {m}x{m}");
             }
         }
         let a = grid(9, |i, j| nonsymmetric(i, j, 0.3));
         let a32 = a.cast::<f32>();
-        let mut pc = Direct::new(Factorization::Lu);
+        let mut pc = faer_lu();
         pc.setup(&a32)?;
         assert!(residual(&pc, &a32) < 1e-4);
         let c = grid(9, |i, j| {
             Complex::new(nonsymmetric(i, j, 0.3), nonsymmetric(j, i, 0.7))
         });
-        let mut pc = Direct::new(Factorization::Lu);
+        let mut pc = faer_lu();
         pc.setup(&c)?;
         assert!(residual(&pc, &c) < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn our_lu_solves_without_pivoting() -> Result<()> {
+        // Diagonally dominant and nonsymmetric; the larger grids give wide supernodes.
+        let dominant = |i: usize, j: usize| {
+            if i == j {
+                5.0
+            } else {
+                -1.0 + 0.5 * ((3 * i + j) as f64).sin()
+            }
+        };
+        for m in [3, 9, 60, 150] {
+            let a = grid(m, dominant);
+            let mut pc = Direct::new(Factorization::Lu);
+            pc.setup(&a)?;
+            assert!(residual(&pc, &a) < 1e-13, "{m}x{m}: {}", residual(&pc, &a));
+            let n = a.nrows();
+            let x: Vec<f64> = (0..n).map(|i| (0.3 * i as f64).cos()).collect();
+            let mut y = vec![0.0; n];
+            pc.apply_transpose(&x, &mut y);
+            let mut aty = vec![0.0; n];
+            for (i, &yi) in y.iter().enumerate() {
+                let (cols, vals) = a.row(i);
+                for (&c, &v) in cols.iter().zip(vals) {
+                    aty[c as usize] += v * yi;
+                }
+            }
+            let err = aty
+                .iter()
+                .zip(&x)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f64::max);
+            assert!(err < 1e-13, "transpose {m}x{m}: {err}");
+        }
+        let c = grid(40, |i, j| {
+            Complex::new(dominant(i, j), 0.3 * dominant(j, i))
+        });
+        let mut pc = Direct::new(Factorization::Lu);
+        pc.setup(&c)?;
+        assert!(residual(&pc, &c) < 1e-13);
+        let a32 = grid(40, dominant).cast::<f32>();
+        let mut pc = Direct::new(Factorization::Lu);
+        pc.setup(&a32)?;
+        assert!(residual(&pc, &a32) < 1e-5);
         Ok(())
     }
 
@@ -1091,16 +1189,21 @@ mod tests {
 
     #[test]
     fn new_values_and_patterns_factor_again() -> Result<()> {
-        let mut a = grid(8, |i, j| nonsymmetric(i, j, 0.3));
-        let other = grid(5, |i, j| nonsymmetric(i, j, 0.9));
-        let mut pc = Direct::new(Factorization::Lu);
-        for seed in [0.3, 1.1, 2.3] {
-            a.values_mut()
-                .copy_from_slice(grid(8, |i, j| nonsymmetric(i, j, seed)).values());
-            pc.setup(&a)?;
-            assert!(residual(&pc, &a) < 1e-12);
-            pc.setup(&other)?;
-            assert!(residual(&pc, &other) < 1e-12);
+        // Ours does not exchange rows: give it a heavier diagonal.
+        for (mut pc, shift) in [(faer_lu(), 0.0), (Direct::new(Factorization::Lu), 6.0)] {
+            let entry = |i: usize, j: usize, seed: f64| {
+                nonsymmetric(i, j, seed) + if i == j { shift } else { 0.0 }
+            };
+            let mut a = grid(8, |i, j| entry(i, j, 0.3));
+            let other = grid(5, |i, j| entry(i, j, 0.9));
+            for seed in [0.3, 1.1, 2.3] {
+                a.values_mut()
+                    .copy_from_slice(grid(8, |i, j| entry(i, j, seed)).values());
+                pc.setup(&a)?;
+                assert!(residual(&pc, &a) < 1e-12);
+                pc.setup(&other)?;
+                assert!(residual(&pc, &other) < 1e-12);
+            }
         }
         Ok(())
     }
@@ -1115,7 +1218,7 @@ mod tests {
         );
         // Two rows with one shared column: structurally singular.
         let singular = Csr::new(2, 2, vec![0, 1, 2], vec![0, 0], vec![1.0, 2.0]).unwrap();
-        let mut pc = Direct::new(Factorization::Lu);
+        let mut pc = faer_lu();
         assert_eq!(
             pc.setup(&singular).unwrap_err().kind(),
             ErrorKind::ZeroPivot

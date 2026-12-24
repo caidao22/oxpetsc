@@ -10,9 +10,6 @@
 //! repeat bit for bit.
 
 use crate::cudss::Source;
-use faer::Side;
-use faer::sparse::SymbolicSparseColMatRef;
-use faer::sparse::linalg::{SupernodalThreshold, cholesky};
 use oxpetsc_core::cuda::Cuda;
 use oxpetsc_core::{LocalIndex, RealScalar, Result, Scalar, bail};
 use oxpetsc_vec::cuda::{DeviceArray, HEADER, KernelArg, launch, suffix};
@@ -618,13 +615,6 @@ struct Plan {
     nnz: usize,
 }
 
-fn faer_error(e: faer::sparse::FaerError) -> oxpetsc_core::Error {
-    oxpetsc_core::Error::new(
-        oxpetsc_core::ErrorKind::OutOfRange,
-        format!("the symbolic factorization failed: {e:?}"),
-    )
-}
-
 /// Counts into offsets in place: `ptr[i + 1]` held the count of `i`.
 fn offsets(ptr: &mut [usize]) {
     for i in 1..ptr.len() {
@@ -651,60 +641,15 @@ fn by_step<const K: usize>(nsteps: usize, list: &[(usize, [u32; K])]) -> (Vec<us
 impl Plan {
     #[track_caller]
     fn new(n: usize, rowptr: &[usize], cols: &[usize], threads: usize, lu: bool) -> Result<Plan> {
-        let fwd = crate::order::nested_dissection_with(n, rowptr, cols, threads);
-        let mut inv = vec![0; n];
-        for (new, &old) in fwd.iter().enumerate() {
-            inv[old] = new;
-        }
-        // LU: the symbolic factor of A + A^T, whose transpose holds U.
-        let (sym_ptr, sym_cols);
-        let (rp, cs) = if lu {
-            let (ptr, adj) = crate::order::symmetric_graph(n, rowptr, cols, threads);
-            let mut c = Vec::with_capacity(adj.len() + n);
-            let mut p = Vec::with_capacity(n + 1);
-            p.push(0);
-            for i in 0..n {
-                let row = &adj[ptr[i]..ptr[i + 1]];
-                let at = row.partition_point(|&j| (j as usize) < i);
-                c.extend(row[..at].iter().map(|&j| j as usize));
-                c.push(i);
-                c.extend(row[at..].iter().map(|&j| j as usize));
-                p.push(c.len());
-            }
-            (sym_ptr, sym_cols) = (p, c);
-            (&sym_ptr[..], &sym_cols[..])
-        } else {
-            (rowptr, cols)
-        };
-        let pattern = SymbolicSparseColMatRef::new_checked(n, n, rp, None, cs);
-        let params = cholesky::CholeskySymbolicParams {
-            supernodal_flop_ratio_threshold: SupernodalThreshold::FORCE_SUPERNODAL,
-            ..Default::default()
-        };
-        let ordering =
-            cholesky::SymmetricOrdering::Custom(faer::perm::PermRef::new_checked(&fwd, &inv, n));
-        let symbolic =
-            cholesky::factorize_symbolic_cholesky(pattern, Side::Lower, ordering, params)
-                .map_err(faer_error)?;
-        let cholesky::SymbolicCholeskyRaw::Supernodal(sym) = symbolic.raw() else {
-            bail!(
-                Library,
-                "faer made simplicial factors where supernodal were asked"
-            )
-        };
-        let (begin, end, rowp) = (
-            sym.supernode_begin(),
-            sym.supernode_end(),
-            sym.col_ptr_for_row_idx(),
-        );
-        let ns = sym.n_supernodes();
-        let mut rows: Vec<usize> = sym.row_idx().to_vec();
-        for k in 0..ns {
-            let r = &mut rows[rowp[k]..rowp[k + 1]];
-            if !r.is_sorted() {
-                r.sort_unstable();
-            }
-        }
+        let crate::supernodal::Analysis {
+            fwd,
+            inv,
+            begin,
+            end,
+            rowp,
+            rows,
+        } = crate::supernodal::Analysis::new(n, rowptr, cols, threads, lu, true)?;
+        let ns = begin.len();
         let width = |k: usize| end[k] - begin[k];
         let nrows = |k: usize| width(k) + rowp[k + 1] - rowp[k];
 

@@ -127,6 +127,9 @@ this figure from its logs.
 
 - ex2's linear solves take 0.93 to 1.04 of C's time, and ex19's Newton solves 0.76 to 0.96,
   where oxpetsc's ILU(0) solves are faster.
+- LU on the host is a supernodal factorization of our own with static pivots: setup takes 0.20
+  to 0.45 of C's time and solves 0.99 to 1.20 on ex2, and additive Schwarz with LU blocks
+  applies in 0.57 to 0.76 of C's time.
 - ex5adj's forward run and adjoint take 0.67 to 0.97 of C's time, and its adjoint steps 0.66
   to 1.04.
 - On the GPU, the Krylov solve takes 0.82 to 0.94 of C's time. The total is 1.02 to 1.10, partly
