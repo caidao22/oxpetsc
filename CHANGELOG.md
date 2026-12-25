@@ -4,6 +4,12 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ## Unreleased
 
+### Documentation
+
+- The manual (`book/`, mdBook): getting started, options, vectors and matrices, linear and
+  nonlinear solvers, time stepping and adjoints, finite elements and volumes, GPUs, a guide for
+  PETSc users, and an options index. `make docs` compiles and runs its code blocks.
+
 ### Core (M0)
 
 - `Scalar::with_derivatives` applies a function known only in `f64`, such as a library call,

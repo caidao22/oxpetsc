@@ -1,0 +1,10 @@
+[book]
+title = "The oxpetsc manual"
+language = "en"
+src = "src"
+
+[rust]
+edition = "2024"
+
+[output.html]
+mathjax-support = true

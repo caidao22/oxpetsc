@@ -52,6 +52,7 @@ published.
 
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
+make docs                                                      # tests and builds the manual (mdbook)
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH; CUDSS_DIR adds cuDSS
 make compare PETSC_DIR=... PETSC_ARCH=...                      # quick tier: each configuration once, about 3 minutes
 make compare-full PETSC_DIR=... PETSC_ARCH=...                 # every configuration, in parallel (JOBS, default the cores): ex2 (225), ex19 (279), ex14 (90), ex78 (30), ex12 (447), ex17 (332), ex62 (255), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
@@ -117,7 +118,8 @@ selects the launcher.
   (`GridResidual`, `-snes_jacobian`). ex5adj (forward and adjoint) takes 0.67 to 0.97 of
   C's time. ILU(0) factors rows with the same columns together and keeps its analysis while
   the pattern (`Csr::pattern_id`) stays; its setup takes 0.71 to 1.06 of C's time.
-- Not done: the manual (design section 12). `CHANGELOG.md` records changes
+- The manual is in `book/` (mdBook; `make docs` tests and builds it; design section 12).
+  `CHANGELOG.md` records changes
   users see.
 - M4 started: sparse LU and Cholesky from the pure-Rust faer crate (`-pc_type lu|cholesky`,
   feature `faer`, on by default), alone on one process or as block Jacobi blocks. Setup takes

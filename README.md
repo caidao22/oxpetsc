@@ -339,6 +339,7 @@ User-visible changes are in [`CHANGELOG.md`](CHANGELOG.md).
 ```sh
 make check                                      # formatting, lints, docs, and tests, with and without MPI
 make check-cuda                                 # tests that need a CUDA GPU
+make docs                                       # the manual in book/: tests its code blocks (needs mdbook), builds book/book
 make compare PETSC_DIR=... PETSC_ARCH=...       # ex2, ex19, ex14, ex78, ex12, ex17, ex62, ex45, ex11, ex29, and the TS adjoint examples against C PETSc (quick tier)
 make compare-full PETSC_DIR=... PETSC_ARCH=...  # every configuration; JOBS caps the processes at once
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...  # ex2, ex29, and ex19 on the GPU against C PETSc's CUDA build

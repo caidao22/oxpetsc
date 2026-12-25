@@ -179,11 +179,14 @@ Documentation comes from the code or is tested against it, so it cannot drift fr
   `KSPSetOperators()` and `KSPSolve()` to `Ksp::solve`. API pages name their PETSc counterpart.
 - **Math** renders with KaTeX in rustdoc and MathJax in mdBook.
 - `CHANGELOG.md` records each change that users see.
-- `make docs` builds rustdoc and the manual. Where they are hosted is decided with the repository
-  hosting (decision 5).
+- `make docs` tests the manual's code blocks and builds it into `book/book` (rustdoc is built by
+  `make check`). The manual is done: introduction, getting started, options, vectors and matrices,
+  linear and nonlinear solvers, time stepping and adjoints, finite elements and volumes, GPUs, a
+  guide for PETSc users, and the options index, which includes each crate's `options.md`. Where
+  the manual is hosted is decided with the repository hosting (decision 5).
 
 Order of work: lints, `# Errors` sections, doctests, and conventions now; the options table with
-SNES in M2; the manual and its PETSc guide before oxpetsc is presented.
+SNES in M2; the manual and its PETSc guide came after M4.
 
 ## 13. Roadmap
 

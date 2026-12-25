@@ -77,3 +77,12 @@ compare-hypre:
 
 compare-cuda-hypre:
 	GPU=1 HYPRE=1 scripts/compare-ex2.sh
+
+# Usage: make docs
+#   Builds the manual and tests its code blocks against the workspace.
+.PHONY: docs
+docs: MPI_LIB ?= $(abspath $(dir $(shell command -v mpiexec))/../lib)
+docs:
+	CARGO_PROFILE_DEV_PANIC=unwind cargo build -p oxpetsc --target-dir target/book
+	MPIR_CVAR_ENABLE_GPU=0 UCX_MODULES='^cuda,ib,rdmacm' mdbook test book -L target/book/debug/deps,$(MPI_LIB)
+	mdbook build book
