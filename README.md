@@ -127,9 +127,9 @@ this figure from its logs.
 
 - ex2's linear solves take 0.93 to 1.04 of C's time, and ex19's Newton solves 0.76 to 0.96,
   where oxpetsc's ILU(0) solves are faster.
-- LU on the host is a supernodal factorization of our own with static pivots: setup takes 0.20
-  to 0.45 of C's time and solves 0.99 to 1.20 on ex2, and additive Schwarz with LU blocks
-  applies in 0.57 to 0.76 of C's time.
+- LU and Cholesky on the host are supernodal factorizations of our own, LU with static pivots:
+  setup takes 0.12 to 0.44 of C's time and solves 0.74 to 1.02 on ex2, and additive Schwarz
+  with LU or Cholesky blocks applies in 0.50 to 0.76 of C's time.
 - ex5adj's forward run and adjoint take 0.67 to 0.97 of C's time, and its adjoint steps 0.66
   to 1.04.
 - On the GPU, the Krylov solve takes 0.82 to 0.94 of C's time. The total is 1.02 to 1.10, partly
@@ -214,7 +214,7 @@ cargo run --release --no-default-features --example ex2 -- -ksp_type cg -pc_type
 ```
 
 `--no-default-features` builds without MPI and needs no system libraries; it also leaves out the
-sparse direct solvers (`-pc_type (lu|cholesky)`, from the pure-Rust faer crate), which
+sparse direct solvers (`-pc_type (lu|cholesky)`, built on the pure-Rust faer crate), which
 `--features oxpetsc/faer` adds back. `--features oxpetsc/hypre` adds hypre's BoomerAMG
 (`-pc_type boomeramg`) from the hypre 2.33 or later installation in `HYPRE_DIR`, whose `lib`
 must be on `LD_LIBRARY_PATH` at run time. The default build uses MPI, found through `mpicc` or
@@ -361,7 +361,7 @@ shift with unrelated code changes. A program that uses oxpetsc can set the same 
 | `oxpetsc-build` | compiles pointwise functions for GPUs from a build script |
 | `oxpetsc-vec` | layouts, distributed vectors, star forests, CUDA vectors |
 | `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
-| `oxpetsc-ksp` | Krylov solvers, preconditioners, additive Schwarz, sparse direct solvers through faer, geometric multigrid, p-multigrid, smoothed aggregation, hypre's BoomerAMG |
+| `oxpetsc-ksp` | Krylov solvers, preconditioners, additive Schwarz, supernodal LU and Cholesky (on faer), geometric multigrid, p-multigrid, smoothed aggregation, hypre's BoomerAMG |
 | `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation, unstructured meshes (simplices, quadrilaterals, hexahedra) from Gmsh and their distribution |
 | `oxpetsc-snes` | Newton's method and line searches, the `NonlinearProblem` trait |
 | `oxpetsc-ts` | time integrators, models, discrete adjoints, checkpoints |

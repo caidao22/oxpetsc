@@ -1,4 +1,4 @@
-//! Sparse direct factorizations: our supernodal LU, and faer's LU and Cholesky.
+//! Sparse direct factorizations: our supernodal LU and Cholesky, and faer's.
 
 use crate::pc::LocalPc;
 use faer::dyn_stack::{MemBuffer, MemStack};
@@ -24,7 +24,8 @@ pub enum Factorization {
 /// The library that factors LU, and Cholesky for vectors in CUDA memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FactorSolver {
-    /// faer: LU with partial pivoting in COLAMD order on the host. For vectors in CUDA memory
+    /// faer: LU with partial pivoting in COLAMD order, or Cholesky in nested dissection order,
+    /// on the host. For vectors in CUDA memory
     /// the factors are computed on the host and the solves run on the device.
     Faer,
     /// NVIDIA's cuDSS, loaded at run time: analysis, factorization, and solves on the device.
@@ -47,7 +48,7 @@ option_choices!(FactorSolver {
 #[non_exhaustive]
 pub struct DirectConfig {
     /// The library: by default oxpetsc's (faer for scalar types without CUDA kernels in CUDA
-    /// memory). Cholesky in host memory always uses faer's.
+    /// memory).
     pub solver: Option<FactorSolver>,
     /// cuDSS: factors and solves that repeat bit for bit, whose solves take up to twice as long.
     pub deterministic: bool,
@@ -95,7 +96,7 @@ impl DirectConfig {
 }
 
 /// A sparse direct solve, `B = A^-1` (PETSc's `-pc_type lu` and `-pc_type cholesky`), by
-/// oxpetsc's supernodal LU or the faer crate.
+/// oxpetsc's supernodal factors or the faer crate.
 ///
 /// The analysis of the pattern (ordering and symbolic factorization) is kept while the matrix
 /// keeps its [`Csr::pattern_id`], so a new setup with new values only factors again. As with
@@ -149,7 +150,7 @@ impl<F> Default for Slots<F> {
 }
 
 enum Symbolic {
-    // oxpetsc's LU, whose analysis is in its numeric part.
+    // oxpetsc's LU or Cholesky, whose analysis is in its numeric part.
     Supernodal,
     Lu(lu::SymbolicLu<usize>),
     // The column order of a simplicial LU, forward and inverse.
@@ -158,7 +159,7 @@ enum Symbolic {
 }
 
 enum Numeric<F> {
-    Supernodal(Box<crate::supernodal::SupernodalLu<F>>),
+    Supernodal(Box<crate::supernodal::Supernodal<F>>),
     Lu(Box<lu::NumericLu<usize, F>>),
     // Simplicial LU, whose factors a device can solve with, and the row permutation.
     SimplicialLu(
@@ -218,10 +219,11 @@ impl<F: Scalar + ComplexField> Factors<F> {
                 let numeric = Numeric::SimplicialLu(Box::default(), vec![0; n], vec![0; n]);
                 (Symbolic::Columns(fwd, inv), numeric, factor, solve)
             }
-            Factorization::Lu if ours.is_some() => {
+            _ if ours.is_some() => {
                 let threads = ours.expect("checked by the guard");
-                let lu = crate::supernodal::SupernodalLu::new(n, &rowptr, &cols, threads)?;
-                let numeric = Numeric::Supernodal(Box::new(lu));
+                let lu = kind == Factorization::Lu;
+                let f = crate::supernodal::Supernodal::new(n, &rowptr, &cols, threads, lu)?;
+                let numeric = Numeric::Supernodal(Box::new(f));
                 let none = faer::dyn_stack::StackReq::EMPTY;
                 (Symbolic::Supernodal, numeric, none, none)
             }
@@ -284,9 +286,7 @@ impl<F: Scalar + ComplexField> Factors<F> {
         let mat = SparseColMatRef::new(pattern, &self.values);
         let stack = MemStack::new(&mut self.factor_scratch);
         match (&self.symbolic, &mut self.numeric) {
-            (Symbolic::Supernodal, Numeric::Supernodal(lu)) => {
-                lu.factor(&self.values);
-            }
+            (Symbolic::Supernodal, Numeric::Supernodal(f)) => f.factor(&self.values)?,
             (Symbolic::Lu(s), Numeric::Lu(numeric)) => {
                 match s.factorize_numeric_lu(numeric, mat, Par::Seq, stack, Default::default()) {
                     Ok(_) => {}
@@ -747,9 +747,9 @@ impl<T: Scalar> Direct<T> {
         self.solve(x, y, true);
     }
 
-    /// Whether host LU is ours.
+    /// Whether host factors are ours.
     fn ours_on_host(&self) -> bool {
-        self.kind == Factorization::Lu && self.config.solver != Some(FactorSolver::Faer)
+        self.config.solver != Some(FactorSolver::Faer)
     }
 
     /// The library that factors for vectors in CUDA memory.
@@ -1166,24 +1166,57 @@ mod tests {
     #[test]
     fn cholesky_solves_hermitian_systems() -> Result<()> {
         let laplacian = |i: usize, j: usize| if i == j { 4.0 } else { -1.0 };
-        let a = grid(9, laplacian);
-        let mut pc = Direct::new(Factorization::Cholesky);
-        pc.setup(&a)?;
-        assert!(residual(&pc, &a) < 1e-12);
-        // A Hermitian matrix with an antisymmetric imaginary part.
-        let c = grid(9, |i, j| {
-            let im = if i < j {
-                0.3
-            } else if i > j {
-                -0.3
+        // Hermitian, with an antisymmetric imaginary part, and diagonally dominant.
+        let hermitian = |i: usize, j: usize| {
+            let im = 0.3 * ((i + j) as f64).sin();
+            let im = if i < j { im } else { -im };
+            if i == j {
+                Complex::new(4.5, 0.0)
             } else {
-                0.0
-            };
-            Complex::new(laplacian(i, j), im)
-        });
+                Complex::new(-1.0, im)
+            }
+        };
+        let faer = DirectConfig {
+            solver: Some(FactorSolver::Faer),
+            ..Default::default()
+        };
+        // The larger grids give wide supernodes.
+        for m in [3, 9, 60, 150] {
+            for config in [DirectConfig::default(), faer] {
+                let a = grid(m, laplacian);
+                let mut pc = Direct::with_config(Factorization::Cholesky, config);
+                pc.setup(&a)?;
+                assert!(residual(&pc, &a) < 1e-12, "{m}x{m}: {}", residual(&pc, &a));
+                let c = grid(m, hermitian);
+                let mut pc = Direct::with_config(Factorization::Cholesky, config);
+                pc.setup(&c)?;
+                assert!(residual(&pc, &c) < 1e-12, "{m}x{m}: {}", residual(&pc, &c));
+                // A^T y = x, with A^T y summed by rows of A.
+                let n = c.nrows();
+                let x: Vec<Complex<f64>> = (0..n)
+                    .map(|i| Complex::new((0.3 * i as f64).cos(), 0.2))
+                    .collect();
+                let mut y = vec![Complex::new(0.0, 0.0); n];
+                pc.apply_transpose(&x, &mut y);
+                let mut aty = vec![Complex::new(0.0, 0.0); n];
+                for (i, &yi) in y.iter().enumerate() {
+                    let (cols, vals) = c.row(i);
+                    for (&col, &v) in cols.iter().zip(vals) {
+                        aty[col as usize] += v * yi;
+                    }
+                }
+                let err = aty
+                    .iter()
+                    .zip(&x)
+                    .map(|(a, b)| (a - b).norm())
+                    .fold(0.0, f64::max);
+                assert!(err < 1e-12, "transpose {m}x{m}: {err}");
+            }
+        }
+        let a32 = grid(40, laplacian).cast::<f32>();
         let mut pc = Direct::new(Factorization::Cholesky);
-        pc.setup(&c)?;
-        assert!(residual(&pc, &c) < 1e-12);
+        pc.setup(&a32)?;
+        assert!(residual(&pc, &a32) < 1e-5);
         Ok(())
     }
 

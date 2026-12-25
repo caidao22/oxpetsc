@@ -51,8 +51,11 @@ Changes that users see. oxpetsc has not had a release yet.
   have 0.6 to 0.8 of the entries, and setups and solves are faster.
 - LU on the host is our own supernodal factorization in nested dissection order with static
   pivots (`-pc_factor_mat_solver_type oxpetsc`, the default); faer's pivoting LU is
-  `-pc_factor_mat_solver_type faer`. Setup takes 0.20 to 0.45 of C PETSc's time, solves 0.99
-  to 1.20, and matchings (`-pc_matching`) handle zero diagonals.
+  `-pc_factor_mat_solver_type faer`. Setup takes 0.21 to 0.44 of C PETSc's time, solves 0.75
+  to 1.02, and matchings (`-pc_matching`) handle zero diagonals.
+- Cholesky on the host is our own supernodal factorization too (faer's with
+  `-pc_factor_mat_solver_type faer`): setup takes 0.12 to 0.25 of C PETSc's time and solves
+  0.74 to 1.02.
 
 ### Multigrid (M5)
 

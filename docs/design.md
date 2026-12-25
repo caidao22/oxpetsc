@@ -417,8 +417,9 @@ G1 and G2 come before M3.
 - Timing on ex2, one process, against `arch-leapfrog-double-opt`: LU setup takes 0.84 of C's
   time on 300x300 and 0.52 on 1000x1000, and its solves 1.7 to 1.8 times C's. With nested
   dissection (decision 26), Cholesky setup takes 0.28 and 0.13 of C's time and its solves 1.3
-  to 1.5 times C's (1.7 to 1.9 with AMD). Our supernodal LU (decision 35) replaced faer's as
-  the default: setup 0.45 and 0.20 of C's time, solves 1.20 and 0.99 (11 applications).
+  to 1.5 times C's (1.7 to 1.9 with AMD). Our supernodal LU and Cholesky (decision 35)
+  replaced faer's as the defaults: LU setup 0.44 and 0.21 of C's time, solves 1.02 and 0.75;
+  Cholesky setup 0.25 and 0.12, solves 1.02 and 0.74 (11 applications).
 - Step 1 of the unstructured meshes: `Mesh` in `oxpetsc-dm` holds triangles or tetrahedra,
   coordinates, and `Group`s (Gmsh physical groups: cell indices for regions, vertex lists for
   boundary entities). `Mesh::read_gmsh` reads MSH 2.2 and 4.1, ASCII and binary, with a native
@@ -744,7 +745,8 @@ G1 and G2 come before M3.
   0.92 to 0.96 of C's time, PCSetUp 0.61 to 0.64 on 2 and 4 processes, and PCApply 0.79 to
   0.94. With LU, PCSetUp takes 0.49 to 0.65 on 1000x1000, but PCApply takes 1.7 to 2.1 times
   C's (faer's LU solves), so whole runs take 0.53 to 1.49. With our LU (decision 35), PCApply
-  takes 0.76 and 0.57 of C's time and KSPSolve 0.58 and 0.24 on 600x600, 2 and 4 processes.
+  takes 0.76 and 0.57 of C's time and KSPSolve 0.58 and 0.24 on 600x600, 2 and 4 processes;
+  with our Cholesky, PCApply 0.74 and 0.50, setup and KSPSolve together 0.74 and 0.28.
 - The reference builds must not use `-march=native`: it turns on PETSc's AVX-512 MatMult
   kernel (`--with-avx512-kernels` defaults to on), which gathers every row, and this CPU's
   Downfall (GDS) microcode mitigation slows gathers, so MatMult on ex2 took 4.1 times as long.
@@ -1277,27 +1279,37 @@ G1 and G2 come before M3.
     inverse permutation of the matrix's, with the scalings swapped, but oxpetsc's adjoints
     solve with explicit transposes (no `PCApplyTranspose`), so each gets its own.
 
-35. **Decided: LU on the host by a supernodal factorization of our own** (2026-12-24),
-    `-pc_factor_mat_solver_type oxpetsc` (`supernodal.rs`), the default; faer's LU with row
-    pivots and COLAMD stays as `faer`. It shares the GPU LU's analysis (decision 32): nested
+35. **Decided: LU and Cholesky on the host by supernodal factorizations of our own**
+    (2026-12-24), `-pc_factor_mat_solver_type oxpetsc` (`supernodal.rs`), the default; faer's
+    LU with row pivots and COLAMD, and faer's Cholesky, stay as `faer`. It shares the GPU LU's analysis (decision 32): nested
     dissection, faer's symbolic factorization of `A + A^T`, and static pivots raised to
     `sqrt(eps)` times the largest entry, with matchings (decision 33) for weak diagonals.
     - Each supernode holds an `L` and a `U^T` panel of the same pattern. The factorization is
       left-looking: each descendant's update is a product (faer's `matmul` when large,
       loops when small) scattered into the panels, then a blocked LU of the diagonal block and
       two triangular solves for the rows below. Transposed solves swap the panels' roles.
+    - Cholesky keeps one panel, `A = L L^H`: the same left-looking updates on the lower
+      triangle, a blocked `L L^H` of the diagonal block, and one triangular solve below it.
+      A pivot that is not positive is a `ZeroPivot` error. Transposed solves conjugate, since
+      `A^T = conj(A)`.
+    - Solves sweep columns forward and rows back; the back sweep's dot products keep eight
+      partial sums, which vectorize (solves 0.83 of the time with one sum, at 1000x1000).
+    - Supernodes of up to 4 columns solve without the gather buffer, updating the rows below
+      in place (solves 0.95 of the time at 300x300, 0.95 at 1000x1000); 8 is the same, 16 slower.
     - Supernodes are not relaxed: merging them with explicit zeros sped the factorization by
       3 percent and slowed solves by 16 percent (ex2, 1000x1000). The GPU keeps faer's
       relaxation. For faer's Cholesky, relaxation made no difference to the solves.
-    - On ex2 against `arch-leapfrog-double-opt`, one process: setup 0.45 of C's time at
-      300x300 and 0.20 at 1000x1000 (faer's LU 0.84 and 0.52), solves 1.20 and 0.99 (faer's
+    - On ex2 against `arch-leapfrog-double-opt`, one process: LU setup 0.44 of C's time at
+      300x300 and 0.21 at 1000x1000 (faer's LU 0.84 and 0.52), solves 1.02 and 0.75 (faer's
       1.7 to 1.8). Error norms are C's size: 2.8e-11 and 4.3e-10 against 3.5e-11
-      and 3.4e-10.
+      and 3.4e-10. Cholesky setup 0.25 and 0.12 (faer's 0.28 and 0.14), solves 1.02 and 0.74
+      (faer's 0.96 and 0.94).
 
     The alternatives were faer's LU in a symmetric order, which pivots across the order and
     filled more (decision 26), and a multifrontal factorization, whose frontal matrices cost
     copies that panels updated in place avoid. Small grids still pay per-supernode overhead in
-    the solves.
+    the solves: at 300x300, faer's relaxed Cholesky solves in 0.95 of our time, and relaxing
+    ours helps there but slows 1000x1000 by 18 percent.
 
 34. **Decided: FE assembly in CUDA memory, by atomic adds** (2026-12-23). With `-device
     cuda`, `FeResidual` evaluates the residual, the AD product, and the AD Jacobian on the

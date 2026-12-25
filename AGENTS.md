@@ -121,10 +121,10 @@ selects the launcher.
   users see.
 - M4 started: sparse LU and Cholesky from the pure-Rust faer crate (`-pc_type lu|cholesky`,
   feature `faer`, on by default), alone on one process or as block Jacobi blocks. Setup takes
-  0.13 to 0.84 of C's time. Cholesky orders by a native nested dissection (decision 26) and
-  solves in 1.3 to 1.5 times C's time. LU is our own supernodal factorization with static
-  pivots (decision 35; faer's pivoting LU with `-pc_factor_mat_solver_type faer`): setup 0.20
-  to 0.45 of C's time, solves 0.99 to 1.20.
+  0.13 to 0.84 of C's time. Cholesky orders by a native nested dissection (decision 26). LU
+  and Cholesky are our own supernodal factorizations, LU with static pivots (decision 35;
+  faer's with `-pc_factor_mat_solver_type faer`): LU setup 0.21 to 0.44 of C's time, solves
+  0.75 to 1.02; Cholesky setup 0.12 to 0.25, solves 0.74 to 1.02.
 - Additive Schwarz is done (decision 27): `-pc_type asm` with `-pc_asm_overlap`, `-pc_asm_type`,
   and `-sub_pc_type`, over `Overlap` (oxpetsc-mat). ex2 matches PCASM in 63 configurations and
   ex19 in 18. With ILU, whole runs take 0.92 to 0.96 of C's time, PCSetUp 0.61 to 0.64 on 2

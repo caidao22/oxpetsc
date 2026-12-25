@@ -1,4 +1,5 @@
-//! Supernodal LU with static pivots on the host, and the analysis it shares with the device.
+//! Supernodal LU with static pivots and Cholesky on the host, and the analysis they share with
+//! the device.
 
 use faer::linalg::matmul::matmul;
 use faer::linalg::triangular_solve::{
@@ -132,17 +133,19 @@ const SMALL_UPDATE: usize = 512;
 /// The block size of the diagonal blocks' LU.
 const BLOCK: usize = 32;
 
-/// `P A P^T = L U` with static pivots, supernode by supernode (left-looking).
+/// `P A P^T = L U` with static pivots, or `L L^H`, supernode by supernode (left-looking).
 ///
-/// Each supernode keeps two column-major panels of its rows by its columns: L, its diagonal
-/// block holding U's diagonal (L's is one), and `U^T`. No rows are exchanged: pivots below
+/// Each supernode keeps column-major panels of its rows by its columns: L and, for LU, `U^T`,
+/// L's diagonal block holding U's diagonal (L's is one). LU exchanges no rows: pivots below
 /// `sqrt(eps)` times the largest entry are raised to that size.
-pub(crate) struct SupernodalLu<F> {
+pub(crate) struct Supernodal<F> {
     a: Analysis,
+    lu: bool,
     // The panels of supernode k start at valp[k], those of U^T at len + valp[k].
     valp: Vec<usize>,
     len: usize,
-    // The position of each entry of the matrix in the panels.
+    // The position of each entry of the matrix in the panels (Cholesky: `usize::MAX` above the
+    // diagonal, which it does not read).
     map: Vec<usize>,
     // The updates of each supernode: (descendant, first, end) of the descendant's rows below
     // that fall among its columns.
@@ -157,18 +160,20 @@ pub(crate) struct SupernodalLu<F> {
     block: Vec<F>,
 }
 
-impl<F: Scalar + ComplexField> SupernodalLu<F> {
-    /// Analyzes the pattern of a CSR matrix with `threads` for the ordering.
+impl<F: Scalar + ComplexField> Supernodal<F> {
+    /// Analyzes the pattern of a CSR matrix with `threads` for the ordering, for LU or for
+    /// Cholesky of a Hermitian matrix.
     #[track_caller]
     pub(crate) fn new(
         n: usize,
         rowptr: &[usize],
         cols: &[usize],
         threads: usize,
-    ) -> Result<SupernodalLu<F>> {
+        lu: bool,
+    ) -> Result<Supernodal<F>> {
         // Unrelaxed: the explicit zeros of merged supernodes slow solves more than they speed
         // the factorization.
-        let a = Analysis::new(n, rowptr, cols, threads, true, false)?;
+        let a = Analysis::new(n, rowptr, cols, threads, lu, false)?;
         let ns = a.n_supernodes();
         let mut owner = vec![0_u32; n];
         let mut valp = Vec::with_capacity(ns + 1);
@@ -193,8 +198,10 @@ impl<F: Scalar + ComplexField> SupernodalLu<F> {
                 let (i, j) = (a.inv[r], a.inv[cols[e]]);
                 let at = if i >= j {
                     position(i, j)
-                } else {
+                } else if lu {
                     position(j, i).map(|p| p + len)
+                } else {
+                    Some(usize::MAX)
                 };
                 let Some(at) = at else {
                     bail!(
@@ -232,13 +239,14 @@ impl<F: Scalar + ComplexField> SupernodalLu<F> {
             next[s] += 1;
         }
         let widest = (0..ns).map(|k| a.width(k)).max().unwrap_or(0);
-        Ok(SupernodalLu {
+        Ok(Supernodal {
+            lu,
             valp,
             len,
             map,
             dptr,
             desc,
-            values: vec![F::zero(); 2 * len],
+            values: vec![F::zero(); if lu { 2 * len } else { len }],
             inv_diag: vec![F::zero(); n],
             perturbed: 0,
             pos: vec![0; n],
@@ -248,13 +256,14 @@ impl<F: Scalar + ComplexField> SupernodalLu<F> {
         })
     }
 
-    /// The entries of both factors, U's diagonal once.
+    /// The entries of the factors, U's diagonal once.
     pub(crate) fn nnz(&self) -> usize {
         let a = &self.a;
+        let both = usize::from(self.lu) + 1;
         (0..a.n_supernodes())
             .map(|k| {
                 let (w, m) = (a.width(k), a.nrows(k));
-                w * (w - 1) + 2 * w * (m - w) + w
+                both * (w * (w - 1) / 2 + w * (m - w)) + w
             })
             .sum()
     }
@@ -266,20 +275,121 @@ impl<F: Scalar + ComplexField> SupernodalLu<F> {
     }
 
     /// Factors the values of the analyzed pattern, in CSR order.
-    pub(crate) fn factor(&mut self, entries: &[F]) {
+    ///
+    /// # Errors
+    ///
+    /// `ZeroPivot` if a Cholesky pivot is not positive.
+    #[track_caller]
+    pub(crate) fn factor(&mut self, entries: &[F]) -> Result<()> {
         self.values.fill(F::zero());
         let mut amax = 0.0_f64;
         for (&at, &v) in self.map.iter().zip(entries) {
-            self.values[at] = v;
-            amax = amax.max(Scalar::abs(v).to_f64());
+            if at != usize::MAX {
+                self.values[at] = v;
+                amax = amax.max(Scalar::abs(v).to_f64());
+            }
         }
         let eps = <<F as Scalar>::Real as RealScalar>::EPSILON.to_f64();
         let tau = eps.sqrt() * amax;
         self.perturbed = 0;
         for s in 0..self.a.n_supernodes() {
-            self.update(s);
-            self.factor_diagonal(s, tau);
+            if self.lu {
+                self.update(s);
+                self.factor_diagonal(s, tau);
+            } else {
+                self.update_cholesky(s);
+                if let Err(k) = self.factor_diagonal_cholesky(s) {
+                    let row = self.a.fwd[self.a.begin[s] + k];
+                    bail!(
+                        ZeroPivot,
+                        "the matrix is not positive definite (pivot at row {row}); use pc_type lu"
+                    );
+                }
+            }
         }
+        Ok(())
+    }
+
+    /// Subtracts `L_u L_u^H` of the descendants of supernode `s` from its panel.
+    fn update_cholesky(&mut self, s: usize) {
+        let a = &self.a;
+        let (b, w, m) = (a.begin[s], a.width(s), a.nrows(s));
+        for i in 0..w {
+            self.pos[b + i] = i;
+        }
+        for (k, &r) in a.below(s).iter().enumerate() {
+            self.pos[r] = w + k;
+        }
+        let (l_lo, lv) = self.values.split_at_mut(self.valp[s]);
+        for &[u, p0, p1] in &self.desc[self.dptr[s]..self.dptr[s + 1]] {
+            let (u, p0, p1) = (u as usize, p0 as usize, p1 as usize);
+            let (wu, mu) = (a.width(u), a.nrows(u));
+            let rows = a.below(u);
+            let below = rows.len();
+            let lu = &l_lo[self.valp[u]..][..wu * mu];
+            let (nr, nc) = (below - p0, p1 - p0);
+            let col = |jj: usize| rows[p0 + jj] - b;
+            if wu * nr * nc < SMALL_UPDATE {
+                for jj in 0..nc {
+                    let j = col(jj);
+                    for ii in jj..nr {
+                        let r = self.pos[rows[p0 + ii]];
+                        let mut sl = F::zero();
+                        for k in 0..wu {
+                            let lk = &lu[k * mu + wu + p0..];
+                            sl += lk[ii] * Scalar::conj(lk[jj]);
+                        }
+                        lv[j * m + r] -= sl;
+                    }
+                }
+                continue;
+            }
+            let lref = MatRef::from_column_major_slice_with_stride(&lu[wu..], below, wu, mu);
+            self.prod.resize(nr * nc, F::zero());
+            let prod = MatMut::from_column_major_slice_mut(&mut self.prod[..], nr, nc);
+            matmul(
+                prod,
+                Accum::Replace,
+                lref.subrows(p0, nr),
+                lref.subrows(p0, nc).adjoint(),
+                F::one(),
+                Par::Seq,
+            );
+            for jj in 0..nc {
+                let j = col(jj);
+                let pc = &self.prod[jj * nr..][..nr];
+                // Rows are sorted, so the lower triangle starts at jj.
+                for (ii, &v) in pc.iter().enumerate().skip(jj) {
+                    lv[j * m + self.pos[rows[p0 + ii]]] -= v;
+                }
+            }
+        }
+    }
+
+    /// Factors the diagonal block of supernode `s` by Cholesky and solves for the rows below;
+    /// the offset of a pivot that is not positive.
+    fn factor_diagonal_cholesky(&mut self, s: usize) -> std::result::Result<(), usize> {
+        let a = &self.a;
+        let (b, w, m) = (a.begin[s], a.width(s), a.nrows(s));
+        let lp = &mut self.values[self.valp[s]..][..w * m];
+        let blk = &mut self.block[..w * w];
+        for j in 0..w {
+            blk[j * w + j..(j + 1) * w].copy_from_slice(&lp[j * m + j..j * m + w]);
+        }
+        let mut f = MatMut::from_column_major_slice_mut(blk, w, w);
+        llt_in_place(f.rb_mut())?;
+        for j in 0..w {
+            for i in j..w {
+                lp[j * m + i] = f[(i, j)];
+            }
+            self.inv_diag[b + j] = F::one() / f[(j, j)];
+        }
+        if m > w {
+            // X L^H = B, so conj(L) X^T = B^T.
+            let lo = MatMut::from_column_major_slice_with_stride_mut(&mut lp[w..], m - w, w, m);
+            solve_lower_triangular_in_place(f.rb().conjugate(), lo.transpose_mut(), Par::Seq);
+        }
+        Ok(())
     }
 
     /// Subtracts the products of the descendants of supernode `s` from its panels.
@@ -430,6 +540,19 @@ impl<F: Scalar + ComplexField> SupernodalLu<F> {
         z: &mut [F],
         t: &mut Vec<F>,
     ) {
+        if !self.lu {
+            // A = L L^H; A^T = conj(A), so A^T y = x is A conj(y) = conj(x).
+            let c = |v: F| if transpose { Scalar::conj(v) } else { v };
+            for (zi, &old) in z.iter_mut().zip(&self.a.fwd) {
+                *zi = c(x[old].cast());
+            }
+            self.forward(0, false, z, t);
+            self.backward::<true>(0, false, z, t);
+            for (zi, &old) in z.iter().zip(&self.a.fwd) {
+                y[old] = c(*zi).cast();
+            }
+            return;
+        }
         for (zi, &old) in z.iter_mut().zip(&self.a.fwd) {
             *zi = x[old].cast();
         }
@@ -440,7 +563,7 @@ impl<F: Scalar + ComplexField> SupernodalLu<F> {
             (0, self.len)
         };
         self.forward(lower, !transpose, z, t);
-        self.backward(upper, transpose, z, t);
+        self.backward::<false>(upper, transpose, z, t);
         for (zi, &old) in z.iter().zip(&self.a.fwd) {
             y[old] = zi.cast();
         }
@@ -453,6 +576,25 @@ impl<F: Scalar + ComplexField> SupernodalLu<F> {
         for s in 0..a.n_supernodes() {
             let (b, w, m) = (a.begin[s], a.width(s), a.nrows(s));
             let p = &self.values[base + self.valp[s]..][..w * m];
+            if w <= NARROW {
+                // No buffer: the rows below are updated in place.
+                let below = a.below(s);
+                for j in 0..w {
+                    let col = &p[j * m..][..m];
+                    let mut zj = z[b + j];
+                    if !unit {
+                        zj *= self.inv_diag[b + j];
+                    }
+                    z[b + j] = zj;
+                    for (i, &l) in col.iter().enumerate().take(w).skip(j + 1) {
+                        z[b + i] -= l * zj;
+                    }
+                    for (&r, &l) in below.iter().zip(&col[w..]) {
+                        z[r] -= l * zj;
+                    }
+                }
+                continue;
+            }
             t.clear();
             t.resize(m - w, F::zero());
             for j in 0..w {
@@ -475,31 +617,72 @@ impl<F: Scalar + ComplexField> SupernodalLu<F> {
         }
     }
 
-    /// Solves with the transpose of the lower triangle of the panels at `base`: row sweeps.
-    fn backward(&self, base: usize, unit: bool, z: &mut [F], t: &mut Vec<F>) {
+    /// Solves with the transpose of the lower triangle of the panels at `base` (with `CONJ`, its
+    /// conjugate transpose): row sweeps.
+    fn backward<const CONJ: bool>(&self, base: usize, unit: bool, z: &mut [F], t: &mut Vec<F>) {
+        let c = |v: F| if CONJ { Scalar::conj(v) } else { v };
         let a = &self.a;
         for s in (0..a.n_supernodes()).rev() {
             let (b, w, m) = (a.begin[s], a.width(s), a.nrows(s));
             let p = &self.values[base + self.valp[s]..][..w * m];
+            if w <= NARROW {
+                let below = a.below(s);
+                for j in (0..w).rev() {
+                    let col = &p[j * m..][..m];
+                    let mut sum = z[b + j];
+                    for (i, &l) in col.iter().enumerate().take(w).skip(j + 1) {
+                        sum -= c(l) * z[b + i];
+                    }
+                    for (&r, &l) in below.iter().zip(&col[w..]) {
+                        sum -= c(l) * z[r];
+                    }
+                    z[b + j] = if unit {
+                        sum
+                    } else {
+                        sum * c(self.inv_diag[b + j])
+                    };
+                }
+                continue;
+            }
             t.clear();
             t.extend(a.below(s).iter().map(|&r| z[r]));
             for j in (0..w).rev() {
                 let col = &p[j * m..][..m];
                 let mut sum = z[b + j];
                 for (i, &l) in col.iter().enumerate().take(w).skip(j + 1) {
-                    sum -= l * z[b + i];
+                    sum -= c(l) * z[b + i];
                 }
-                for (&ti, &l) in t.iter().zip(&col[w..]) {
-                    sum -= l * ti;
-                }
+                sum -= dot::<F, CONJ>(&col[w..], t);
                 z[b + j] = if unit {
                     sum
                 } else {
-                    sum * self.inv_diag[b + j]
+                    sum * c(self.inv_diag[b + j])
                 };
             }
         }
     }
+}
+
+/// Supernodes this narrow or narrower solve without the gather buffer.
+const NARROW: usize = 4;
+
+/// `sum l_i x_i` (with `CONJ`, over `conj(l_i)`) in eight partial sums, which vectorize.
+#[inline]
+fn dot<F: Scalar, const CONJ: bool>(l: &[F], x: &[F]) -> F {
+    let c = |v: F| if CONJ { Scalar::conj(v) } else { v };
+    let mut acc = [F::zero(); 8];
+    let (lc, xc) = (l.chunks_exact(8), x[..l.len()].chunks_exact(8));
+    let (lr, xr) = (lc.remainder(), xc.remainder());
+    for (lk, xk) in lc.zip(xc) {
+        for k in 0..8 {
+            acc[k] += c(lk[k]) * xk[k];
+        }
+    }
+    for (k, (&lv, &xv)) in lr.iter().zip(xr).enumerate() {
+        acc[k] += c(lv) * xv;
+    }
+    let (a, b) = acc.split_at(4);
+    (a[0] + b[0] + (a[2] + b[2])) + (a[1] + b[1] + (a[3] + b[3]))
 }
 
 /// A pivot of magnitude below `tau` moved to `tau`; whether it moved.
@@ -548,6 +731,40 @@ fn lu_in_place<F: Scalar + ComplexField>(mut f: MatMut<'_, F>, tau: f64) -> usiz
     raised
 }
 
+/// Dense `L L^H` in place, read from and written to the lower triangle; the offset of a pivot
+/// that is not positive.
+fn llt_in_place<F: Scalar + ComplexField>(mut f: MatMut<'_, F>) -> std::result::Result<(), usize> {
+    let w = f.nrows();
+    for k0 in (0..w).step_by(BLOCK) {
+        let k1 = (k0 + BLOCK).min(w);
+        for k in k0..k1 {
+            let d = Scalar::re(f[(k, k)]).to_f64();
+            // NaN fails too.
+            if d.is_nan() || d <= 0.0 {
+                return Err(k);
+            }
+            let l = d.sqrt();
+            f[(k, k)] = F::from_parts(l, 0.0);
+            let inv = F::from_parts(1.0 / l, 0.0);
+            for i in k + 1..w {
+                f[(i, k)] *= inv;
+            }
+            for j in k + 1..k1 {
+                let ljk = Scalar::conj(f[(j, k)]);
+                for i in j..w {
+                    f[(i, j)] = f[(i, j)] - f[(i, k)] * ljk;
+                }
+            }
+        }
+        if k1 < w {
+            let (_, _, bl, br) = f.rb_mut().split_at_mut(k1, k1);
+            let l21 = bl.rb().subcols(k0, k1 - k0);
+            matmul(br, Accum::Add, l21, l21.adjoint(), -F::one(), Par::Seq);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,8 +772,8 @@ mod tests {
     #[test]
     fn zero_pivots_are_raised() {
         // [[0, 1], [1, 0]]: the first pivot is zero in either order.
-        let mut lu = SupernodalLu::<f64>::new(2, &[0, 2, 4], &[0, 1, 0, 1], 1).unwrap();
-        lu.factor(&[0.0, 1.0, 1.0, 0.0]);
+        let mut lu = Supernodal::<f64>::new(2, &[0, 2, 4], &[0, 1, 0, 1], 1, true).unwrap();
+        lu.factor(&[0.0, 1.0, 1.0, 0.0]).unwrap();
         assert!(lu.perturbed() > 0);
         let (mut y, mut z, mut t) = (vec![0.0; 2], vec![0.0; 2], Vec::new());
         lu.solve(&[1.0, 2.0], &mut y, false, &mut z, &mut t);
