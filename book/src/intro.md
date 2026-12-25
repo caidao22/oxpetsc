@@ -4,7 +4,7 @@ oxpetsc is a Rust toolkit for the scalable solution of partial differential equa
 redesign of PETSc, not a port: C PETSc is the reference against which oxpetsc is tested and
 benchmarked, and oxpetsc aims to be better than it. C API and ABI compatibility are not goals.
 
-This manual explains the concepts and shows how to do common tasks. The API reference (rustdoc)
+This manual explains the concepts and shows how to do common tasks. The [API reference](https://caidao22.github.io/oxpetsc/api/oxpetsc/) (rustdoc)
 lists every public item; the design document (`docs/design.md`) explains why the library is the
 way it is.
 

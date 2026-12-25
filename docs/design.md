@@ -182,8 +182,9 @@ Documentation comes from the code or is tested against it, so it cannot drift fr
 - `make docs` tests the manual's code blocks and builds it into `book/book` (rustdoc is built by
   `make check`). The manual is done: introduction, getting started, options, vectors and matrices,
   linear and nonlinear solvers, time stepping and adjoints, finite elements and volumes, GPUs, a
-  guide for PETSc users, and the options index, which includes each crate's `options.md`. Where
-  the manual is hosted is decided with the repository hosting (decision 5).
+  guide for PETSc users, and the options index, which includes each crate's `options.md`. The
+  `docs` workflow publishes the manual and the API reference to GitHub Pages on each push to main:
+  <https://caidao22.github.io/oxpetsc/> and `/api/oxpetsc/`.
 
 Order of work: lints, `# Errors` sections, doctests, and conventions now; the options table with
 SNES in M2; the manual and its PETSc guide came after M4.

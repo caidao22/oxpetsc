@@ -17,6 +17,9 @@ command-line options. It is not a port or a binding. Where Rust allows a better 
 takes it, and C PETSc is the reference it is tested and timed against, configuration by
 configuration.
 
+Read the [manual](https://caidao22.github.io/oxpetsc/) and the
+[API reference](https://caidao22.github.io/oxpetsc/api/oxpetsc/).
+
 > [!NOTE]
 > oxpetsc is young research software. It covers linear and nonlinear solvers and time
 > integrators with discrete adjoints on structured grids and on unstructured meshes
