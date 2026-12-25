@@ -127,8 +127,8 @@ this figure from its logs.
 
 - ex2's linear solves take 0.93 to 1.04 of C's time, and ex19's Newton solves 0.76 to 0.96,
   where oxpetsc's ILU(0) solves are faster.
-- LU and Cholesky on the host are supernodal factorizations of our own, LU with static pivots:
-  setup takes 0.12 to 0.44 of C's time and solves 0.74 to 1.02 on ex2, and additive Schwarz
+- LU and Cholesky on the host are supernodal factorizations of our own, LU with static pivots (`L D L^T` when symmetric):
+  setup takes 0.12 to 0.34 of C's time and solves 0.74 to 1.02 on ex2, and additive Schwarz
   with LU or Cholesky blocks applies in 0.50 to 0.76 of C's time.
 - ex5adj's forward run and adjoint take 0.67 to 0.97 of C's time, and its adjoint steps 0.66
   to 1.04.

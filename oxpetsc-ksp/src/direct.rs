@@ -175,6 +175,8 @@ enum Numeric<F> {
 /// `A^T`, and the solves undo the transpose.
 struct Factors<F> {
     pattern: u64,
+    // Factored as `L D L^T`: the values were symmetric.
+    sym: bool,
     device: bool,
     n: usize,
     rowptr: Vec<usize>,
@@ -202,6 +204,7 @@ impl<F: Scalar + ComplexField> Factors<F> {
         a: &Csr<T>,
         device: bool,
         ours: Option<usize>,
+        sym: bool,
     ) -> Result<Self> {
         let n = a.nrows();
         let rowptr = a.rowptr().to_vec();
@@ -222,7 +225,7 @@ impl<F: Scalar + ComplexField> Factors<F> {
             _ if ours.is_some() => {
                 let threads = ours.expect("checked by the guard");
                 let lu = kind == Factorization::Lu;
-                let f = crate::supernodal::Supernodal::new(n, &rowptr, &cols, threads, lu)?;
+                let f = crate::supernodal::Supernodal::new(n, &rowptr, &cols, threads, lu, sym)?;
                 let numeric = Numeric::Supernodal(Box::new(f));
                 let none = faer::dyn_stack::StackReq::EMPTY;
                 (Symbolic::Supernodal, numeric, none, none)
@@ -264,6 +267,7 @@ impl<F: Scalar + ComplexField> Factors<F> {
         };
         Ok(Factors {
             pattern: a.pattern_id(),
+            sym: sym && ours.is_some() && kind == Factorization::Lu,
             device,
             n,
             rowptr,
@@ -675,6 +679,29 @@ fn supernodal_solve<F: Scalar, T: Scalar>(
     }
 }
 
+/// Whether the values equal their transpose exactly (a stored entry needs its mirror).
+fn is_symmetric<T: Scalar>(a: &Csr<T>) -> bool {
+    let n = a.nrows();
+    if a.ncols() != n {
+        return false;
+    }
+    let (rp, ci, v) = (a.rowptr(), a.col_indices(), a.values());
+    for i in 0..n {
+        for e in rp[i]..rp[i + 1] {
+            let j = ci[e] as usize;
+            if j == i {
+                continue;
+            }
+            let row = &ci[rp[j]..rp[j + 1]];
+            match row.binary_search(&(i as _)) {
+                Ok(k) if v[rp[j] + k] == v[e] => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 impl<F: Scalar + ComplexField> Slots<F> {
     #[track_caller]
     fn setup<T: Scalar>(
@@ -686,12 +713,18 @@ impl<F: Scalar + ComplexField> Slots<F> {
     ) -> Result<f64> {
         let key = Some((a.pattern_id(), device));
         let key_of = |f: &Option<Factors<F>>| f.as_ref().map(|f| (f.pattern, f.device));
+        // An LU of symmetric values is `L D L^T`, half the work and storage; checked at every
+        // setup, since values change under a pattern.
+        let sym = kind == Factorization::Lu && ours.is_some() && is_symmetric(a);
         if key_of(&self.current) != key {
             std::mem::swap(&mut self.current, &mut self.other);
             if key_of(&self.current) != key {
                 self.current = None;
-                self.current = Some(Factors::analyze(kind, a, device, ours)?);
+                self.current = Some(Factors::analyze(kind, a, device, ours, sym)?);
             }
+        }
+        if self.current.as_ref().is_some_and(|f| f.sym && !sym) {
+            self.current = Some(Factors::analyze(kind, a, device, ours, false)?);
         }
         let factors = self
             .current
@@ -1217,6 +1250,64 @@ mod tests {
         let mut pc = Direct::new(Factorization::Cholesky);
         pc.setup(&a32)?;
         assert!(residual(&pc, &a32) < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn symmetric_lu_is_ldlt() -> Result<()> {
+        // Indefinite: the diagonal changes sign.
+        let indefinite = |i: usize, j: usize| {
+            if i == j {
+                if i % 3 == 0 { -4.5 } else { 4.5 }
+            } else {
+                -1.0
+            }
+        };
+        let complex_symmetric = |i: usize, j: usize| {
+            if i == j {
+                Complex::new(4.5, 0.5)
+            } else {
+                Complex::new(-1.0, 0.3 * ((i + j) as f64).sin())
+            }
+        };
+        for m in [3, 9, 60, 150] {
+            let a = grid(m, indefinite);
+            let mut pc = Direct::new(Factorization::Lu);
+            pc.setup(&a)?;
+            assert!(residual(&pc, &a) < 1e-10, "{m}x{m}: {}", residual(&pc, &a));
+            let c = grid(m, complex_symmetric);
+            let mut pc = Direct::new(Factorization::Lu);
+            pc.setup(&c)?;
+            assert!(residual(&pc, &c) < 1e-12, "{m}x{m}: {}", residual(&pc, &c));
+            // A^T = A.
+            let n = c.nrows();
+            let x: Vec<Complex<f64>> = (0..n)
+                .map(|i| Complex::new((0.3 * i as f64).cos(), 0.2))
+                .collect();
+            let (mut y, mut ay) = (
+                vec![Complex::new(0.0, 0.0); n],
+                vec![Complex::new(0.0, 0.0); n],
+            );
+            pc.apply_transpose(&x, &mut y);
+            c.mult(&y, &mut ay)?;
+            let err = ay
+                .iter()
+                .zip(&x)
+                .map(|(a, b)| (a - b).norm())
+                .fold(0.0, f64::max);
+            assert!(err < 1e-12, "transpose {m}x{m}: {err}");
+        }
+        // The same pattern, symmetric and then not.
+        let mut a = grid(20, indefinite);
+        let mut pc = Direct::new(Factorization::Lu);
+        pc.setup(&a)?;
+        assert!(residual(&pc, &a) < 1e-10);
+        let b = grid(20, |i, j| {
+            nonsymmetric(i, j, 0.4) + if i == j { 6.0 } else { 0.0 }
+        });
+        a.values_mut().copy_from_slice(b.values());
+        pc.setup(&a)?;
+        assert!(residual(&pc, &a) < 1e-12);
         Ok(())
     }
 

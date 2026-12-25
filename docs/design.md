@@ -1292,6 +1292,14 @@ G1 and G2 come before M3.
       triangle, a blocked `L L^H` of the diagonal block, and one triangular solve below it.
       A pivot that is not positive is a `ZeroPivot` error. Transposed solves conjugate, since
       `A^T = conj(A)`.
+    - A symmetric matrix (exactly equal to its transpose, checked at every setup) factors as
+      `A = L D L^T` with static pivots: one panel with D on its diagonal, the Cholesky updates
+      scaled by D and no square roots or conjugation, so it also covers indefinite and
+      complex-symmetric matrices. The values may change under a pattern: a matrix that stops
+      being symmetric is analyzed again as LU. Setup takes 0.33 and 0.15 of C's time at 300x300
+      and 1000x1000 (0.44 and 0.21 as LU). Solves read the factor twice, as LU's two panels do,
+      so they take the same time. A symmetry attribute was not added: a wrong one would give
+      wrong answers, and the check costs one pass over the entries.
     - Solves sweep columns forward and rows back; the back sweep's dot products keep eight
       partial sums, which vectorize (solves 0.83 of the time with one sum, at 1000x1000).
     - Supernodes of up to 4 columns solve without the gather buffer, updating the rows below
@@ -1299,8 +1307,8 @@ G1 and G2 come before M3.
     - Supernodes are not relaxed: merging them with explicit zeros sped the factorization by
       3 percent and slowed solves by 16 percent (ex2, 1000x1000). The GPU keeps faer's
       relaxation. For faer's Cholesky, relaxation made no difference to the solves.
-    - On ex2 against `arch-leapfrog-double-opt`, one process: LU setup 0.44 of C's time at
-      300x300 and 0.21 at 1000x1000 (faer's LU 0.84 and 0.52), solves 1.02 and 0.75 (faer's
+    - On ex2 against `arch-leapfrog-double-opt`, one process: LU setup 0.33 of C's time at
+      300x300 and 0.15 at 1000x1000 (as `L D L^T`; faer's LU 0.84 and 0.52), solves 1.02 and 0.75 (faer's
       1.7 to 1.8). Error norms are C's size: 2.8e-11 and 4.3e-10 against 3.5e-11
       and 3.4e-10. Cholesky setup 0.25 and 0.12 (faer's 0.28 and 0.14), solves 1.02 and 0.74
       (faer's 0.96 and 0.94).

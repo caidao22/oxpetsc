@@ -123,7 +123,7 @@ selects the launcher.
   feature `faer`, on by default), alone on one process or as block Jacobi blocks. Setup takes
   0.13 to 0.84 of C's time. Cholesky orders by a native nested dissection (decision 26). LU
   and Cholesky are our own supernodal factorizations, LU with static pivots (decision 35;
-  faer's with `-pc_factor_mat_solver_type faer`): LU setup 0.21 to 0.44 of C's time, solves
+  faer's with `-pc_factor_mat_solver_type faer`): LU setup 0.15 to 0.34 of C's time (symmetric matrices as `L D L^T`), solves
   0.75 to 1.02; Cholesky setup 0.12 to 0.25, solves 0.74 to 1.02.
 - Additive Schwarz is done (decision 27): `-pc_type asm` with `-pc_asm_overlap`, `-pc_asm_type`,
   and `-sub_pc_type`, over `Overlap` (oxpetsc-mat). ex2 matches PCASM in 63 configurations and
