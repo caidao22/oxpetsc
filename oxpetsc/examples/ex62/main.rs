@@ -21,8 +21,8 @@
 mod stokes;
 
 use oxpetsc::{
-    Env, FeResidual, Mesh, NonlinearProblem, NormType, Result, Snes, SpaceBuilder, Vector, bail,
-    cfmt,
+    Env, FeResidual, Mesh, NonlinearProblem, NormType, RealScalar, Result, Snes, SpaceBuilder,
+    Vector, bail, cfmt,
 };
 use stokes::{Solution, Stokes};
 
@@ -80,11 +80,34 @@ fn check<const C: usize, const D: usize>(
     Ok(())
 }
 
-fn run<const C: usize, const D: usize>(
+#[derive(Clone, Copy, PartialEq)]
+enum ScalarType {
+    F64,
+    F32,
+}
+
+oxpetsc::option_choices!(ScalarType {
+    "f64" => ScalarType::F64,
+    "f32" => ScalarType::F32,
+});
+
+/// The checks of `-dmsnes_check`, which run in `f64` only.
+type Check<T, const C: usize, const D: usize> =
+    fn(&mut FeResidual<T, Stokes, C, D>, &Stokes) -> Result<()>;
+
+fn no_check<T: RealScalar, const C: usize, const D: usize>(
+    _: &mut FeResidual<T, Stokes, C, D>,
+    _: &Stokes,
+) -> Result<()> {
+    bail!(Unsupported, "-dmsnes_check runs with -scalar f64")
+}
+
+fn run<T: RealScalar, const C: usize, const D: usize>(
     env: &Env,
     mesh: &Mesh,
     model: &Stokes,
     checks: bool,
+    check: Check<T, C, D>,
 ) -> Result<()> {
     let options = env.options();
     let vel = options.read("vel_petscspace_degree", 2, "velocity degree")?;
@@ -101,13 +124,13 @@ fn run<const C: usize, const D: usize>(
         .dirichlet_boundary_components(&(0..D).collect::<Vec<_>>())
         .from_options(env.options())?
         .build()?;
-    let mut problem: FeResidual<f64, _, C, D> = FeResidual::new(&space, model)?;
+    let mut problem: FeResidual<T, _, C, D> = FeResidual::new(&space, model)?;
     problem.set_constant_null_space("pressure")?;
     if checks {
         check(&mut problem, model)?;
     }
     let mut u = space.global_vector();
-    let mut snes = Snes::<f64>::new(env.world());
+    let mut snes = Snes::<T>::new(env.world());
     snes.set_from_options(options)?;
     snes.solve(&mut problem, &mut u)?;
     Ok(())
@@ -140,10 +163,13 @@ fn main() -> Result<()> {
     }
     let mesh = Mesh::read_gmsh(env.world(), &file)?.distribute()?;
     let mesh = mesh.refine_from_options(env.options())?;
-    match mesh.dim() {
-        2 => run::<3, 2>(&env, &mesh, &model, checks)?,
-        3 => run::<4, 3>(&env, &mesh, &model, checks)?,
-        d => bail!(Unsupported, "ex62 runs on 2-D and 3-D meshes, not {d}-D"),
+    let scalar = options.read("scalar", ScalarType::F64, "scalar type")?;
+    match (scalar, mesh.dim()) {
+        (ScalarType::F64, 2) => run::<f64, 3, 2>(&env, &mesh, &model, checks, check)?,
+        (ScalarType::F64, 3) => run::<f64, 4, 3>(&env, &mesh, &model, checks, check)?,
+        (ScalarType::F32, 2) => run::<f32, 3, 2>(&env, &mesh, &model, checks, no_check)?,
+        (ScalarType::F32, 3) => run::<f32, 4, 3>(&env, &mesh, &model, checks, no_check)?,
+        (_, d) => bail!(Unsupported, "ex62 runs on 2-D and 3-D meshes, not {d}-D"),
     }
     env.finalize()
 }

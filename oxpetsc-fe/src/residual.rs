@@ -74,7 +74,7 @@ pub struct FeResidual<'a, T: RealScalar, M, const C: usize, const D: usize> {
     local: RefCell<(Vec<T>, Vec<T>)>,
     // The model on the communicator's CUDA device, if it has GPU code there.
     #[cfg(feature = "cuda")]
-    device: RefCell<crate::device::OnDevice>,
+    device: RefCell<crate::device::OnDevice<T>>,
 }
 
 impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
@@ -130,8 +130,8 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
     /// space mixes degrees.
     #[cfg(feature = "cuda")]
     #[track_caller]
-    fn device(&self) -> Result<Option<std::cell::RefMut<'_, crate::device::DeviceFe>>> {
-        crate::device::OnDevice::open::<T, M>(
+    fn device(&self) -> Result<Option<std::cell::RefMut<'_, crate::device::DeviceFe<T>>>> {
+        crate::device::OnDevice::open::<M>(
             &self.device,
             self.space,
             self.model,
@@ -338,30 +338,6 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
     }
 }
 
-/// `v` as a vector of `f64`, which it is when the device runs the model.
-#[cfg(feature = "cuda")]
-pub(crate) fn as_f64<T: RealScalar>(v: &Vector<T>) -> &Vector<f64> {
-    (v as &dyn std::any::Any)
-        .downcast_ref()
-        .expect("the device runs models of f64")
-}
-
-/// As [`as_f64`], for writing.
-#[cfg(feature = "cuda")]
-pub(crate) fn as_f64_mut<T: RealScalar>(v: &mut Vector<T>) -> &mut Vector<f64> {
-    (v as &mut dyn std::any::Any)
-        .downcast_mut()
-        .expect("the device runs models of f64")
-}
-
-/// `j` as a matrix of `f64`, which it is when the device runs the model.
-#[cfg(feature = "cuda")]
-pub(crate) fn mat_f64<T: RealScalar>(j: &mut CsrMat<T>) -> &mut CsrMat<f64> {
-    (j as &mut dyn std::any::Any)
-        .downcast_mut()
-        .expect("the device runs models of f64")
-}
-
 impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearProblem<T>
     for FeResidual<'_, T, M, C, D>
 {
@@ -373,7 +349,7 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
         let _e = log_event!("FEResidual");
         #[cfg(feature = "cuda")]
         if let Some(mut d) = self.device()? {
-            return d.residual(self.space, as_f64(u), as_f64_mut(f), None);
+            return d.residual(self.space, u, f, None);
         }
         let mut local = self.local.borrow_mut();
         self.space.ghosted(u.cpu()?, &mut local.0)?;
@@ -407,14 +383,7 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
         if let crate::device::OnDevice::Yes(d) = self.device.get_mut() {
             for (m, pre) in [(&mut self.matrix, false), (&mut self.pre_matrix, true)] {
                 if let Some(j) = m.as_mut() {
-                    d.jacobian(
-                        self.space,
-                        as_f64(u),
-                        mat_f64(j),
-                        &self.ghost_cols,
-                        pre,
-                        None,
-                    )?;
+                    d.jacobian(self.space, u, j, &self.ghost_cols, pre, None)?;
                 }
             }
             return Ok(());
@@ -462,7 +431,7 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
         let _e = log_event!("MatMultAD");
         #[cfg(feature = "cuda")]
         if let Some(mut d) = self.device()? {
-            return d.product(self.space, as_f64(u), as_f64(a), as_f64_mut(y), None);
+            return d.product(self.space, u, a, y, None);
         }
         let mut local = self.local.borrow_mut();
         let (u_local, a_local) = &mut *local;

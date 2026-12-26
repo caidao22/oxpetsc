@@ -79,7 +79,7 @@ pub struct FeOde<'a, T: RealScalar, M, const C: usize, const D: usize> {
     ksp: Ksp<T>,
     // The model on the communicator's CUDA device, and whether its lumped mass has no zero row.
     #[cfg(feature = "cuda")]
-    device: std::cell::RefCell<crate::device::OnDevice>,
+    device: std::cell::RefCell<crate::device::OnDevice<T>>,
     #[cfg(feature = "cuda")]
     lumped_ok: bool,
 }
@@ -123,7 +123,7 @@ fn stage_args<'v, T: RealScalar>(
     part: Part,
     shift: f64,
     z: &'v Vector<T>,
-) -> crate::device::TimeArgs<'v> {
+) -> crate::device::TimeArgs<'v, T> {
     crate::device::TimeArgs {
         t,
         sel: sel_code(Some(part)),
@@ -131,7 +131,7 @@ fn stage_args<'v, T: RealScalar>(
         ra: -shift,
         rb: shift,
         cbt: f64::from(u8::from(rate_bc(part))),
-        z: Some(crate::residual::as_f64(z)),
+        z: Some(z),
     }
 }
 
@@ -806,12 +806,12 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
     /// The model on the communicator's CUDA device at time `t`, or `None` without a device.
     #[cfg(feature = "cuda")]
     #[track_caller]
-    fn device(&self, t: f64) -> Result<Option<std::cell::RefMut<'_, crate::device::DeviceFe>>> {
+    fn device(&self, t: f64) -> Result<Option<std::cell::RefMut<'_, crate::device::DeviceFe<T>>>> {
         let bc = || {
             let (bc, bct) = self.bc::<f64>(t, &Params::new(self.params));
             (bc, bct)
         };
-        let d = crate::device::OnDevice::open::<T, M>(
+        let d = crate::device::OnDevice::open::<M>(
             &self.device,
             self.space,
             self.model,
@@ -833,7 +833,6 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
         out: &mut Vector<T>,
     ) -> Result<bool> {
         use crate::device::TimeArgs;
-        use crate::residual::{as_f64, as_f64_mut, mat_f64};
         let lumped = self.lumped;
         let ta = TimeArgs {
             t,
@@ -856,7 +855,7 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
                 return Ok(false);
             };
             let _e = log_event!("FEResidual");
-            d.residual(self.space, as_f64(x), as_f64_mut(&mut b), Some(&ta))?;
+            d.residual(self.space, x, &mut b, Some(&ta))?;
             match dg.as_mut() {
                 Some(dg) => {
                     let one = TimeArgs {
@@ -865,7 +864,7 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
                         cbt: 0.0,
                         ..ta
                     };
-                    d.residual(self.space, as_f64(x), as_f64_mut(dg), Some(&one))?;
+                    d.residual(self.space, x, dg, Some(&one))?;
                 }
                 None => {
                     let _e = log_event!("FEJacobianAD");
@@ -874,10 +873,10 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
                         cbt: 0.0,
                         ..ta
                     };
-                    let m = mat_f64(m.as_mut().expect("consistent"));
+                    let m = m.as_mut().expect("consistent");
                     d.jacobian(
                         self.space,
-                        as_f64(x),
+                        x,
                         m,
                         &self.ghost_cols,
                         false,
@@ -941,7 +940,7 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
             };
             let _e = log_event!("FEJacobianAD");
             let ta = stage_args(t, stage.part, stage.shift, stage.z);
-            let (x, j) = (crate::residual::as_f64(x), crate::residual::mat_f64(&mut j));
+            let (x, j) = (x, &mut j);
             d.jacobian(
                 self.space,
                 x,
@@ -1232,8 +1231,7 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
                 if let Some(mut d) = self.device(t)? {
                     let _e = log_event!("FEResidual");
                     let ta = stage_args(t, st.part, st.shift, st.z);
-                    let out = crate::residual::as_f64_mut(out);
-                    return d.residual(self.space, crate::residual::as_f64(x), out, Some(&ta));
+                    return d.residual(self.space, x, out, Some(&ta));
                 }
             }
         }
@@ -1936,8 +1934,7 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> Nonlin
         if let Some(mut d) = self.ode.device(self.t)? {
             let _e = log_event!("FEResidual");
             let ta = stage_args(self.t, self.part, self.shift, self.zv);
-            let f = crate::residual::as_f64_mut(f);
-            return d.residual(self.ode.space, crate::residual::as_f64(x), f, Some(&ta));
+            return d.residual(self.ode.space, x, f, Some(&ta));
         }
         let xl = self.ode.ghost(x)?;
         let v = stage_rate(self.shift, &xl, &self.z);
@@ -1995,15 +1992,8 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> Nonlin
         let _e = log_event!("MatMultAD");
         #[cfg(feature = "cuda")]
         if let Some(mut d) = self.ode.device(self.t)? {
-            use crate::residual::{as_f64, as_f64_mut};
             let ta = stage_args(self.t, self.part, self.shift, self.zv);
-            return d.product(
-                self.ode.space,
-                as_f64(x),
-                as_f64(a),
-                as_f64_mut(y),
-                Some(&ta),
-            );
+            return d.product(self.ode.space, x, a, y, Some(&ta));
         }
         let xd = duals(&self.ode.ghost(x)?, Some(&self.ode.ghost(a)?));
         let zd = duals(&self.z, None);

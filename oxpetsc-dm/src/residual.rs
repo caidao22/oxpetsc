@@ -59,15 +59,15 @@ pub struct GridResidual<'a, T: RealScalar, F, const D: usize> {
     coarse: Vec<Coarse<T>>,
     // The function on the communicator's CUDA device, if it has GPU code there.
     #[cfg(feature = "cuda")]
-    device: RefCell<OnDevice>,
+    device: RefCell<OnDevice<T>>,
 }
 
 /// Whether a function runs on the device: not yet known, no device, yes, or not, and why.
 #[cfg(feature = "cuda")]
-enum OnDevice {
+enum OnDevice<T: RealScalar> {
     Unknown,
     No,
-    Yes(Box<crate::cuda::DevicePoints>),
+    Yes(Box<crate::cuda::DevicePoints<T>>),
     Unavailable(String),
 }
 
@@ -77,7 +77,7 @@ struct Coarse<T: RealScalar> {
     fd: Option<(FdColoring<T>, Vector<T>, Vec<T>)>,
     // The function on the coarse grid on the device, when the fine grid's runs there.
     #[cfg(feature = "cuda")]
-    device: Option<crate::cuda::DevicePoints>,
+    device: Option<crate::cuda::DevicePoints<T>>,
 }
 
 impl<'a, T: RealScalar, F: PointFunction<D>, const D: usize> GridResidual<'a, T, F, D> {
@@ -112,17 +112,14 @@ impl<'a, T: RealScalar, F: PointFunction<D>, const D: usize> GridResidual<'a, T,
     /// # Errors
     ///
     /// `Unsupported` if the communicator has a device but the function has no GPU code there
-    /// ([`load_device_kernels`](crate::load_device_kernels)), or `T` is not `f64`.
+    /// ([`load_device_kernels`](crate::load_device_kernels)).
     #[cfg(feature = "cuda")]
     #[track_caller]
-    fn device(&self) -> Result<Option<std::cell::RefMut<'_, crate::cuda::DevicePoints>>> {
+    fn device(&self) -> Result<Option<std::cell::RefMut<'_, crate::cuda::DevicePoints<T>>>> {
         let mut state = self.device.borrow_mut();
         if let OnDevice::Unknown = *state {
             *state = match self.da.comm().device().cuda() {
                 None => OnDevice::No,
-                Some(_) if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() => {
-                    OnDevice::Unavailable("pointwise functions run on GPUs in f64 only".into())
-                }
                 Some(cuda) => match crate::device::find::<F, D>() {
                     Ok(Some((kernels, at))) => {
                         let flops = self.fun.flops();
@@ -151,22 +148,6 @@ impl<'a, T: RealScalar, F: PointFunction<D>, const D: usize> GridResidual<'a, T,
     }
 }
 
-/// `v` as a vector of `f64`, which it is when the device runs the function.
-#[cfg(feature = "cuda")]
-fn as_f64<T: RealScalar>(v: &Vector<T>) -> &Vector<f64> {
-    (v as &dyn std::any::Any)
-        .downcast_ref()
-        .expect("the device runs functions of f64")
-}
-
-/// As [`as_f64`], for writing.
-#[cfg(feature = "cuda")]
-fn as_f64_mut<T: RealScalar>(v: &mut Vector<T>) -> &mut Vector<f64> {
-    (v as &mut dyn std::any::Any)
-        .downcast_mut()
-        .expect("the device runs functions of f64")
-}
-
 impl<T: RealScalar, F: PointFunction<D>, const D: usize> NonlinearProblem<T>
     for GridResidual<'_, T, F, D>
 {
@@ -177,7 +158,7 @@ impl<T: RealScalar, F: PointFunction<D>, const D: usize> NonlinearProblem<T>
     fn residual(&self, x: &Vector<T>, f: &mut Vector<T>) -> Result<()> {
         #[cfg(feature = "cuda")]
         if let Some(mut d) = self.device()? {
-            return d.residual(self.da, as_f64(x), as_f64_mut(f));
+            return d.residual(self.da, x, f);
         }
         self.da
             .eval_points(self.fun, x, f, &mut self.local.borrow_mut())
@@ -210,7 +191,7 @@ impl<T: RealScalar, F: PointFunction<D>, const D: usize> NonlinearProblem<T>
                 let j = (j as &mut dyn std::any::Any)
                     .downcast_mut()
                     .expect("the device runs functions of f64");
-                return d.jacobian::<D>(ad, as_f64(x), j);
+                return d.jacobian::<D>(ad, x, j);
             }
         }
         let j = self.matrix.as_mut().expect("created above");
@@ -240,7 +221,7 @@ impl<T: RealScalar, F: PointFunction<D>, const D: usize> NonlinearProblem<T>
     fn product(&self, x: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
         #[cfg(feature = "cuda")]
         if let Some(mut d) = self.device()? {
-            return d.product(self.da, as_f64(x), as_f64(a), as_f64_mut(y));
+            return d.product(self.da, x, a, y);
         }
         let da = self.da;
         self.product
@@ -318,7 +299,7 @@ impl<T: RealScalar, F: PointFunction<D>, const D: usize> NonlinearProblem<T>
                     let j = (j as &mut dyn std::any::Any)
                         .downcast_mut()
                         .expect("the device runs functions of f64");
-                    d.jacobian::<D>(ad, as_f64(s), j)?;
+                    d.jacobian::<D>(ad, s, j)?;
                     continue;
                 }
                 c.ad.compute(self.fun, s, j)?;

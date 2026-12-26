@@ -25,8 +25,8 @@ mod elasticity;
 
 use elasticity::{Elasticity, Solution};
 use oxpetsc::{
-    Env, FeResidual, Mesh, NonlinearProblem, NormType, Result, Snes, SpaceBuilder, Vector, bail,
-    cfmt,
+    Env, FeResidual, Mesh, NonlinearProblem, NormType, RealScalar, Result, Snes, SpaceBuilder,
+    Vector, bail, cfmt,
 };
 
 /// The exact solution at `x`, on the host.
@@ -100,12 +100,34 @@ fn check<const D: usize>(
     Ok(())
 }
 
-fn run<const D: usize>(
+#[derive(Clone, Copy, PartialEq)]
+enum ScalarType {
+    F64,
+    F32,
+}
+
+oxpetsc::option_choices!(ScalarType {
+    "f64" => ScalarType::F64,
+    "f32" => ScalarType::F32,
+});
+
+/// The checks of `-dmsnes_check`, which run in `f64` only.
+type Check<T, const D: usize> = fn(&mut FeResidual<T, Elasticity, D, D>, &Elasticity) -> Result<()>;
+
+fn no_check<T: RealScalar, const D: usize>(
+    _: &mut FeResidual<T, Elasticity, D, D>,
+    _: &Elasticity,
+) -> Result<()> {
+    bail!(Unsupported, "-dmsnes_check runs with -scalar f64")
+}
+
+fn run<T: RealScalar, const D: usize>(
     env: &Env,
     mesh: &Mesh,
     degree: usize,
     model: &Elasticity,
     checks: bool,
+    check: Check<T, D>,
 ) -> Result<()> {
     let mut builder = SpaceBuilder::new(mesh).degree(degree).components(D);
     builder = if model.sol == Solution::AxialDisp {
@@ -117,12 +139,12 @@ fn run<const D: usize>(
         builder.dirichlet_boundary()
     };
     let space = builder.from_options(env.options())?.build()?;
-    let mut problem: FeResidual<f64, _, D, D> = FeResidual::new(&space, model)?;
+    let mut problem: FeResidual<T, _, D, D> = FeResidual::new(&space, model)?;
     if checks {
         check(&mut problem, model)?;
     }
     let mut u = space.global_vector();
-    let mut snes = Snes::<f64>::new(env.world());
+    let mut snes = Snes::<T>::new(env.world());
     snes.set_from_options(env.options())?;
     snes.solve(&mut problem, &mut u)?;
     Ok(())
@@ -167,10 +189,17 @@ fn main() -> Result<()> {
     }
     let mesh = Mesh::read_gmsh(env.world(), &file)?.distribute()?;
     let mesh = mesh.refine_from_options(env.options())?;
-    match mesh.dim() {
-        2 => run::<2>(&env, &mesh, degree, &model, checks)?,
-        3 if sol != Solution::AxialDisp => run::<3>(&env, &mesh, degree, &model, checks)?,
-        d => bail!(
+    let scalar = options.read("scalar", ScalarType::F64, "scalar type")?;
+    match (scalar, mesh.dim()) {
+        (ScalarType::F64, 2) => run::<f64, 2>(&env, &mesh, degree, &model, checks, check)?,
+        (ScalarType::F32, 2) => run::<f32, 2>(&env, &mesh, degree, &model, checks, no_check)?,
+        (ScalarType::F64, 3) if sol != Solution::AxialDisp => {
+            run::<f64, 3>(&env, &mesh, degree, &model, checks, check)?
+        }
+        (ScalarType::F32, 3) if sol != Solution::AxialDisp => {
+            run::<f32, 3>(&env, &mesh, degree, &model, checks, no_check)?
+        }
+        (_, d) => bail!(
             Unsupported,
             "ex17 runs this problem on 2-D meshes, not {d}-D"
         ),

@@ -1176,6 +1176,8 @@ pub struct SinglePrecision<T: Scalar> {
     inner: Box<dyn LocalPc<T::Single>>,
     // The rounded x and y, sized at setup.
     work: Mutex<[Vec<T::Single>; 2]>,
+    // The rounded x and y for vectors in CUDA memory.
+    vectors: Mutex<Option<[Vector<T::Single>; 2]>>,
 }
 
 impl<T: Scalar> SinglePrecision<T> {
@@ -1184,6 +1186,7 @@ impl<T: Scalar> SinglePrecision<T> {
         SinglePrecision {
             inner,
             work: Mutex::new([Vec::new(), Vec::new()]),
+            vectors: Mutex::new(None),
         }
     }
 }
@@ -1213,6 +1216,33 @@ impl<T: Scalar> LocalPc<T> for SinglePrecision<T> {
 
     fn needs_matrix(&self) -> bool {
         self.inner.needs_matrix()
+    }
+
+    fn setup_vectors(&mut self, layout: &Arc<Layout>) -> Result<()> {
+        self.inner.setup_vectors(layout)?;
+        let vectors = self.vectors.get_mut().unwrap_or_else(|e| e.into_inner());
+        *vectors = Some([Vector::new(layout), Vector::new(layout)]);
+        Ok(())
+    }
+
+    fn setup_device(&mut self, a: &Csr<T>, layout: &Arc<Layout>) -> Result<()> {
+        let zero = <T::Single as Scalar>::zero();
+        let work = self.work.get_mut().unwrap_or_else(|e| e.into_inner());
+        *work = [vec![zero; a.ncols()], vec![zero; a.nrows()]];
+        self.inner.setup_device(&a.cast(), layout)?;
+        let vectors = self.vectors.get_mut().unwrap_or_else(|e| e.into_inner());
+        *vectors = Some([Vector::new(layout), Vector::new(layout)]);
+        Ok(())
+    }
+
+    fn apply_vectors(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        let mut vectors = self.vectors.lock().unwrap_or_else(|e| e.into_inner());
+        let Some([xs, ys]) = vectors.as_mut() else {
+            bail!(ArgWrong, "the preconditioner is not set up for vectors");
+        };
+        xs.cast_from(x)?;
+        self.inner.apply_vectors(xs, ys)?;
+        y.cast_from(ys)
     }
 }
 

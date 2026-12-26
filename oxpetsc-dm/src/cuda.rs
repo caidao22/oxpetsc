@@ -4,7 +4,9 @@ use crate::device::DeviceKernels;
 use crate::point::Walk;
 use crate::{AdJacobian, Da};
 use oxpetsc_core::cuda::Cuda;
-use oxpetsc_core::{Dual, GlobalIndex, LocalIndex, Result, Scalar, ensure, log, log_event};
+use oxpetsc_core::{
+    Dual, GlobalIndex, LocalIndex, RealScalar, Result, Scalar, ensure, log, log_event,
+};
 use oxpetsc_kernel::device::{DeviceGrid, LANES, LOCAL_BOXES};
 use oxpetsc_mat::{CsrMat, DeviceRows};
 use oxpetsc_vec::cuda::{
@@ -14,6 +16,17 @@ use oxpetsc_vec::{SfDeviceBuffers, Vector};
 use std::sync::{Arc, OnceLock};
 
 const MODULE: &str = "oxpetsc_dm";
+
+/// The name of the vector kernel `base` for `R`: `base_s` or `base_d`.
+fn vec_kernel<R: RealScalar>(base: &str) -> String {
+    format!("{base}_{}", suffix::<R>().expect("a real scalar"))
+}
+
+/// The suffix of the exported point function symbols for `R`.
+#[doc(hidden)]
+pub fn point_suffix<R: RealScalar>() -> &'static str {
+    if size_of::<R>() == 4 { "_f32" } else { "" }
+}
 
 // Q1 interpolation rows, one thread per fine point, as Da::interpolation forms them on the host.
 const KERNELS: &str = r#"
@@ -77,23 +90,26 @@ INTERP(z, cx<double>)
 
 // Local vectors: the owned values of x in their rows, the ghosts at their positions, duals with
 // value x and derivative a, the derivatives of duals, and zeros.
-extern "C" __global__ void owned_to_local(u64 n, const double* x, double* local, u64 row, u64 ym,
-    u64 ldy, u64 ldz, u64 base) {
-  LOOP(e, n) {
-    u64 r = e / row, c = e % row;
-    local[base + (r % ym) * ldy + (r / ym) * ldz + c] = x[e];
-  }
-}
-extern "C" __global__ void place(u64 n, const double* in, const u64* at, double* out) {
-  LOOP(e, n) out[at[e]] = in[e];
-}
-extern "C" __global__ void pair(u64 n, const double* x, const double* a, double* out) {
-  LOOP(e, n) { out[2 * e] = x[e]; out[2 * e + 1] = a[e]; }
-}
-extern "C" __global__ void derivative(u64 n, const double* f, double* y) {
-  LOOP(e, n) y[e] = f[2 * e + 1];
-}
-extern "C" __global__ void zero(u64 n, double* y) { LOOP(e, n) y[e] = 0.0; }
+#define VEC_KERNELS(S, T) \
+extern "C" __global__ void owned_to_local_##S(u64 n, const T* x, T* local, u64 row, u64 ym, \
+    u64 ldy, u64 ldz, u64 base) { \
+  LOOP(e, n) { \
+    u64 r = e / row, c = e % row; \
+    local[base + (r % ym) * ldy + (r / ym) * ldz + c] = x[e]; \
+  } \
+} \
+extern "C" __global__ void place_##S(u64 n, const T* in, const u64* at, T* out) { \
+  LOOP(e, n) out[at[e]] = in[e]; \
+} \
+extern "C" __global__ void pair_##S(u64 n, const T* x, const T* a, T* out) { \
+  LOOP(e, n) { out[2 * e] = x[e]; out[2 * e + 1] = a[e]; } \
+} \
+extern "C" __global__ void derivative_##S(u64 n, const T* f, T* y) { \
+  LOOP(e, n) y[e] = f[2 * e + 1]; \
+} \
+extern "C" __global__ void zero_##S(u64 n, T* y) { LOOP(e, n) y[e] = 0; }
+VEC_KERNELS(d, double)
+VEC_KERNELS(s, float)
 
 // The grid numbering of Da::index_of, with g = Numbering::params and tab its tables.
 __device__ __forceinline__ void grid_point(const gidx* g, u64 pt, gidx* p) {
@@ -195,17 +211,17 @@ fn source() -> &'static str {
     })
 }
 
-/// Sets the `n` doubles at device address `values` to zero.
+/// Sets the `n` values of `R` at device address `values` to zero.
 #[doc(hidden)]
 #[track_caller]
-pub fn zero_device(cuda: &Arc<Cuda>, n: usize, values: u64) -> Result<()> {
-    // SAFETY: zero writes n doubles at `values`, which the caller owns.
+pub fn zero_device<R: RealScalar>(cuda: &Arc<Cuda>, n: usize, values: u64) -> Result<()> {
+    // SAFETY: zero writes n values at `values`, which the caller owns.
     unsafe {
         launch(
             cuda,
             MODULE,
             source(),
-            "zero",
+            &vec_kernel::<R>("zero"),
             n,
             &[KernelArg::U64(n as u64), KernelArg::U64(values)],
         )
@@ -303,11 +319,11 @@ pub(crate) fn grid_rows<T: Scalar>(
 /// Where the columns of each owned point's stencil points start in its rows of `mat`, in
 /// CUDA memory, as `AdJacobian::find_positions` finds them.
 #[track_caller]
-fn grid_positions(
+fn grid_positions<R: RealScalar>(
     cuda: &Arc<Cuda>,
     num: &Numbering<'_>,
     offsets: &[[GlobalIndex; 3]],
-    mat: &CsrMat<f64>,
+    mat: &CsrMat<R>,
 ) -> Result<DeviceArray<i32>> {
     let dev = num.upload(cuda)?;
     let flat: Vec<GlobalIndex> = offsets.iter().flatten().copied().collect();
@@ -434,14 +450,14 @@ pub(crate) fn interpolation_rows<T: Scalar>(
 const BOX_BYTES: usize = 1 << 27;
 
 /// A local vector in CUDA memory and what updating its ghosts needs.
-struct DeviceLocal {
-    local: DeviceArray<f64>,
-    ghosts: DeviceArray<f64>,
+struct DeviceLocal<R: RealScalar> {
+    local: DeviceArray<R>,
+    ghosts: DeviceArray<R>,
     positions: DeviceArray<u64>,
-    buffers: SfDeviceBuffers<f64>,
+    buffers: SfDeviceBuffers<R>,
 }
 
-impl DeviceLocal {
+impl<R: RealScalar> DeviceLocal<R> {
     #[track_caller]
     fn new(cuda: &Arc<Cuda>, da: &Da) -> Result<Self> {
         let (_, positions) = da.ghost_update();
@@ -456,7 +472,7 @@ impl DeviceLocal {
 
     /// Sets the local vector to `x` and its ghost values, as `Da::global_to_local`. Collective.
     #[track_caller]
-    fn update(&mut self, cuda: &Cuda, da: &Da, x: &Vector<f64>) -> Result<()> {
+    fn update(&mut self, cuda: &Cuda, da: &Da, x: &Vector<R>) -> Result<()> {
         let _e = log_event!("DMGlobalToLocal");
         let Some(src) = x.device_ptr() else {
             oxpetsc_core::bail!(Unsupported, "the vector is not in CUDA memory");
@@ -474,7 +490,7 @@ impl DeviceLocal {
                 cuda,
                 MODULE,
                 source(),
-                "owned_to_local",
+                &vec_kernel::<R>("owned_to_local"),
                 n,
                 &[
                     KernelArg::U64(n as u64),
@@ -496,7 +512,7 @@ impl DeviceLocal {
                 cuda,
                 MODULE,
                 source(),
-                "place",
+                &vec_kernel::<R>("place"),
                 n,
                 &[
                     KernelArg::U64(n as u64),
@@ -511,7 +527,7 @@ impl DeviceLocal {
 
 /// A pointwise function bound to a grid on a CUDA device: its code, its bytes and the grid's in
 /// device memory, and the work space of its residual, AD Jacobian, and AD products.
-pub(crate) struct DevicePoints {
+pub(crate) struct DevicePoints<R: RealScalar> {
     cuda: Arc<Cuda>,
     kernels: Arc<DeviceKernels>,
     at: usize,
@@ -520,21 +536,21 @@ pub(crate) struct DevicePoints {
     grid: DeviceArray<u64>,
     points: usize,
     flops: f64,
-    x: DeviceLocal,
-    product: Option<Product>,
-    jacobian: Option<Jacobian>,
+    x: DeviceLocal<R>,
+    product: Option<Product<R>>,
+    jacobian: Option<Jacobian<R>>,
 }
 
 /// The work space of AD products: the local `a`, and duals of the local vector and residual.
-struct Product {
-    a: DeviceLocal,
-    local: DeviceArray<f64>,
-    f: DeviceArray<f64>,
+struct Product<R: RealScalar> {
+    a: DeviceLocal<R>,
+    local: DeviceArray<R>,
+    f: DeviceArray<R>,
 }
 
 /// The work space of the AD Jacobian: the stencil, its box, the positions of each owned point's
 /// stencil in its rows, and the threads' boxes.
-struct Jacobian {
+struct Jacobian<R: RealScalar> {
     // The matrix the positions belong to.
     pattern: u64,
     offsets: DeviceArray<GlobalIndex>,
@@ -544,10 +560,10 @@ struct Jacobian {
     threads: usize,
     // The kernel, and for boxes that do not fit in local memory, their scratch memory.
     kernel: String,
-    scratch: Option<DeviceArray<f64>>,
+    scratch: Option<DeviceArray<R>>,
 }
 
-impl DevicePoints {
+impl<R: RealScalar> DevicePoints<R> {
     /// Binds `fun`, entry `at` of `kernels`, to `da` on `cuda`.
     #[track_caller]
     pub(crate) fn new<F>(
@@ -610,14 +626,14 @@ impl DevicePoints {
     #[track_caller]
     unsafe fn launch(&self, kernel: &str, len: usize, args: &[KernelArg]) -> Result<()> {
         let k = &self.kernels;
-        let name = format!("{}_{kernel}", self.name);
+        let name = format!("{}_{kernel}{}", self.name, point_suffix::<R>());
         // SAFETY: by the caller's contract.
         unsafe { launch_linked(&self.cuda, k.module, k.ptx, k.source(), &name, len, args) }
     }
 
     /// `f = F(x)`, as `Da::eval_points`. Collective.
     #[track_caller]
-    pub(crate) fn residual(&mut self, da: &Da, x: &Vector<f64>, f: &mut Vector<f64>) -> Result<()> {
+    pub(crate) fn residual(&mut self, da: &Da, x: &Vector<R>, f: &mut Vector<R>) -> Result<()> {
         self.x.update(&self.cuda, da, x)?;
         let Some(out) = f.device_ptr_mut() else {
             oxpetsc_core::bail!(Unsupported, "the vector is not in CUDA memory");
@@ -645,9 +661,9 @@ impl DevicePoints {
     pub(crate) fn product(
         &mut self,
         da: &Da,
-        x: &Vector<f64>,
-        a: &Vector<f64>,
-        y: &mut Vector<f64>,
+        x: &Vector<R>,
+        a: &Vector<R>,
+        y: &mut Vector<R>,
     ) -> Result<()> {
         let _e = log_event!("MatMultAD");
         let cuda = self.cuda.clone();
@@ -672,7 +688,7 @@ impl DevicePoints {
                 &cuda,
                 MODULE,
                 source(),
-                "pair",
+                &vec_kernel::<R>("pair"),
                 n,
                 &[
                     KernelArg::U64(n as u64),
@@ -703,7 +719,7 @@ impl DevicePoints {
                 &cuda,
                 MODULE,
                 source(),
-                "derivative",
+                &vec_kernel::<R>("derivative"),
                 n,
                 &[
                     KernelArg::U64(n as u64),
@@ -719,9 +735,9 @@ impl DevicePoints {
     #[track_caller]
     pub(crate) fn jacobian<const D: usize>(
         &mut self,
-        ad: &AdJacobian<f64>,
-        x: &Vector<f64>,
-        mat: &mut CsrMat<f64>,
+        ad: &AdJacobian<R>,
+        x: &Vector<R>,
+        mat: &mut CsrMat<R>,
     ) -> Result<()> {
         let da = ad.da().clone();
         ensure!(
@@ -733,11 +749,11 @@ impl DevicePoints {
         let cuda = self.cuda.clone();
         if self.jacobian.as_ref().is_none_or(|j| j.pattern != mat.id()) {
             let (offsets, box_shape) = ad.device_stencil();
-            let positions = grid_positions(&cuda, &da.numbering(), offsets, mat)?;
+            let positions = grid_positions::<R>(&cuda, &da.numbering(), offsets, mat)?;
             let points = box_shape.len;
             let nbox = points * D;
             let m = offsets.len();
-            let per_thread = nbox * size_of::<Dual<f64, LANES>>();
+            let per_thread = nbox * size_of::<Dual<R, LANES>>();
             let most = (BOX_BYTES / per_thread / 256).max(1) * 256;
             let threads = launch_threads(self.points.min(most));
             let local = LOCAL_BOXES.contains(&points);
@@ -772,7 +788,7 @@ impl DevicePoints {
                         &cuda,
                         MODULE,
                         source(),
-                        "zero",
+                        &vec_kernel::<R>("zero"),
                         b.nnz,
                         &[KernelArg::U64(b.nnz as u64), KernelArg::U64(b.values)],
                     )?;
@@ -819,43 +835,49 @@ impl DeviceKernels {
                  extern __shared__ __align__(16) unsigned char oxp_shared[];\n\
                  #define GROUP_SHARED (void*)(oxp_shared + (threadIdx.x / group) * stride), group\n\
                  extern \"C\" __device__ void oxp_syncwarp(unsigned m) {{ __syncwarp(m); }}\n\
-                 extern \"C\" __device__ void oxp_atomic_add(double* p, double v) {{ atomicAdd(p, v); }}\n",
+                 extern \"C\" __device__ void oxp_atomic_add(double* p, double v) {{ atomicAdd(p, v); }}\n\
+                 extern \"C\" __device__ void oxp_atomic_add_f32(float* p, float v) {{ atomicAdd(p, v); }}\n",
                 oxpetsc_kernel::CUDA_WRAPPERS
             );
             for e in &self.entries {
                 let n = e.name;
                 if e.dim > 0 {
-                    s += &if e.time {
-                        fe_time_wrappers(n)
-                    } else {
-                        fe_wrappers(n)
-                    };
+                    for sfx in ["", "_f32"] {
+                        s += &if e.time {
+                            fe_time_wrappers(n, sfx)
+                        } else {
+                            fe_wrappers(n, sfx)
+                        };
+                    }
                     continue;
                 }
-                for k in ["residual", "product"] {
+                for (k, sfx) in
+                    ["residual", "product"].into_iter().flat_map(|k| [(k, ""), (k, "_f32")])
+                {
                     s += &format!(
-                        "extern \"C\" __device__ void oxp_{n}_{k}(const void*, const void*, \
+                        "extern \"C\" __device__ void oxp_{n}_{k}{sfx}(const void*, const void*, \
                          const void*, void*, u64, u64);\n\
-                         extern \"C\" __global__ void {n}_{k}(const void* fun, const void* grid, \
-                         const void* local, void* f) {{ FIRST oxp_{n}_{k}(fun, grid, local, f, \
+                         extern \"C\" __global__ void {n}_{k}{sfx}(const void* fun, const void* grid, \
+                         const void* local, void* f) {{ FIRST oxp_{n}_{k}{sfx}(fun, grid, local, f, \
                          first, step); }}\n"
                     );
                 }
                 let boxes = LOCAL_BOXES.iter().map(|b| (b.to_string(), ""));
-                for (b, scratch) in boxes.chain([(String::new(), ", void* scratch")]) {
+                let boxes = boxes.chain([(String::new(), ", void* scratch")]);
+                for ((b, scratch), sfx) in boxes.flat_map(|b| [(b.clone(), ""), (b, "_f32")]) {
                     let (decl, arg) = if scratch.is_empty() {
                         ("", "")
                     } else {
                         ("void*, ", "scratch, ")
                     };
                     s += &format!(
-                        "extern \"C\" __device__ void oxp_{n}_jacobian{b}(const void*, \
+                        "extern \"C\" __device__ void oxp_{n}_jacobian{b}{sfx}(const void*, \
                          const void*, const void*, const void*, u64, const void*, const void*, \
                          const void*, const void*, void*, void*, u64, {decl}u64, u64);\n\
-                         extern \"C\" __global__ void {n}_jacobian{b}(const void* fun, \
+                         extern \"C\" __global__ void {n}_jacobian{b}{sfx}(const void* fun, \
                          const void* grid, const void* local, const void* offsets, u64 m, \
                          const void* box, const void* positions, const void* drows, \
-                         const void* orows, void* dvals, void* ovals, u64 start{scratch}) {{ FIRST oxp_{n}_jacobian{b}(fun, grid, local, offsets, m, \
+                         const void* orows, void* dvals, void* ovals, u64 start{scratch}) {{ FIRST oxp_{n}_jacobian{b}{sfx}(fun, grid, local, offsets, m, \
                          box, positions, drows, orows, dvals, ovals, start, {arg}first, step); \
                          }}\n"
                     );
@@ -868,30 +890,30 @@ impl DeviceKernels {
 
 /// The CUDA C kernels of a finite element model, for simplices (10) and tensor cells (27): a group
 /// of `group` threads per cell, each with `stride` bytes of the dynamic shared memory.
-fn fe_wrappers(n: &str) -> String {
+fn fe_wrappers(n: &str, sfx: &str) -> String {
     let mut s = String::new();
     for b in [10, 27] {
         s += &format!(
-            "extern \"C\" __device__ void oxp_{n}_residual{b}(const void*, const void*, \
+            "extern \"C\" __device__ void oxp_{n}_residual{b}{sfx}(const void*, const void*, \
              const void*, const void*, void*, const void*, u64, void*, u64, u64, u64);\n\
-             extern \"C\" __global__ void {n}_residual{b}(const void* model, const void* space, \
+             extern \"C\" __global__ void {n}_residual{b}{sfx}(const void* model, const void* space, \
              const void* x, const void* xg, void* f, const void* cells, u64 ncells, u64 stride, u64 group) \
-             {{ FIRST oxp_{n}_residual{b}(model, space, x, xg, f, cells, ncells, GROUP_SHARED, \
+             {{ FIRST oxp_{n}_residual{b}{sfx}(model, space, x, xg, f, cells, ncells, GROUP_SHARED, \
              first, step); }}\n\
-             extern \"C\" __device__ void oxp_{n}_product{b}(const void*, const void*, \
+             extern \"C\" __device__ void oxp_{n}_product{b}{sfx}(const void*, const void*, \
              const void*, const void*, const void*, const void*, void*, const void*, u64, void*, \
              u64, u64, u64);\n\
-             extern \"C\" __global__ void {n}_product{b}(const void* model, const void* space, \
+             extern \"C\" __global__ void {n}_product{b}{sfx}(const void* model, const void* space, \
              const void* x, const void* xg, const void* a, const void* ag, void* y, \
-             const void* cells, u64 ncells, u64 stride, u64 group) {{ FIRST oxp_{n}_product{b}(model, space, \
+             const void* cells, u64 ncells, u64 stride, u64 group) {{ FIRST oxp_{n}_product{b}{sfx}(model, space, \
              x, xg, a, ag, y, cells, ncells, GROUP_SHARED, first, step); }}\n\
-             extern \"C\" __device__ void oxp_{n}_jacobian{b}(const void*, const void*, \
+             extern \"C\" __device__ void oxp_{n}_jacobian{b}{sfx}(const void*, const void*, \
              const void*, const void*, const void*, u64, const void*, const void*, void*, \
              const void*, const void*, void*, u64, u64, void*, u64, u64, u64);\n\
-             extern \"C\" __global__ void {n}_jacobian{b}(const void* model, const void* space, \
+             extern \"C\" __global__ void {n}_jacobian{b}{sfx}(const void* model, const void* space, \
              const void* x, const void* xg, const void* cells, u64 ncells, const void* drows, \
              const void* dcols, void* dvals, const void* orows, const void* ocols, void* ovals, \
-             u64 pre, u64 chunk, u64 stride, u64 group) {{ FIRST oxp_{n}_jacobian{b}(model, space, x, xg, \
+             u64 pre, u64 chunk, u64 stride, u64 group) {{ FIRST oxp_{n}_jacobian{b}{sfx}(model, space, x, xg, \
              cells, ncells, drows, dcols, dvals, orows, ocols, ovals, pre, chunk, GROUP_SHARED, \
              first, step); }}\n"
         );
@@ -921,7 +943,7 @@ fn warp_kernel(n: &str, k: &str, params: &[&str]) -> String {
 }
 
 /// The CUDA C kernels of a time-dependent finite element model, as [`fe_wrappers`].
-fn fe_time_wrappers(n: &str) -> String {
+fn fe_time_wrappers(n: &str, sfx: &str) -> String {
     const TIME: [&str; 8] = [
         "double t",
         "u64 sel",
@@ -943,7 +965,7 @@ fn fe_time_wrappers(n: &str) -> String {
     let mut s = String::new();
     for b in [10, 27] {
         let residual: Vec<&str> = [&head[..], &rate, &["void* f"], &TIME, &cells].concat();
-        s += &warp_kernel(n, &format!("tresidual{b}"), &residual);
+        s += &warp_kernel(n, &format!("tresidual{b}{sfx}"), &residual);
         let product: Vec<&str> = [
             &head[..],
             &["const void* a", "const void* ag"],
@@ -953,7 +975,7 @@ fn fe_time_wrappers(n: &str) -> String {
             &cells,
         ]
         .concat();
-        s += &warp_kernel(n, &format!("tproduct{b}"), &product);
+        s += &warp_kernel(n, &format!("tproduct{b}{sfx}"), &product);
         let jacobian: Vec<&str> = [
             &head[..],
             &rate,
@@ -972,7 +994,7 @@ fn fe_time_wrappers(n: &str) -> String {
             ],
         ]
         .concat();
-        s += &warp_kernel(n, &format!("tjacobian{b}"), &jacobian);
+        s += &warp_kernel(n, &format!("tjacobian{b}{sfx}"), &jacobian);
     }
     s
 }

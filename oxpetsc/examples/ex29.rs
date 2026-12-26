@@ -10,13 +10,35 @@
 //!   mpiexec -n 2 ex29 -da_refine 5 -pc_type mg -ksp_monitor
 
 use oxpetsc::mg::CoarseOperators;
-use oxpetsc::{Da, DaBuilder, Env, GlobalIndex, Ksp, MatBuilder, NullSpace, Result, Vector, bail};
+use oxpetsc::{
+    Comm, Da, DaBuilder, Env, GlobalIndex, Ksp, MatBuilder, NullSpace, Options, Result, Scalar,
+    Vector, bail,
+};
 use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq)]
+enum ScalarType {
+    F64,
+    F32,
+}
+
+oxpetsc::option_choices!(ScalarType {
+    "f64" => ScalarType::F64,
+    "f32" => ScalarType::F32,
+});
 
 fn main() -> Result<()> {
     let env = Env::init()?;
     let options = env.options();
     options.section("ex29");
+    match options.read("scalar", ScalarType::F64, "scalar type")? {
+        ScalarType::F64 => run::<f64>(env.world(), options)?,
+        ScalarType::F32 => run::<f32>(env.world(), options)?,
+    }
+    env.finalize()
+}
+
+fn run<T: Scalar>(comm: &Comm, options: &Options) -> Result<()> {
     let rho = options.read("rho", 1.0, "conductivity in the middle")?;
     let nu = options.read("nu", 0.1, "width of the Gaussian source")?;
     let bc: String = options.read("bc_type", "dirichlet".to_owned(), "dirichlet or neumann")?;
@@ -25,14 +47,13 @@ fn main() -> Result<()> {
         "neumann" => true,
         b => bail!(Options, "unknown -bc_type {b}"),
     };
-    let comm = env.world();
     let da = DaBuilder::new_2d(comm, 3, 3)
         .set_from_options(options)?
         .build()?;
     let da = Arc::new(da);
-    let a = MatBuilder::assemble(matrix(&da, rho, neumann)?)?;
-    let mut b = rhs(&da, nu, neumann)?;
-    let mut ksp = Ksp::new(comm);
+    let a = MatBuilder::assemble(matrix::<T>(&da, rho, neumann)?)?;
+    let mut b = rhs::<T>(&da, nu, neumann)?;
+    let mut ksp = Ksp::<T>::new(comm);
     if neumann {
         // f is not in the range of the operator, so remove the constants from it.
         let constants = NullSpace::constant(da.layout());
@@ -50,13 +71,13 @@ fn main() -> Result<()> {
         }
         let mut operators = Vec::with_capacity(grids.len());
         for g in grids.iter().rev() {
-            operators.push(MatBuilder::assemble(matrix(g, rho, neumann)?)?);
+            operators.push(MatBuilder::assemble(matrix::<T>(g, rho, neumann)?)?);
         }
         mg.set_operators(operators);
     }
     let mut x = da.global_vector();
     ksp.solve(&a, &b, &mut x)?;
-    env.finalize()
+    Ok(())
 }
 
 /// The spacing in x and y, and their ratios.
@@ -68,7 +89,7 @@ fn spacing(da: &Da) -> (f64, f64, f64, f64) {
 
 /// The five-point operator, scaled by the cell area. Rows of the boundary points hold only their
 /// diagonal (Dirichlet), or the neighbors inside the grid (Neumann).
-fn matrix(da: &Da, center: f64, neumann: bool) -> Result<MatBuilder<f64>> {
+fn matrix<T: Scalar>(da: &Da, center: f64, neumann: bool) -> Result<MatBuilder<T>> {
     let (mx, my) = (da.mx(), da.my());
     let (_, _, hxdhy, hydhx) = spacing(da);
     let inside = |i: GlobalIndex, m: GlobalIndex| {
@@ -86,7 +107,7 @@ fn matrix(da: &Da, center: f64, neumann: bool) -> Result<MatBuilder<f64>> {
             let row = da.global_index((i, j), 0);
             let boundary = i == 0 || j == 0 || i == mx - 1 || j == my - 1;
             if boundary && !neumann {
-                b.insert(row, row, 2.0 * rho * (hxdhy + hydhx))?;
+                b.insert(row, row, T::from_f64(2.0 * rho * (hxdhy + hydhx)))?;
                 continue;
             }
             if boundary {
@@ -100,11 +121,11 @@ fn matrix(da: &Da, center: f64, neumann: bool) -> Result<MatBuilder<f64>> {
                 ] {
                     let (ni, nj) = (i + di, j + dj);
                     if (0..mx).contains(&ni) && (0..my).contains(&nj) {
-                        b.insert(row, da.global_index((ni, nj), 0), v)?;
+                        b.insert(row, da.global_index((ni, nj), 0), T::from_f64(v))?;
                         *(if di == 0 { &mut ny } else { &mut nx }) += 1.0;
                     }
                 }
-                b.insert(row, row, nx * rho * hydhx + ny * rho * hxdhy)?;
+                b.insert(row, row, T::from_f64(nx * rho * hydhx + ny * rho * hxdhy))?;
                 continue;
             }
             for ((di, dj), v) in [
@@ -114,7 +135,7 @@ fn matrix(da: &Da, center: f64, neumann: bool) -> Result<MatBuilder<f64>> {
                 ((1, 0), -rho * hydhx),
                 ((0, 1), -rho * hxdhy),
             ] {
-                b.insert(row, da.global_index((i + di, j + dj), 0), v)?;
+                b.insert(row, da.global_index((i + di, j + dj), 0), T::from_f64(v))?;
             }
         }
     }
@@ -123,7 +144,7 @@ fn matrix(da: &Da, center: f64, neumann: bool) -> Result<MatBuilder<f64>> {
 
 /// The source scaled by the cell area, and with Dirichlet conditions the boundary values scaled
 /// as the boundary rows.
-fn rhs(da: &Da, nu: f64, neumann: bool) -> Result<Vector<f64>> {
+fn rhs<T: Scalar>(da: &Da, nu: f64, neumann: bool) -> Result<Vector<T>> {
     let (mx, my) = (da.mx(), da.my());
     let (hx, hy, hxdhy, hydhx) = spacing(da);
     let mut b = da.global_vector();
@@ -131,15 +152,15 @@ fn rhs(da: &Da, nu: f64, neumann: bool) -> Result<Vector<f64>> {
     {
         // Filled in host memory, then copied to the device with -device cuda.
         let mut host = b.host_view_mut();
-        let mut v = da.owned_view::<f64, 1>(&mut host)?;
+        let mut v = da.owned_view::<T, 1>(&mut host)?;
         for j in r.ys..r.ye {
             for i in r.xs..r.xe {
                 let (x, y) = (i as f64 * hx, j as f64 * hy);
                 let f = (-x * x / nu).exp() * (-y * y / nu).exp();
                 v[(i, j)] = if !neumann && (i == 0 || j == 0 || i == mx - 1 || j == my - 1) {
-                    [f * 2.0 * (hxdhy + hydhx)]
+                    [T::from_f64(f * 2.0 * (hxdhy + hydhx))]
                 } else {
-                    [f * hx * hy]
+                    [T::from_f64(f * hx * hy)]
                 };
             }
         }

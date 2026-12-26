@@ -7,7 +7,7 @@
 
 use super::cell::{self, Facet, RefPoint, Tab, Tables};
 use super::{FacetPoint, FeModel, FeTerms, FeTimeModel, Integrands, QuadPoint};
-use crate::{Dual, LocalIndex, Params, Scalar};
+use crate::{Dual, LocalIndex, Params, RealScalar, Scalar};
 
 /// A device array: its address and length.
 #[repr(C)]
@@ -273,7 +273,7 @@ pub const fn residual_shared(
     bytes: usize,
     rate: bool,
 ) -> usize {
-    let b = bytes * ((2 + rate as usize) * nodes * c + width * c * (1 + d)) + width * 16;
+    let b = bytes * ((2 + rate as usize) * nodes * c + width * c * (1 + d)) + width * 16 + 8;
     padded(width, b)
 }
 
@@ -287,7 +287,9 @@ const fn padded(width: usize, b: usize) -> usize {
 /// pass: the cell values (and rates with `rate`), a chunk of point matrices, the rows of the cell
 /// matrix, the table rows, and the cell's columns in order. With `global_rows`, the rows are in
 /// [`DeviceSpace::rows`] instead.
+#[allow(clippy::too_many_arguments)]
 pub const fn jacobian_shared(
+    bytes: usize,
     width: usize,
     nodes: usize,
     c: usize,
@@ -305,7 +307,7 @@ pub const fn jacobian_shared(
     };
     padded(
         width,
-        8 * (vals + chunk * m * m + rows) + chunk * 16 + 12 * nv,
+        bytes * (vals + chunk * m * m + rows) + chunk * 16 + 12 * nv + 8,
     )
 }
 
@@ -451,17 +453,17 @@ impl<M: FeTimeModel<C, D>, const C: usize, const D: usize> Form<C, D> for Timed<
 /// none), `c0 + cbt bct` for constrained ones, and `c0` for unused ones.
 #[doc(hidden)]
 #[derive(Clone, Copy)]
-pub struct Rate {
-    pub z: [*const f64; 2],
+pub struct Rate<R = f64> {
+    pub z: [*const R; 2],
     pub c0: f64,
     pub a: f64,
     pub b: f64,
     pub cbt: f64,
 }
 
-impl Rate {
+impl<R: RealScalar> Rate<R> {
     /// No rates, for [`Steady`] forms.
-    pub const NONE: Rate = Rate {
+    pub const NONE: Rate<R> = Rate {
         z: [core::ptr::null(); 2],
         c0: 0.0,
         a: 0.0,
@@ -482,7 +484,7 @@ impl Rate {
                     0.0
                 } else {
                     // SAFETY: by the caller's contract.
-                    self.a * unsafe { free(self.z[0], self.z[1], owned, s as usize) }
+                    self.a * unsafe { free(self.z[0], self.z[1], owned, s as usize) }.to_f64()
                 };
                 S::from_f64(self.c0 + z) + S::from_f64(self.b) * u
             }
@@ -518,25 +520,52 @@ unsafe extern "C" {
     fn oxp_syncwarp(mask: u32);
     /// `atomicAdd(p, v)`, from the CUDA C half of the module.
     fn oxp_atomic_add(p: *mut f64, v: f64);
+    /// As `oxp_atomic_add`, for `float`.
+    fn oxp_atomic_add_f32(p: *mut f32, v: f32);
 }
 
-/// `*p += v`, atomic on the device, where cells of a launch may share nodes.
+/// A real scalar the loops add to atomically: `f32` or `f64`.
+#[doc(hidden)]
+pub trait Real: RealScalar {
+    /// `*p += v`, atomic on the device, where cells of a launch may share nodes.
+    ///
+    /// # Safety
+    ///
+    /// `p` must be valid for reads and writes.
+    unsafe fn add(p: *mut Self, v: Self);
+}
+
+macro_rules! real {
+    ($t:ty, $f:ident) => {
+        impl Real for $t {
+            #[inline(always)]
+            unsafe fn add(p: *mut $t, v: $t) {
+                #[cfg(target_arch = "nvptx64")]
+                // SAFETY: by the caller's contract.
+                unsafe {
+                    $f(p, v)
+                }
+                #[cfg(not(target_arch = "nvptx64"))]
+                // SAFETY: by the caller's contract.
+                unsafe {
+                    *p += v
+                }
+            }
+        }
+    };
+}
+real!(f64, oxp_atomic_add);
+real!(f32, oxp_atomic_add_f32);
+
+/// `*p += v`, atomic on the device.
 ///
 /// # Safety
 ///
 /// `p` must be valid for reads and writes.
 #[inline(always)]
-unsafe fn add(p: *mut f64, v: f64) {
-    #[cfg(target_arch = "nvptx64")]
+unsafe fn add<R: Real>(p: *mut R, v: R) {
     // SAFETY: by the caller's contract.
-    unsafe {
-        oxp_atomic_add(p, v)
-    }
-    #[cfg(not(target_arch = "nvptx64"))]
-    // SAFETY: by the caller's contract.
-    unsafe {
-        *p += v
-    }
+    unsafe { <R as Real>::add(p, v) }
 }
 
 /// Waits for the lanes of `mask`, whose shared memory writes become visible.
@@ -618,10 +647,10 @@ unsafe fn interpolate<S: Scalar, const C: usize, const D: usize>(
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub unsafe fn residual<F, S, const C: usize, const D: usize, const N: usize>(
+pub unsafe fn residual<F, S, R, const C: usize, const D: usize, const N: usize>(
     form: &F,
     space: &DeviceSpace,
-    rate: &Rate,
+    rate: &Rate<R>,
     value: impl Fn(usize) -> S,
     mut out: impl FnMut(usize, S),
     cells: *const u32,
@@ -633,6 +662,7 @@ pub unsafe fn residual<F, S, const C: usize, const D: usize, const N: usize>(
 ) where
     F: Form<C, D>,
     S: Scalar,
+    R: RealScalar,
 {
     // SAFETY: by the caller's contract.
     let (t, slots, bc, bct) = unsafe {
@@ -655,7 +685,8 @@ pub unsafe fn residual<F, S, const C: usize, const D: usize, const N: usize>(
         ve = ue.add(if F::RATE { nv } else { 0 });
         re = ve.add(nv);
         fq = re.add(nv);
-        rows = fq.add(gw * m) as *mut [*const f64; 2];
+        let end = fq.add(gw * m);
+        rows = (end as usize).next_multiple_of(8) as *mut [*const f64; 2];
     }
     // SAFETY: the names are in device memory.
     let gname = |g: u32| unsafe { space.group(g) };
@@ -774,13 +805,13 @@ pub unsafe fn residual<F, S, const C: usize, const D: usize, const N: usize>(
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub unsafe fn residual_f64<F, const C: usize, const D: usize, const N: usize>(
+pub unsafe fn residual_vec<F, R, const C: usize, const D: usize, const N: usize>(
     form: &F,
     space: &DeviceSpace,
-    rate: &Rate,
-    x: *const f64,
-    xg: *const f64,
-    f: *mut f64,
+    rate: &Rate<R>,
+    x: *const R,
+    xg: *const R,
+    f: *mut R,
     cells: *const u32,
     ncells: u64,
     sh: *mut u8,
@@ -789,11 +820,12 @@ pub unsafe fn residual_f64<F, const C: usize, const D: usize, const N: usize>(
     step: u64,
 ) where
     F: Form<C, D>,
+    R: Real,
 {
     let owned = space.owned as usize;
     // SAFETY: by the caller's contract; adds are atomic.
     unsafe {
-        residual::<F, f64, C, D, N>(
+        residual::<F, R, R, C, D, N>(
             form,
             space,
             rate,
@@ -813,17 +845,17 @@ pub unsafe fn residual_f64<F, const C: usize, const D: usize, const N: usize>(
 ///
 /// # Safety
 ///
-/// As [`residual_f64`], for `x`, `a` (with ghosts `xg`, `ag`), and `y`.
+/// As [`residual_vec`], for `x`, `a` (with ghosts `xg`, `ag`), and `y`.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub unsafe fn product<F, const C: usize, const D: usize, const N: usize>(
+pub unsafe fn product<F, R, const C: usize, const D: usize, const N: usize>(
     form: &F,
     space: &DeviceSpace,
-    rate: &Rate,
-    x: [*const f64; 2],
-    a: [*const f64; 2],
-    y: *mut f64,
+    rate: &Rate<R>,
+    x: [*const R; 2],
+    a: [*const R; 2],
+    y: *mut R,
     cells: *const u32,
     ncells: u64,
     sh: *mut u8,
@@ -832,11 +864,12 @@ pub unsafe fn product<F, const C: usize, const D: usize, const N: usize>(
     step: u64,
 ) where
     F: Form<C, D>,
+    R: Real,
 {
     let owned = space.owned as usize;
-    // SAFETY: by the caller's contract, as in residual_f64.
+    // SAFETY: by the caller's contract, as in residual_vec.
     unsafe {
-        residual::<F, Dual<f64, 1>, C, D, N>(
+        residual::<F, Dual<R, 1>, R, C, D, N>(
             form,
             space,
             rate,
@@ -859,38 +892,38 @@ pub unsafe fn product<F, const C: usize, const D: usize, const N: usize>(
 ///
 /// `am` and `tr` must hold the chunk's point matrices and table rows; `kr` the lane's row.
 #[inline(always)]
-unsafe fn add_row<const C: usize, const D: usize, const K: usize>(
-    am: *const f64,
+unsafe fn add_row<R: Real, const C: usize, const D: usize, const K: usize>(
+    am: *const R,
     tr: *const [*const f64; 2],
     cnt: usize,
     mm: usize,
     a: usize,
-    kr: *mut f64,
+    kr: *mut R,
     gw: usize,
 ) {
     let (m, b1) = (C * (1 + D), 1 + D);
     for b in 0..C {
-        let mut acc = [0.0; K];
+        let mut acc = [R::ZERO; K];
         for i in 0..cnt {
             // SAFETY: by the caller's contract.
             unsafe {
                 let [phi, gref] = *tr.add(i);
                 let at = am.add(i * m * m + a * b1 * m + b * b1);
-                let mut bm = [0.0; 4];
-                bm[0] = *phi.add(mm);
+                let mut bm = [R::ZERO; 4];
+                bm[0] = R::from_f64(*phi.add(mm));
                 for e in 0..D {
-                    bm[1 + e] = *gref.add(mm * D + e);
+                    bm[1 + e] = R::from_f64(*gref.add(mm * D + e));
                 }
-                let mut cv = [0.0; 4];
+                let mut cv = [R::ZERO; 4];
                 for (ii, &bi) in bm.iter().enumerate().take(b1) {
                     for (j, v) in cv.iter_mut().enumerate().take(b1) {
                         *v += bi * *at.add(ii * m + j);
                     }
                 }
                 for (n, s) in acc.iter_mut().enumerate() {
-                    let mut v = cv[0] * *phi.add(n);
+                    let mut v = cv[0] * R::from_f64(*phi.add(n));
                     for e in 0..D {
-                        v += cv[1 + e] * *gref.add(n * D + e);
+                        v += cv[1 + e] * R::from_f64(*gref.add(n * D + e));
                     }
                     *s += v;
                 }
@@ -911,21 +944,21 @@ unsafe fn add_row<const C: usize, const D: usize, const K: usize>(
 ///
 /// # Safety
 ///
-/// As [`residual_f64`]; the blocks must have the pattern of the space; `chunk` is at most `group`;
+/// As [`residual_vec`]; the blocks must have the pattern of the space; `chunk` is at most `group`;
 /// nonempty [`DeviceSpace::rows`] hold [`jacobian_rows`] values for each group launched.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const N: usize>(
+pub unsafe fn jacobian<F, R, const C: usize, const D: usize, const L: usize, const N: usize>(
     form: &F,
     space: &DeviceSpace,
-    rate: &Rate,
-    x: [*const f64; 2],
+    rate: &Rate<R>,
+    x: [*const R; 2],
     cells: *const u32,
     ncells: u64,
     rows: [*const LocalIndex; 2],
     cols: [*const LocalIndex; 2],
-    vals: [*mut f64; 2],
+    vals: [*mut R; 2],
     pre: bool,
     [au, at]: [f64; 2],
     chunk: usize,
@@ -935,6 +968,7 @@ pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const 
     step: u64,
 ) where
     F: Form<C, D>,
+    R: Real,
 {
     // SAFETY: by the caller's contract.
     let (t, slots, bc, bct, ghost_cols) = unsafe {
@@ -947,6 +981,7 @@ pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const 
         )
     };
     // Rate inputs follow the gradients'.
+    let (au, at) = (R::from_f64(au), R::from_f64(at));
     let tl = C * (1 + D);
     let nn = t.nodes;
     let (nv, m, b1) = (nn * C, C * (1 + D), 1 + D);
@@ -961,7 +996,7 @@ pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const 
     let (ue, ve, am, krow, tr, keys, order);
     // SAFETY: the group's shared memory holds jacobian_shared bytes.
     unsafe {
-        ue = sh as *mut f64;
+        ue = sh as *mut R;
         ve = ue.add(nv);
         am = ve.add(if F::RATE { nv } else { 0 });
         let kn = krows * gw * nv;
@@ -973,11 +1008,11 @@ pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const 
             // The group's part of the global rows.
             let w = (first / group) as usize;
             (
-                (space.rows.ptr as *mut f64).add(w * kn),
+                (space.rows.ptr as *mut R).add(w * kn),
                 am.add(chunk * m * m),
             )
         };
-        tr = next as *mut [*const f64; 2];
+        tr = (next as usize).next_multiple_of(8) as *mut [*const f64; 2];
         keys = tr.add(chunk) as *mut u64;
         order = keys.add(nv) as *mut u32;
     }
@@ -1001,7 +1036,7 @@ pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const 
         }
         for j in (lane..krows * gw * nv).step_by(gw) {
             // SAFETY: the lane's column of the rows.
-            unsafe { *krow.add(j) = 0.0 };
+            unsafe { *krow.add(j) = R::ZERO };
         }
         // The cell's columns as (block, column) keys, unused ones last, and their order.
         for j in (lane..nv).step_by(gw) {
@@ -1033,9 +1068,9 @@ pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const 
         if low {
             // SAFETY: the cell values (and rates) are written.
             unsafe {
-                space.embed::<f64, C>(ue, g);
+                space.embed::<R, C>(ue, g);
                 if F::RATE {
-                    space.embed::<f64, C>(ve, g);
+                    space.embed::<R, C>(ve, g);
                 }
             }
             g.sync();
@@ -1046,14 +1081,14 @@ pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const 
             if lane < chunk && ch + lane < np {
                 let (p, f) = point::<D, N>(&t, fs, c, ch + lane);
                 // SAFETY: ue holds the cell values.
-                let (u, grad) = unsafe { interpolate::<f64, C, D>(&p, ue) };
+                let (u, grad) = unsafe { interpolate::<R, C, D>(&p, ue) };
                 // Inputs: u[k] in lane k, grad[k][d] in lane C + k D + d.
                 let qp = QuadPoint::new(
-                    core::array::from_fn(|k| Dual::<f64, L>::variable(u[k], k)),
+                    core::array::from_fn(|k| Dual::<R, L>::variable(u[k], k)),
                     core::array::from_fn(|k| {
                         core::array::from_fn(|d| Dual::variable(grad[k][d], C + k * D + d))
                     }),
-                    p.x.map(Dual::constant),
+                    p.x.map(|v| Dual::constant(R::from_f64(v))),
                 );
                 let mut r = Integrands::new();
                 match f {
@@ -1063,10 +1098,10 @@ pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const 
                     None => {
                         let v = if F::RATE {
                             // SAFETY: ve holds the cell rates.
-                            let v = unsafe { values::<f64, C, D>(&p, ve) };
+                            let v = unsafe { values::<R, C, D>(&p, ve) };
                             core::array::from_fn(|k| Dual::variable(v[k], tl + k))
                         } else {
-                            [Dual::constant(0.0); C]
+                            [Dual::constant(R::ZERO); C]
                         };
                         form.eval(&qp, &v, &mut r)
                     }
@@ -1078,12 +1113,12 @@ pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const 
                 // i = 0 the value, 1 + e reference derivative e.
                 for a in 0..C {
                     for i in 0..b1 {
-                        let mut dv = [0.0; L];
+                        let mut dv = [R::ZERO; L];
                         if i == 0 {
                             dv = *r.f0[a].derivatives();
                         } else {
                             for d in 0..D {
-                                let s = p.jit[d * D + i - 1];
+                                let s = R::from_f64(p.jit[d * D + i - 1]);
                                 for (v, &g) in dv.iter_mut().zip(r.f1[a][d].derivatives()) {
                                     *v += s * g;
                                 }
@@ -1095,15 +1130,16 @@ pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const 
                                     let v = au * dv[b];
                                     if F::RATE { v + at * dv[tl + b] } else { v }
                                 } else {
-                                    let mut s = 0.0;
+                                    let mut s = R::ZERO;
                                     for d in 0..D {
-                                        s += p.jit[d * D + j - 1] * dv[C + b * D + d];
+                                        s += R::from_f64(p.jit[d * D + j - 1]) * dv[C + b * D + d];
                                     }
                                     au * s
                                 };
                                 // SAFETY: the lane's point matrix.
                                 unsafe {
-                                    *am.add(lane * m * m + (a * b1 + i) * m + b * b1 + j) = p.w * v
+                                    *am.add(lane * m * m + (a * b1 + i) * m + b * b1 + j) =
+                                        R::from_f64(p.w) * v
                                 };
                             }
                         }
@@ -1125,13 +1161,13 @@ pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const 
                 // Spaces have the node counts of degrees 1 and 2 (oxpetsc-fe checks).
                 unsafe {
                     match (D, nn) {
-                        (2, 3) => add_row::<C, D, 3>(am, tr, cnt, mm, a, kr, gw),
-                        (_, 4) => add_row::<C, D, 4>(am, tr, cnt, mm, a, kr, gw),
-                        (2, 6) => add_row::<C, D, 6>(am, tr, cnt, mm, a, kr, gw),
-                        (2, 9) => add_row::<C, D, 9>(am, tr, cnt, mm, a, kr, gw),
-                        (3, 8) => add_row::<C, D, 8>(am, tr, cnt, mm, a, kr, gw),
-                        (3, 10) => add_row::<C, D, 10>(am, tr, cnt, mm, a, kr, gw),
-                        (3, 27) => add_row::<C, D, 27>(am, tr, cnt, mm, a, kr, gw),
+                        (2, 3) => add_row::<R, C, D, 3>(am, tr, cnt, mm, a, kr, gw),
+                        (_, 4) => add_row::<R, C, D, 4>(am, tr, cnt, mm, a, kr, gw),
+                        (2, 6) => add_row::<R, C, D, 6>(am, tr, cnt, mm, a, kr, gw),
+                        (2, 9) => add_row::<R, C, D, 9>(am, tr, cnt, mm, a, kr, gw),
+                        (3, 8) => add_row::<R, C, D, 8>(am, tr, cnt, mm, a, kr, gw),
+                        (3, 10) => add_row::<R, C, D, 10>(am, tr, cnt, mm, a, kr, gw),
+                        (3, 27) => add_row::<R, C, D, 27>(am, tr, cnt, mm, a, kr, gw),
                         _ => {}
                     }
                 }
@@ -1150,9 +1186,7 @@ pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const 
                 for j in 0..t.verts * C {
                     if space.low >> (j % C) & 1 != 0 {
                         // SAFETY: kr is the lane's row.
-                        unsafe {
-                            *kr.add(j * gw) += space.folded::<f64, C>(j, |i| *kr.add(i * gw))
-                        };
+                        unsafe { *kr.add(j * gw) += space.folded::<R, C>(j, |i| *kr.add(i * gw)) };
                     }
                 }
             }
@@ -1171,7 +1205,7 @@ pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const 
                     // no lane writes them now.
                     unsafe {
                         *kr.add(j * gw) += space
-                            .folded::<f64, C>(row, |i| *krow.add(((i / gw) * nv + j) * gw + i % gw))
+                            .folded::<R, C>(row, |i| *krow.add(((i / gw) * nv + j) * gw + i % gw))
                     };
                 }
             }
@@ -1218,31 +1252,28 @@ pub unsafe fn jacobian<F, const C: usize, const D: usize, const L: usize, const 
 /// (N = 27), and the global `oxp_<name>_size`.
 #[doc(hidden)]
 #[macro_export]
-macro_rules! export_fe_model {
-    ($m:ty, $c:literal, $d:literal, $name:ident) => {
+macro_rules! export_fe_model_as {
+    ($m:ty, $c:literal, $d:literal, $name:ident, $r:ty, $sfx:literal) => {
         const _: () = {
             use $crate::LocalIndex;
             use $crate::fe::device::{DeviceSpace, Rate, Steady};
-
-            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_size"))]
-            static SIZE: u64 = core::mem::size_of::<$m>() as u64;
 
             macro_rules! cells {
                                 ($n:literal) => {
                                     const _: () = {
                                         /// # Safety
                                         ///
-                                        /// As `oxpetsc_kernel::fe::device::residual_f64`.
+                                        /// As `oxpetsc_kernel::fe::device::residual_vec`.
                                         #[allow(clippy::too_many_arguments)]
                                         #[unsafe(export_name = concat!(
-                                            "oxp_", stringify!($name), "_residual", stringify!($n)
+                                            "oxp_", stringify!($name), "_residual", stringify!($n), $sfx
                                         ))]
                                         unsafe extern "C" fn residual(
                                             model: *const $m,
                                             space: *const DeviceSpace,
-                                            x: *const f64,
-                                            xg: *const f64,
-                                            f: *mut f64,
+                                            x: *const $r,
+                                            xg: *const $r,
+                                            f: *mut $r,
                                             cells: *const u32,
                                             ncells: u64,
                                             sh: *mut u8,
@@ -1252,10 +1283,10 @@ macro_rules! export_fe_model {
                                         ) {
                                             // SAFETY: by the caller's contract.
                                             unsafe {
-                                                $crate::fe::device::residual_f64::<_, $c, $d, $n>(
+                                                $crate::fe::device::residual_vec::<_, $r, $c, $d, $n>(
                                                     &Steady(&*model),
                                                     &*space,
-                                                    &Rate::NONE,
+                                                    &Rate::<$r>::NONE,
                                                     x,
                                                     xg,
                                                     f,
@@ -1274,16 +1305,16 @@ macro_rules! export_fe_model {
                                         /// As `oxpetsc_kernel::fe::device::product`.
                                         #[allow(clippy::too_many_arguments)]
                                         #[unsafe(export_name = concat!(
-                                            "oxp_", stringify!($name), "_product", stringify!($n)
+                                            "oxp_", stringify!($name), "_product", stringify!($n), $sfx
                                         ))]
                                         unsafe extern "C" fn product(
                                             model: *const $m,
                                             space: *const DeviceSpace,
-                                            x: *const f64,
-                                            xg: *const f64,
-                                            a: *const f64,
-                                            ag: *const f64,
-                                            y: *mut f64,
+                                            x: *const $r,
+                                            xg: *const $r,
+                                            a: *const $r,
+                                            ag: *const $r,
+                                            y: *mut $r,
                                             cells: *const u32,
                                             ncells: u64,
                                             sh: *mut u8,
@@ -1293,10 +1324,10 @@ macro_rules! export_fe_model {
                                         ) {
                                             // SAFETY: by the caller's contract.
                                             unsafe {
-                                                $crate::fe::device::product::<_, $c, $d, $n>(
+                                                $crate::fe::device::product::<_, $r, $c, $d, $n>(
                                                     &Steady(&*model),
                                                     &*space,
-                                                    &Rate::NONE,
+                                                    &Rate::<$r>::NONE,
                                                     [x, xg],
                                                     [a, ag],
                                                     y,
@@ -1315,21 +1346,21 @@ macro_rules! export_fe_model {
                                         /// As `oxpetsc_kernel::fe::device::jacobian`.
                                         #[allow(clippy::too_many_arguments)]
                                         #[unsafe(export_name = concat!(
-                                            "oxp_", stringify!($name), "_jacobian", stringify!($n)
+                                            "oxp_", stringify!($name), "_jacobian", stringify!($n), $sfx
                                         ))]
                                         unsafe extern "C" fn jacobian(
                                             model: *const $m,
                                             space: *const DeviceSpace,
-                                            x: *const f64,
-                                            xg: *const f64,
+                                            x: *const $r,
+                                            xg: *const $r,
                                             cells: *const u32,
                                             ncells: u64,
                                             drows: *const LocalIndex,
                                             dcols: *const LocalIndex,
-                                            dvals: *mut f64,
+                                            dvals: *mut $r,
                                             orows: *const LocalIndex,
                                             ocols: *const LocalIndex,
-                                            ovals: *mut f64,
+                                            ovals: *mut $r,
                                             pre: u64,
                                             chunk: u64,
                                             sh: *mut u8,
@@ -1341,6 +1372,7 @@ macro_rules! export_fe_model {
                                             unsafe {
                                                 $crate::fe::device::jacobian::<
                                                     _,
+                                                    $r,
                                                     $c,
                                                     $d,
                                                     { ($c * (1 + $d) + 3) / 4 * 4 },
@@ -1348,7 +1380,7 @@ macro_rules! export_fe_model {
                                                 >(
                                                     &Steady(&*model),
                                                     &*space,
-                                                    &Rate::NONE,
+                                                    &Rate::<$r>::NONE,
                                                     [x, xg],
                                                     cells,
                                                     ncells,
@@ -1379,14 +1411,11 @@ macro_rules! export_fe_model {
 /// residual `M(u) v - F(t, u)` of [`Timed`] with the rates of [`Rate`].
 #[doc(hidden)]
 #[macro_export]
-macro_rules! export_fe_time_model {
-    ($m:ty, $c:literal, $d:literal, $name:ident) => {
+macro_rules! export_fe_time_model_as {
+    ($m:ty, $c:literal, $d:literal, $name:ident, $r:ty, $sfx:literal) => {
         const _: () = {
             use $crate::fe::device::{DeviceSpace, Rate, Timed};
             use $crate::LocalIndex;
-
-            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_size"))]
-            static SIZE: u64 = core::mem::size_of::<$m>() as u64;
 
             /// The form and rates from the time arguments.
             ///
@@ -1401,10 +1430,10 @@ macro_rules! export_fe_time_model {
                 sel: u64,
                 params: *const f64,
                 np: u64,
-                z: *const f64,
-                zg: *const f64,
+                z: *const $r,
+                zg: *const $r,
                 [c0, a, b, cbt]: [f64; 4],
-            ) -> (Timed<'a, $m>, Rate) {
+            ) -> (Timed<'a, $m>, Rate<$r>) {
                 // SAFETY: by the caller's contract.
                 let params = unsafe {
                     if np == 0 {
@@ -1436,19 +1465,19 @@ macro_rules! export_fe_time_model {
                     const _: () = {
                         /// # Safety
                         ///
-                        /// As `oxpetsc_kernel::fe::device::residual_f64`.
+                        /// As `oxpetsc_kernel::fe::device::residual_vec`.
                         #[allow(clippy::too_many_arguments)]
                         #[unsafe(export_name = concat!(
-                            "oxp_", stringify!($name), "_tresidual", stringify!($n)
+                            "oxp_", stringify!($name), "_tresidual", stringify!($n), $sfx
                         ))]
                         unsafe extern "C" fn residual(
                             model: *const $m,
                             space: *const DeviceSpace,
-                            x: *const f64,
-                            xg: *const f64,
-                            z: *const f64,
-                            zg: *const f64,
-                            f: *mut f64,
+                            x: *const $r,
+                            xg: *const $r,
+                            z: *const $r,
+                            zg: *const $r,
+                            f: *mut $r,
                             t: f64,
                             sel: u64,
                             c0: f64,
@@ -1468,7 +1497,7 @@ macro_rules! export_fe_time_model {
                             unsafe {
                                 let (form, rate) =
                                     form(model, t, sel, params, np, z, zg, [c0, a, b, cbt]);
-                                $crate::fe::device::residual_f64::<_, $c, $d, $n>(
+                                $crate::fe::device::residual_vec::<_, $r, $c, $d, $n>(
                                     &form, &*space, &rate, x, xg, f, cells, ncells, sh, group,
                                     first, step,
                                 )
@@ -1480,18 +1509,18 @@ macro_rules! export_fe_time_model {
                         /// As `oxpetsc_kernel::fe::device::product`.
                         #[allow(clippy::too_many_arguments)]
                         #[unsafe(export_name = concat!(
-                            "oxp_", stringify!($name), "_tproduct", stringify!($n)
+                            "oxp_", stringify!($name), "_tproduct", stringify!($n), $sfx
                         ))]
                         unsafe extern "C" fn product(
                             model: *const $m,
                             space: *const DeviceSpace,
-                            x: *const f64,
-                            xg: *const f64,
-                            da: *const f64,
-                            dag: *const f64,
-                            z: *const f64,
-                            zg: *const f64,
-                            y: *mut f64,
+                            x: *const $r,
+                            xg: *const $r,
+                            da: *const $r,
+                            dag: *const $r,
+                            z: *const $r,
+                            zg: *const $r,
+                            y: *mut $r,
                             t: f64,
                             sel: u64,
                             c0: f64,
@@ -1511,7 +1540,7 @@ macro_rules! export_fe_time_model {
                             unsafe {
                                 let (form, rate) =
                                     form(model, t, sel, params, np, z, zg, [c0, a, b, cbt]);
-                                $crate::fe::device::product::<_, $c, $d, $n>(
+                                $crate::fe::device::product::<_, $r, $c, $d, $n>(
                                     &form,
                                     &*space,
                                     &rate,
@@ -1533,15 +1562,15 @@ macro_rules! export_fe_time_model {
                         /// As `oxpetsc_kernel::fe::device::jacobian`.
                         #[allow(clippy::too_many_arguments)]
                         #[unsafe(export_name = concat!(
-                            "oxp_", stringify!($name), "_tjacobian", stringify!($n)
+                            "oxp_", stringify!($name), "_tjacobian", stringify!($n), $sfx
                         ))]
                         unsafe extern "C" fn jacobian(
                             model: *const $m,
                             space: *const DeviceSpace,
-                            x: *const f64,
-                            xg: *const f64,
-                            z: *const f64,
-                            zg: *const f64,
+                            x: *const $r,
+                            xg: *const $r,
+                            z: *const $r,
+                            zg: *const $r,
                             t: f64,
                             sel: u64,
                             c0: f64,
@@ -1554,10 +1583,10 @@ macro_rules! export_fe_time_model {
                             ncells: u64,
                             drows: *const LocalIndex,
                             dcols: *const LocalIndex,
-                            dvals: *mut f64,
+                            dvals: *mut $r,
                             orows: *const LocalIndex,
                             ocols: *const LocalIndex,
-                            ovals: *mut f64,
+                            ovals: *mut $r,
                             au: f64,
                             at: f64,
                             chunk: u64,
@@ -1572,6 +1601,7 @@ macro_rules! export_fe_time_model {
                                     form(model, t, sel, params, np, z, zg, [c0, a, b, cbt]);
                                 $crate::fe::device::jacobian::<
                                     _,
+                                    $r,
                                     $c,
                                     $d,
                                     { ($c * (2 + $d) + 3) / 4 * 4 },
@@ -1602,5 +1632,37 @@ macro_rules! export_fe_time_model {
             cells!(10);
             cells!(27);
         };
+    };
+}
+
+/// Exports the device loops of a [`FeModel`] with `C` components in `D` dimensions as
+/// `extern "C"` symbols, for the crate that `oxpetsc-build` generates: `oxp_<name>_residual<N>`,
+/// `oxp_<name>_product<N>`, and `oxp_<name>_jacobian<N>` for simplices (N = 10) and tensor cells
+/// (N = 27) in `f64`, the same with `_f32` appended in `f32`, and the global `oxp_<name>_size`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! export_fe_model {
+    ($m:ty, $c:literal, $d:literal, $name:ident) => {
+        const _: () = {
+            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_size"))]
+            static SIZE: u64 = core::mem::size_of::<$m>() as u64;
+        };
+        $crate::export_fe_model_as!($m, $c, $d, $name, f64, "");
+        $crate::export_fe_model_as!($m, $c, $d, $name, f32, "_f32");
+    };
+}
+
+/// As [`export_fe_model!`], for a [`FeTimeModel`]: `oxp_<name>_tresidual<N>`,
+/// `oxp_<name>_tproduct<N>`, and `oxp_<name>_tjacobian<N>`, with `_f32` for `f32`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! export_fe_time_model {
+    ($m:ty, $c:literal, $d:literal, $name:ident) => {
+        const _: () = {
+            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_size"))]
+            static SIZE: u64 = core::mem::size_of::<$m>() as u64;
+        };
+        $crate::export_fe_time_model_as!($m, $c, $d, $name, f64, "");
+        $crate::export_fe_time_model_as!($m, $c, $d, $name, f32, "_f32");
     };
 }

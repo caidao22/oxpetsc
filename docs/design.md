@@ -1605,8 +1605,12 @@ this one has one. GPU-aware MPI came in G3.
   in owner order, as matrix ghosts are, are copied in without a kernel, and a process without
   sends skips the copy to the host.
 - Jacobi and the identity apply in CUDA memory through `LocalPc::setup_vectors` and
-  `apply_vectors`. `-pc_precision single` returns `Unsupported` there, as ILU did before
-  decision 28.
+  `apply_vectors`. `-pc_precision single` runs on the device too (a single-precision copy of the
+  operator and vectors); the examples take `-scalar f32|f64`, and pointwise and finite element
+  kernels exist for both scalars (symbol suffix `_f32`; element tables stay in f64).
+  `scripts/compare-single.py` runs ex29, ex19, ex12, ex17, ex45, and ex62 in f32 and in mixed
+  mode against our own f64 GPU run, leaving out precision-sensitive configurations (`-rho`,
+  Jacobi at large `-grashof`).
 - `oxpetsc_vec::cuda` (`oxpetsc::cuda`) gives other crates `DeviceArray`, `launch`, and the CUDA C
   header with the complex type, which the matrix kernels use.
 - ex2 with CG, GMRES, or FGMRES and Jacobi or no preconditioner runs with `-device cuda` on 1 to

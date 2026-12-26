@@ -39,7 +39,9 @@ Changes that users see. oxpetsc has not had a release yet.
   does, and `Ksp::set_transpose_null_space` from the right-hand side. SNES takes it from the
   problem (`NonlinearProblem::null_space`). Multigrid borders its coarse LU with it
   (`Pc::set_null_space`).
-- Preconditioners in single precision inside a double-precision solve (`-pc_precision single`).
+- Preconditioners in single precision inside a double-precision solve (`-pc_precision single`),
+  also on the GPU. Examples take `-scalar f32|f64`; pointwise and finite element GPU kernels
+  run in single precision.
 - Field split (`-pc_type fieldsplit`, PETSc's PCFIELDSPLIT): additive, multiplicative, and
   Schur splits (`diag`, `lower`, `upper`, `full`; `a11`, `selfp`, `self`), a matrix-free Schur
   complement, and `inner_` and `upper_` solvers; each split takes the near-null space

@@ -4,7 +4,7 @@
 //! CUDA C entry points call. They mirror `Da::eval_points` and `AdJacobian` on the host, so the
 //! arithmetic gives the host's bits.
 
-use crate::{Dual, GlobalIndex, GridShape, LocalIndex, Patch, PointFunction, Scalar};
+use crate::{Dual, GlobalIndex, GridShape, LocalIndex, Patch, PointFunction, RealScalar, Scalar};
 
 /// No matrix entries for this offset (as on the host).
 pub const NONE: u32 = u32::MAX;
@@ -105,18 +105,18 @@ pub unsafe fn residual<F: PointFunction<D>, S: Scalar, const D: usize>(
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub unsafe fn jacobian<F: PointFunction<D>, const D: usize, const N: usize>(
+pub unsafe fn jacobian<F: PointFunction<D>, R: RealScalar, const D: usize, const N: usize>(
     fun: &F,
     grid: &DeviceGrid,
-    local: *const f64,
+    local: *const R,
     offsets: *const [GlobalIndex; 3],
     m: usize,
     box_: &BoxShape,
     positions: *const u32,
     rows: [*const LocalIndex; 2],
-    vals: [*mut f64; 2],
+    vals: [*mut R; 2],
     start: usize,
-    scratch: *mut Dual<f64, N>,
+    scratch: *mut Dual<R, N>,
     first: u64,
     step: u64,
 ) {
@@ -139,18 +139,18 @@ pub unsafe fn jacobian<F: PointFunction<D>, const D: usize, const N: usize>(
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub unsafe fn jacobian_in<F: PointFunction<D>, const D: usize, const N: usize>(
+pub unsafe fn jacobian_in<F: PointFunction<D>, R: RealScalar, const D: usize, const N: usize>(
     fun: &F,
     grid: &DeviceGrid,
-    local: *const f64,
+    local: *const R,
     offsets: *const [GlobalIndex; 3],
     m: usize,
     box_: &BoxShape,
     positions: *const u32,
     rows: [*const LocalIndex; 2],
-    vals: [*mut f64; 2],
+    vals: [*mut R; 2],
     start: usize,
-    buf: &mut [Dual<f64, N>],
+    buf: &mut [Dual<R, N>],
     first: u64,
     step: u64,
 ) {
@@ -166,8 +166,8 @@ pub unsafe fn jacobian_in<F: PointFunction<D>, const D: usize, const N: usize>(
         let b = (box_.center as isize * D as isize + at(box_.strides, o)) as usize;
         for c in 0..D {
             buf[b + c] = match lane(t * D + c) {
-                Some(l) => Dual::variable(0.0, l),
-                None => Dual::constant(0.0),
+                Some(l) => Dual::variable(R::ZERO, l),
+                None => Dual::constant(R::ZERO),
             };
         }
     }
@@ -232,46 +232,58 @@ pub struct BoxShape {
 #[macro_export]
 macro_rules! export_point_function {
     ($f:ty, $d:literal, $name:ident) => {
+        $crate::export_point_function_as!($f, $d, $name, f64, "");
+        $crate::export_point_function_as!($f, $d, $name, f32, "_f32");
+        const _: () = {
+            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_size"))]
+            static SIZE: u64 = core::mem::size_of::<$f>() as u64;
+        };
+    };
+}
+
+/// One scalar type's symbols of [`export_point_function`]: `$r` is `f32` or `f64`, and `$sfx`
+/// ends the names (`""` or `"_f32"`).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! export_point_function_as {
+    ($f:ty, $d:literal, $name:ident, $r:ty, $sfx:literal) => {
         const _: () = {
             use $crate::device::{BoxShape, DeviceGrid};
             use $crate::{Dual, GlobalIndex, LocalIndex};
 
-            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_size"))]
-            static SIZE: u64 = core::mem::size_of::<$f>() as u64;
-
             /// # Safety
             ///
             /// As `oxpetsc_kernel::device::residual`.
-            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_residual"))]
+            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_residual", $sfx))]
             unsafe extern "C" fn residual(
                 fun: *const $f,
                 grid: *const DeviceGrid,
-                local: *const f64,
-                f: *mut f64,
+                local: *const $r,
+                f: *mut $r,
                 first: u64,
                 step: u64,
             ) {
                 // SAFETY: by the caller's contract.
                 unsafe {
-                    $crate::device::residual::<$f, f64, $d>(&*fun, &*grid, local, f, first, step)
+                    $crate::device::residual::<$f, $r, $d>(&*fun, &*grid, local, f, first, step)
                 }
             }
 
             /// # Safety
             ///
             /// As `oxpetsc_kernel::device::residual`.
-            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_product"))]
+            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_product", $sfx))]
             unsafe extern "C" fn product(
                 fun: *const $f,
                 grid: *const DeviceGrid,
-                local: *const Dual<f64, 1>,
-                f: *mut Dual<f64, 1>,
+                local: *const Dual<$r, 1>,
+                f: *mut Dual<$r, 1>,
                 first: u64,
                 step: u64,
             ) {
                 // SAFETY: by the caller's contract.
                 unsafe {
-                    $crate::device::residual::<$f, Dual<f64, 1>, $d>(
+                    $crate::device::residual::<$f, Dual<$r, 1>, $d>(
                         &*fun, &*grid, local, f, first, step,
                     )
                 }
@@ -281,27 +293,27 @@ macro_rules! export_point_function {
             ///
             /// As `oxpetsc_kernel::device::jacobian`.
             #[allow(clippy::too_many_arguments)]
-            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_jacobian"))]
+            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_jacobian", $sfx))]
             unsafe extern "C" fn jacobian(
                 fun: *const $f,
                 grid: *const DeviceGrid,
-                local: *const f64,
+                local: *const $r,
                 offsets: *const [GlobalIndex; 3],
                 m: u64,
                 box_: *const BoxShape,
                 positions: *const u32,
                 drows: *const LocalIndex,
                 orows: *const LocalIndex,
-                dvals: *mut f64,
-                ovals: *mut f64,
+                dvals: *mut $r,
+                ovals: *mut $r,
                 start: u64,
-                scratch: *mut Dual<f64, { $crate::device::LANES }>,
+                scratch: *mut Dual<$r, { $crate::device::LANES }>,
                 first: u64,
                 step: u64,
             ) {
                 // SAFETY: by the caller's contract.
                 unsafe {
-                    $crate::device::jacobian::<$f, $d, { $crate::device::LANES }>(
+                    $crate::device::jacobian::<$f, $r, $d, { $crate::device::LANES }>(
                         &*fun,
                         &*grid,
                         local,
@@ -327,29 +339,29 @@ macro_rules! export_point_function {
                         /// As `oxpetsc_kernel::device::jacobian_in`, for boxes of `$b` points.
                         #[allow(clippy::too_many_arguments)]
                         #[unsafe(export_name = concat!(
-                            "oxp_", stringify!($name), "_jacobian", stringify!($b)
+                            "oxp_", stringify!($name), "_jacobian", stringify!($b), $sfx
                         ))]
                         unsafe extern "C" fn jacobian(
                             fun: *const $f,
                             grid: *const DeviceGrid,
-                            local: *const f64,
+                            local: *const $r,
                             offsets: *const [GlobalIndex; 3],
                             m: u64,
                             box_: *const BoxShape,
                             positions: *const u32,
                             drows: *const LocalIndex,
                             orows: *const LocalIndex,
-                            dvals: *mut f64,
-                            ovals: *mut f64,
+                            dvals: *mut $r,
+                            ovals: *mut $r,
                             start: u64,
                             first: u64,
                             step: u64,
                         ) {
                             let mut buf =
-                                [Dual::<f64, { $crate::device::LANES }>::default(); $b * $d];
+                                [Dual::<$r, { $crate::device::LANES }>::default(); $b * $d];
                             // SAFETY: by the caller's contract, with a box of $b points.
                             unsafe {
-                                $crate::device::jacobian_in::<$f, $d, { $crate::device::LANES }>(
+                                $crate::device::jacobian_in::<$f, $r, $d, { $crate::device::LANES }>(
                                     &*fun,
                                     &*grid,
                                     local,

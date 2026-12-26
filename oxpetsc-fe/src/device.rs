@@ -2,8 +2,9 @@
 //! by color, and launches of the model's compiled loops.
 
 use crate::{DeviceAssembly, Space};
+use oxpetsc_core::RealScalar;
 use oxpetsc_core::{LocalIndex, Result, bail, ensure};
-use oxpetsc_dm::DeviceKernels;
+use oxpetsc_dm::{DeviceKernels, point_suffix, zero_device};
 use oxpetsc_kernel::fe::cell::Facet;
 use oxpetsc_kernel::fe::device::{
     DeviceSpace, Raw, jacobian_rows, jacobian_shared, residual_shared,
@@ -15,39 +16,35 @@ use std::cell::{RefCell, RefMut};
 use std::sync::Arc;
 
 /// Whether a model runs on the device: not yet known, no device, yes, or not, and why.
-pub(crate) enum OnDevice {
+pub(crate) enum OnDevice<R: RealScalar> {
     Unknown,
     No,
-    Yes(Box<DeviceFe>),
+    Yes(Box<DeviceFe<R>>),
     Unavailable(String),
 }
 
 /// Where to find a model's compiled loops.
 type Find = fn() -> std::result::Result<Option<(Arc<DeviceKernels>, &'static str)>, String>;
 
-impl OnDevice {
+impl<R: RealScalar> OnDevice<R> {
     /// The model on the communicator's CUDA device, opened on first use with the Dirichlet
     /// values `bc` and the loops `find` gives, or `None` without a device.
     ///
     /// # Errors
     ///
-    /// `Unsupported` if the communicator has a device but the model has no GPU code there
-    /// or `T` is not `f64`.
+    /// `Unsupported` if the communicator has a device but the model has no GPU code there.
     #[track_caller]
-    pub(crate) fn open<'s, T: 'static, M>(
-        state: &'s RefCell<OnDevice>,
+    pub(crate) fn open<'s, M>(
+        state: &'s RefCell<OnDevice<R>>,
         space: &Space<'_>,
         model: &M,
         bc: impl FnOnce() -> Vec<f64>,
         find: Find,
-    ) -> Result<Option<RefMut<'s, DeviceFe>>> {
+    ) -> Result<Option<RefMut<'s, DeviceFe<R>>>> {
         let mut st = state.borrow_mut();
         if let OnDevice::Unknown = *st {
             *st = match space.mesh().comm().device().cuda() {
                 None => OnDevice::No,
-                Some(_) if std::any::TypeId::of::<T>() != std::any::TypeId::of::<f64>() => {
-                    OnDevice::Unavailable("finite elements run on GPUs in f64 only".into())
-                }
                 Some(cuda) => match find() {
                     Ok(Some((kernels, name))) => {
                         match DeviceFe::new(cuda, space, model, &bc(), kernels, name) {
@@ -83,7 +80,7 @@ impl OnDevice {
 const GLOBAL_GROUPS: usize = 1024;
 
 /// The device half of an [`FeResidual`](crate::FeResidual).
-pub(crate) struct DeviceFe {
+pub(crate) struct DeviceFe<R: RealScalar> {
     cuda: Arc<Cuda>,
     kernels: Arc<DeviceKernels>,
     name: &'static str,
@@ -105,7 +102,7 @@ pub(crate) struct DeviceFe {
     _bytes: Vec<DeviceArray<u64>>,
     ghost_cols: Option<DeviceArray<LocalIndex>>,
     // The Jacobian's cell matrix rows when they do not fit in shared memory.
-    rows: Option<DeviceArray<f64>>,
+    rows: Option<DeviceArray<R>>,
     // The Dirichlet values and their time derivatives, and the time they are for.
     bc: DeviceArray<f64>,
     bct: DeviceArray<f64>,
@@ -114,22 +111,22 @@ pub(crate) struct DeviceFe {
     // The cells with owned values, color after color: colors[k]..colors[k + 1].
     cells: DeviceArray<u32>,
     colors: Vec<usize>,
-    ghosts: [DeviceArray<f64>; 3],
-    buffers: [SfDeviceBuffers<f64>; 3],
+    ghosts: [DeviceArray<R>; 3],
+    buffers: [SfDeviceBuffers<R>; 3],
 }
 
 /// The time arguments of the loops of a time-dependent model: the time, the terms of `F`
 /// (0 none, 1 both, 2 stiff, 3 nonstiff), and the rates `c0 + ra z + rb x` of free values
 /// (`z` optional) and `c0 + cbt bct` of constrained ones.
 #[derive(Clone, Copy)]
-pub(crate) struct TimeArgs<'v> {
+pub(crate) struct TimeArgs<'v, R: RealScalar> {
     pub(crate) t: f64,
     pub(crate) sel: u32,
     pub(crate) c0: f64,
     pub(crate) ra: f64,
     pub(crate) rb: f64,
     pub(crate) cbt: f64,
-    pub(crate) z: Option<&'v Vector<f64>>,
+    pub(crate) z: Option<&'v Vector<R>>,
 }
 
 /// Colors the cells with owned values so that no two cells of a color share a node, or with
@@ -178,7 +175,7 @@ fn color_cells(s: &Space<'_>) -> Result<(Vec<u32>, Vec<usize>)> {
     Ok((cells, colors))
 }
 
-impl DeviceFe {
+impl<R: RealScalar> DeviceFe<R> {
     /// Uploads the tables of `s`, the Dirichlet values `bc`, and the model `model` for the
     /// compiled loops `name` of `kernels`.
     #[track_caller]
@@ -382,7 +379,7 @@ impl DeviceFe {
     /// The device address of `x` and of its ghost values in buffer `i`, after the exchange.
     /// Collective.
     #[track_caller]
-    fn ghosted(&mut self, s: &Space<'_>, x: &Vector<f64>, i: usize) -> Result<[u64; 2]> {
+    fn ghosted(&mut self, s: &Space<'_>, x: &Vector<R>, i: usize) -> Result<[u64; 2]> {
         let Some(px) = x.device_ptr() else {
             bail!(Unsupported, "the vector is not in CUDA memory");
         };
@@ -417,7 +414,12 @@ impl DeviceFe {
         args: &[KernelArg],
         tail: &[KernelArg],
     ) -> Result<()> {
-        let name = format!("{}_{kernel}{}", self.name, self.bound);
+        let name = format!(
+            "{}_{kernel}{}{}",
+            self.name,
+            self.bound,
+            point_suffix::<R>()
+        );
         // Up to 8 warps a block within the 48 KB that needs no opt-in.
         let block = |width: usize| {
             let warps = (48 * 1024 / (32 / width * shared(width))).clamp(1, 8);
@@ -486,13 +488,13 @@ impl DeviceFe {
     pub(crate) fn residual(
         &mut self,
         s: &Space<'_>,
-        x: &Vector<f64>,
-        f: &mut Vector<f64>,
-        time: Option<&TimeArgs<'_>>,
+        x: &Vector<R>,
+        f: &mut Vector<R>,
+        time: Option<&TimeArgs<'_, R>>,
     ) -> Result<()> {
         let [px, pg] = self.ghosted(s, x, 0)?;
         let (z, targs) = self.time_args(s, time)?;
-        f.set(0.0);
+        f.set(R::ZERO);
         let Some(pf) = f.device_ptr_mut() else {
             bail!(Unsupported, "the vector is not in CUDA memory");
         };
@@ -506,7 +508,7 @@ impl DeviceFe {
         unsafe {
             self.per_color(
                 if t { "tresidual" } else { "residual" },
-                |w| residual_shared(w, nn, nc, d, 8, t),
+                |w| residual_shared(w, nn, nc, d, size_of::<R>(), t),
                 false,
                 usize::MAX,
                 &args,
@@ -520,15 +522,15 @@ impl DeviceFe {
     pub(crate) fn product(
         &mut self,
         s: &Space<'_>,
-        x: &Vector<f64>,
-        a: &Vector<f64>,
-        y: &mut Vector<f64>,
-        time: Option<&TimeArgs<'_>>,
+        x: &Vector<R>,
+        a: &Vector<R>,
+        y: &mut Vector<R>,
+        time: Option<&TimeArgs<'_, R>>,
     ) -> Result<()> {
         let [px, pg] = self.ghosted(s, x, 0)?;
         let [pa, pag] = self.ghosted(s, a, 1)?;
         let (z, targs) = self.time_args(s, time)?;
-        y.set(0.0);
+        y.set(R::ZERO);
         let Some(py) = y.device_ptr_mut() else {
             bail!(Unsupported, "the vector is not in CUDA memory");
         };
@@ -541,7 +543,7 @@ impl DeviceFe {
         unsafe {
             self.per_color(
                 if t { "tproduct" } else { "product" },
-                |w| residual_shared(w, nn, nc, d, 16, t),
+                |w| residual_shared(w, nn, nc, d, 2 * size_of::<R>(), t),
                 false,
                 usize::MAX,
                 &args,
@@ -557,11 +559,11 @@ impl DeviceFe {
     pub(crate) fn jacobian(
         &mut self,
         s: &Space<'_>,
-        x: &Vector<f64>,
-        j: &mut CsrMat<f64>,
+        x: &Vector<R>,
+        j: &mut CsrMat<R>,
         ghost_cols: &[LocalIndex],
         pre: bool,
-        time: Option<(&TimeArgs<'_>, [f64; 2])>,
+        time: Option<(&TimeArgs<'_, R>, [f64; 2])>,
     ) -> Result<()> {
         if self.ghost_cols.is_none() {
             let g = if ghost_cols.is_empty() {
@@ -585,13 +587,14 @@ impl DeviceFe {
         // The most points a pass within 48 KB a warp of one group (fewer in narrower groups);
         // the rows of the cell matrix go to global memory if they do not fit in the device's
         // shared memory.
-        let fits = |k, g| jacobian_shared(32, nn, nc, d, k, t, g) <= 48 * 1024;
-        let global = jacobian_shared(32, nn, nc, d, 1, t, false) > self.cuda.max_shared()?;
+        let fits = |k, g| jacobian_shared(size_of::<R>(), 32, nn, nc, d, k, t, g) <= 48 * 1024;
+        let global =
+            jacobian_shared(size_of::<R>(), 32, nn, nc, d, 1, t, false) > self.cuda.max_shared()?;
         let chunk = [32, 16, 8, 4, 2, 1]
             .into_iter()
             .find(|&k| fits(k, global))
             .unwrap_or(1);
-        let shared = jacobian_shared(32, nn, nc, d, chunk, t, global);
+        let shared = jacobian_shared(size_of::<R>(), 32, nn, nc, d, chunk, t, global);
         ensure!(
             shared <= self.cuda.max_shared()?,
             Unsupported,
@@ -614,7 +617,7 @@ impl DeviceFe {
         };
         j.with_device_values_mut(|diag, offd| {
             for b in [diag, offd] {
-                oxpetsc_dm::zero_device(&self.cuda, b.nnz, b.values)?;
+                zero_device::<R>(&self.cuda, b.nnz, b.values)?;
             }
             let mut tail = [
                 diag.rowptr,
@@ -633,7 +636,7 @@ impl DeviceFe {
             unsafe {
                 self.per_color(
                     if t { "tjacobian" } else { "jacobian" },
-                    |w| jacobian_shared(w, nn, nc, d, chunk.min(w), t, global),
+                    |w| jacobian_shared(size_of::<R>(), w, nn, nc, d, chunk.min(w), t, global),
                     global,
                     max_groups,
                     &args,
@@ -675,7 +678,7 @@ impl DeviceFe {
     fn time_args(
         &mut self,
         s: &Space<'_>,
-        time: Option<&TimeArgs<'_>>,
+        time: Option<&TimeArgs<'_, R>>,
     ) -> Result<(Vec<KernelArg>, Vec<KernelArg>)> {
         let Some(ta) = time else {
             return Ok((Vec::new(), Vec::new()));

@@ -17,7 +17,8 @@
 //!   ex45 -dm_plex_filename square.msh -explicit -ts_type euler -ts_time_step 1e-3 -ts_monitor_error
 
 use oxpetsc::{
-    Env, ExactFinalTime, FeOde, Mesh, NormType, Result, SpaceBuilder, Ts, Vector, bail, cfmt,
+    Env, ExactFinalTime, FeOde, Mesh, NormType, RealScalar, Result, SpaceBuilder, Ts, Vector, bail,
+    cfmt,
 };
 use std::f64::consts::PI;
 
@@ -101,7 +102,35 @@ fn check<const D: usize>(ode: &mut FeOde<f64, Heat, 1, D>, t: f64, dt: f64) -> R
     Ok(())
 }
 
-fn run<const D: usize>(env: &Env, mesh: &Mesh, degree: usize, model: &Heat) -> Result<()> {
+#[derive(Clone, Copy, PartialEq)]
+enum ScalarType {
+    F64,
+    F32,
+}
+
+oxpetsc::option_choices!(ScalarType {
+    "f64" => ScalarType::F64,
+    "f32" => ScalarType::F32,
+});
+
+/// The checks of `-dmts_check`, which run in `f64` only.
+type Check<T, const D: usize> = fn(&mut FeOde<T, Heat, 1, D>, f64, f64) -> Result<()>;
+
+fn no_check<T: RealScalar, const D: usize>(
+    _: &mut FeOde<T, Heat, 1, D>,
+    _: f64,
+    _: f64,
+) -> Result<()> {
+    bail!(Unsupported, "-dmts_check runs with -scalar f64")
+}
+
+fn run<T: RealScalar, const D: usize>(
+    env: &Env,
+    mesh: &Mesh,
+    degree: usize,
+    model: &Heat,
+    check: Check<T, D>,
+) -> Result<()> {
     let options = env.options();
     let explicit = options.read("explicit", false, "step explicitly")?;
     let lumped = options.read("lumped", true, "lump the mass of explicit steps")?;
@@ -112,10 +141,10 @@ fn run<const D: usize>(env: &Env, mesh: &Mesh, degree: usize, model: &Heat) -> R
         builder = builder.dirichlet_boundary();
     }
     let space = builder.from_options(env.options())?.build()?;
-    let mut ode: FeOde<f64, _, 1, D> = FeOde::new(&space, model, &[])?;
+    let mut ode: FeOde<T, _, 1, D> = FeOde::new(&space, model, &[])?;
     ode.lump_mass(explicit && lumped)
         .set_from_options(options)?;
-    let mut ts = Ts::<f64>::new(env.world());
+    let mut ts = Ts::<T>::new(env.world());
     ts.set_max_time(1.0)
         .set_exact_final_time(ExactFinalTime::MatchStep);
     ts.set_from_options(options)?;
@@ -170,10 +199,13 @@ fn main() -> Result<()> {
     let mesh = Mesh::read_gmsh(env.world(), &file)?.distribute()?;
     let mesh = mesh.refine_from_options(env.options())?;
     let model = Heat { sol };
-    match mesh.dim() {
-        2 => run::<2>(&env, &mesh, degree, &model)?,
-        3 => run::<3>(&env, &mesh, degree, &model)?,
-        d => bail!(Unsupported, "ex45 runs on 2-D and 3-D meshes, not {d}-D"),
+    let scalar = options.read("scalar", ScalarType::F64, "scalar type")?;
+    match (scalar, mesh.dim()) {
+        (ScalarType::F64, 2) => run::<f64, 2>(&env, &mesh, degree, &model, check)?,
+        (ScalarType::F64, 3) => run::<f64, 3>(&env, &mesh, degree, &model, check)?,
+        (ScalarType::F32, 2) => run::<f32, 2>(&env, &mesh, degree, &model, no_check)?,
+        (ScalarType::F32, 3) => run::<f32, 3>(&env, &mesh, degree, &model, no_check)?,
+        (_, d) => bail!(Unsupported, "ex45 runs on 2-D and 3-D meshes, not {d}-D"),
     }
     env.finalize()
 }

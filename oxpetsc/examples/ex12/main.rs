@@ -20,23 +20,34 @@
 mod poisson;
 
 use oxpetsc::{
-    Env, FeResidual, Mesh, NonlinearProblem, NormType, Result, Snes, SpaceBuilder, Vector, bail,
-    cfmt,
+    Env, FeResidual, Mesh, NonlinearProblem, NormType, RealScalar, Result, Snes, SpaceBuilder,
+    Vector, bail, cfmt,
 };
 use poisson::{Coefficient, Poisson};
 
 /// The 2-norm of `v` after entries below `1e-10` in magnitude are dropped (PETSc's
 /// `VecFilter`).
-fn filtered_norm(v: &mut Vector<f64>) -> Result<f64> {
+fn filtered_norm<T: RealScalar>(v: &mut Vector<T>) -> Result<f64> {
     for x in v.host_view_mut().iter_mut() {
-        if x.abs() < 1e-10 {
-            *x = 0.0;
+        if x.to_f64().abs() < 1e-10 {
+            *x = T::ZERO;
         }
     }
-    v.norm(NormType::Two)
+    Ok(v.norm(NormType::Two)?.to_f64())
 }
 
-fn run<const D: usize>(
+#[derive(Clone, Copy, PartialEq)]
+enum ScalarType {
+    F64,
+    F32,
+}
+
+oxpetsc::option_choices!(ScalarType {
+    "f64" => ScalarType::F64,
+    "f32" => ScalarType::F32,
+});
+
+fn run<T: RealScalar, const D: usize>(
     env: &Env,
     mesh: &Mesh,
     degree: usize,
@@ -49,9 +60,9 @@ fn run<const D: usize>(
         .dirichlet_boundary()
         .from_options(env.options())?
         .build()?;
-    let mut residual: FeResidual<f64, _, 1, D> = FeResidual::new(&space, model)?;
+    let mut residual: FeResidual<T, _, 1, D> = FeResidual::new(&space, model)?;
     let mut u = space.global_vector();
-    let mut snes = Snes::<f64>::new(comm);
+    let mut snes = Snes::<T>::new(comm);
     snes.set_from_options(env.options())?;
     let exact = |x: &[f64]| vec![model.exact::<f64, D>(x.try_into().expect("D coordinates"))];
     let root = comm.rank() == 0;
@@ -71,7 +82,7 @@ fn run<const D: usize>(
     residual.residual(&space.global_vector(), &mut f0)?;
     let j = residual.matrix().expect("the jacobian fills the matrix");
     j.mult(&u, &mut r)?;
-    r.axpy(1.0, &f0)?;
+    r.axpy(T::one(), &f0)?;
     let linear = filtered_norm(&mut r)?;
     if root {
         println!("Initial guess");
@@ -121,10 +132,13 @@ fn main() -> Result<()> {
     let mesh = Mesh::read_gmsh(comm, &file)?.distribute()?;
     let mesh = mesh.refine_from_options(options)?;
     let model = Poisson(coefficient);
-    match mesh.dim() {
-        2 => run::<2>(&env, &mesh, degree, &model, test)?,
-        3 => run::<3>(&env, &mesh, degree, &model, test)?,
-        d => bail!(Unsupported, "ex12 runs on 2-D and 3-D meshes, not {d}-D"),
+    let scalar = options.read("scalar", ScalarType::F64, "scalar type")?;
+    match (scalar, mesh.dim()) {
+        (ScalarType::F64, 2) => run::<f64, 2>(&env, &mesh, degree, &model, test)?,
+        (ScalarType::F64, 3) => run::<f64, 3>(&env, &mesh, degree, &model, test)?,
+        (ScalarType::F32, 2) => run::<f32, 2>(&env, &mesh, degree, &model, test)?,
+        (ScalarType::F32, 3) => run::<f32, 3>(&env, &mesh, degree, &model, test)?,
+        (_, d) => bail!(Unsupported, "ex12 runs on 2-D and 3-D meshes, not {d}-D"),
     }
     env.finalize()
 }
