@@ -62,7 +62,13 @@ def fe_cases(example):
     blocks = (ts if example == "ex45" else snes).EXAMPLES[example][0]
     cases = [(g, c, ps) for gs, cs, ps in blocks for g in gs for c in cs
              if "-run_type test" not in c]
-    return compare_util.select(cases, lambda c: (c[0], c[1]))
+    cases = compare_util.select(cases, lambda c: (c[0], c[1]))
+    # Smoothed aggregation, which the lists leave to C's GAMG in the benchmarks.
+    sa = {"ex12": "-ksp_type cg -pc_type sa", "ex17": "-sol_type elas_quad -ksp_type cg -pc_type sa"}
+    if example in sa:
+        grids = list(dict.fromkeys(g for g, _, _ in cases))[::3]
+        cases += [(g, sa[example], [1, 2, 4]) for g in grids]
+    return cases
 
 
 def main():
@@ -76,6 +82,10 @@ def main():
     else:
         configs, grids, procs = ksp.EXAMPLES[example]
         cases = [(g, c, procs) for g in grids for c in configs]
+        if example == "ex29":
+            # Smoothed aggregation has no C counterpart in the ex29 lists.
+            cases += [(g, f"-pc_type sa {c}", procs) for g in grids
+                      for c in ("", "-ksp_type cg", "-ksp_type fgmres", "-bc_type neumann -ksp_type cg")]
     if os.environ.get("PROCS"):
         procs = [int(p) for p in os.environ["PROCS"].split()]
     mpiexec = os.environ.get("MPIEXEC", "mpiexec")
@@ -117,8 +127,12 @@ def main():
             opts = loosen(opts)
             slack = 2
             reason_d, its_d = run(np, opts + " -scalar f64")
-            for mode, extra in (("f32", "-scalar f32"),
-                                ("mixed", "-scalar f64 -pc_precision single")):
+            modes = [("f32", "-scalar f32")]
+            # -pc_precision single is for local preconditioners; multigrid, field split, and
+            # BoomerAMG run in the solve's precision (the library refuses the option).
+            if not re.search(r"-pc_type (mg|sa|fieldsplit|boomeramg)", opts):
+                modes.append(("mixed", "-scalar f64 -pc_precision single"))
+            for mode, extra in modes:
                 reason, its = run(np, f"{opts} {extra}")
                 ok = (reason_d == "FAILED" or (reason != "FAILED" and reason.startswith("CONVERGED")
                       and its - its_d <= max(slack, 0.3 * its_d)))

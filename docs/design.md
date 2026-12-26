@@ -1610,7 +1610,10 @@ this one has one. GPU-aware MPI came in G3.
   kernels exist for both scalars (symbol suffix `_f32`; element tables stay in f64).
   `scripts/compare-single.py` runs ex29, ex19, ex12, ex17, ex45, and ex62 in f32 and in mixed
   mode against our own f64 GPU run, leaving out precision-sensitive configurations (`-rho`,
-  Jacobi at large `-grashof`).
+  Jacobi at large `-grashof`). `-pc_precision single` applies to local preconditioners (Jacobi,
+  ILU, LU, Cholesky, block Jacobi, Schwarz); multigrid, smoothed aggregation, field split, and
+  BoomerAMG refuse it and run in the solve's precision (`-scalar f32`). hypre is built in
+  double, so BoomerAMG on the GPU needs `-scalar f64`; it returns `Unsupported` in f32.
 - `oxpetsc_vec::cuda` (`oxpetsc::cuda`) gives other crates `DeviceArray`, `launch`, and the CUDA C
   header with the complex type, which the matrix kernels use.
 - ex2 with CG, GMRES, or FGMRES and Jacobi or no preconditioner runs with `-device cuda` on 1 to

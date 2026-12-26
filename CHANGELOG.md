@@ -41,7 +41,8 @@ Changes that users see. oxpetsc has not had a release yet.
   (`Pc::set_null_space`).
 - Preconditioners in single precision inside a double-precision solve (`-pc_precision single`),
   also on the GPU. Examples take `-scalar f32|f64`; pointwise and finite element GPU kernels
-  run in single precision.
+  run in single precision. `-pc_precision single` with multigrid, smoothed aggregation, field
+  split, or BoomerAMG is an error instead of being ignored.
 - Field split (`-pc_type fieldsplit`, PETSc's PCFIELDSPLIT): additive, multiplicative, and
   Schur splits (`diag`, `lower`, `upper`, `full`; `a11`, `selfp`, `self`), a matrix-free Schur
   complement, and `inner_` and `upper_` solvers; each split takes the near-null space

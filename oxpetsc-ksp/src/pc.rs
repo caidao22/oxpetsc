@@ -334,6 +334,17 @@ impl PcConfig {
         hierarchy: Option<&Arc<dyn crate::Hierarchy<T>>>,
     ) -> Result<Built<T>> {
         let precision = self.precision.unwrap_or(Precision::Same);
+        if matches!(precision, Precision::Single)
+            && matches!(
+                self.ty.unwrap_or(default),
+                PcType::Mg | PcType::Sa | PcType::FieldSplit | PcType::BoomerAmg
+            )
+        {
+            bail!(
+                Unsupported,
+                "-pc_precision single is for local preconditioners; run the whole solve with -scalar f32 instead"
+            )
+        }
         let local = match self.ty.unwrap_or(default) {
             PcType::Mg => {
                 let mut mg = crate::Mg::new(self.mg.unwrap_or_default());
