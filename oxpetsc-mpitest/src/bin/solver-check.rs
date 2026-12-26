@@ -2,8 +2,8 @@
 //! solves. Run it with any number of processes.
 
 use oxpetsc::{
-    Asm, AsmConfig, AsmType, BlockPc, ConvergedReason, Env, ErrorKind, GlobalIndex, Ilu0,
-    InsertMode, Ksp, KspType, Layout, MatBuilder, NormType, Overlap, Pc, Result, Sf,
+    Asm, AsmConfig, AsmType, BlockPc, ConvergedReason, DenseMat, Env, ErrorKind, GlobalIndex, Ilu0,
+    InsertMode, Ksp, KspType, Layout, MatBuilder, NormType, Operator, Overlap, Pc, Result, Sf,
     SinglePrecision, Transposer, Vector,
 };
 
@@ -47,6 +47,27 @@ fn main() -> Result<()> {
     let mut got = vec![0; leaves.len()];
     sf.bcast(&roots, &mut got)?;
     assert_eq!(got, leaves.iter().map(|g| 100 + g).collect::<Vec<_>>());
+
+    // A dense tridiagonal matrix by rows: product and LU solve against the known vector.
+    {
+        let entry = |i: usize, j: usize| match i.abs_diff(j) {
+            0 => 4.0,
+            1 => -1.0,
+            _ => 0.0,
+        };
+        let d = DenseMat::<f64>::from_fn(&layout, &layout, entry)?;
+        let mut dx = Vector::new(&layout);
+        d.apply(&x, &mut dx)?;
+        for (k, v) in dx.as_slice().iter().enumerate() {
+            let i = layout.start() as usize + k;
+            let want: f64 = (0..n as usize).map(|j| entry(i, j) * j as f64).sum();
+            assert_eq!(*v, want);
+        }
+        let mut back = Vector::new(&layout);
+        d.lu()?.solve(&dx, &mut back)?;
+        back.axpy(-1.0, &x)?;
+        assert!(back.norm(NormType::Infinity)? < 1e-13);
+    }
 
     // Every process adds to every row, so off-process entries are summed: A = size (I + P),
     // where P shifts by 3.

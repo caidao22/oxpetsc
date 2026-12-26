@@ -5,11 +5,11 @@ use num_complex::Complex;
 use oxpetsc::cuda::DeviceArray;
 use oxpetsc::mg::{CoarseSolver, Config, Smoother};
 use oxpetsc::{
-    Asm, AsmConfig, AsmType, BlockPc, Boundary, Comm, CsrMat, Da, DaBuilder, Device, Direct,
-    DirectConfig, Env, FactorSolver, Factorization, GaussSeidel, GlobalIndex, GridResidual, Ilu0,
-    Jacobi, Ksp, KspType, Layout, MatBuilder, MatMultKernel, Matched, MatchingMode, MemSpace, Mg,
-    NodeBlocks, NonlinearProblem, NullSpace, Pc, PointFunction, Product, RealScalar, Result,
-    Scalar, Sf, SfDeviceBuffers, Stencil, Vector,
+    Asm, AsmConfig, AsmType, BlockPc, Boundary, Comm, CsrMat, Da, DaBuilder, DenseMat, Device,
+    Direct, DirectConfig, Env, FactorSolver, Factorization, GaussSeidel, GlobalIndex, GridResidual,
+    Ilu0, Jacobi, Ksp, KspType, Layout, MatBuilder, MatMultKernel, Matched, MatchingMode, MemSpace,
+    Mg, NodeBlocks, NonlinearProblem, NullSpace, Operator, Pc, PointFunction, Product, RealScalar,
+    Result, Scalar, Sf, SfDeviceBuffers, Stencil, Vector,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -94,6 +94,32 @@ fn assert_rows_close<T: Scalar>(
         assert_eq!(ca, cb, "{what}");
         assert_close(&va, &vb, what);
     }
+}
+
+/// A dense matrix's product and LU solve in CUDA memory agree with the host's.
+fn dense<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
+    let n = 37;
+    let entry = |i: usize, j: usize| {
+        let d = i.abs_diff(j);
+        T::from_f64(if d == 0 { 5.0 } else { 1.0 / (1.0 + d as f64) })
+    };
+    let (lh, ld) = (Layout::from_global(host, n)?, Layout::from_global(gpu, n)?);
+    let (ah, ad) = (
+        DenseMat::<T>::from_fn(&lh, &lh, entry)?,
+        DenseMat::<T>::from_fn(&ld, &ld, entry)?,
+    );
+    let x = local_values::<T>(&lh, 3.0);
+    let (xh, xd) = (Vector::from_vec(&lh, x.clone())?, Vector::from_vec(&ld, x)?);
+    let (mut yh, mut yd) = (Vector::new(&lh), Vector::new(&ld));
+    ah.apply(&xh, &mut yh)?;
+    ad.apply(&xd, &mut yd)?;
+    assert_close(&yh.host_view(), &yd.host_view(), "dense product");
+    let (mut zh, mut zd) = (Vector::new(&lh), Vector::new(&ld));
+    ah.lu()?.solve(&yh, &mut zh)?;
+    ad.lu()?.solve(&yd, &mut zd)?;
+    assert_close(&zh.host_view(), &zd.host_view(), "dense solve");
+    assert_close(&zd.host_view(), &xh.host_view(), "dense solve's solution");
+    Ok(())
 }
 
 /// Products and diagonals agree to rounding, also after values change; with `width` times the
@@ -1005,6 +1031,10 @@ fn main() -> Result<()> {
     let exact = world.with_device(gpu.device().clone().with_mat_mult(MatMultKernel::CpuOrder));
     for comm in [&gpu, &exact] {
         for width in [1, 20] {
+            if width == 1 {
+                dense::<f64>(world, comm)?;
+                dense::<f32>(world, comm)?;
+            }
             products::<f64>(world, comm, width)?;
             products::<f32>(world, comm, width)?;
             products::<Complex<f64>>(world, comm, width)?;

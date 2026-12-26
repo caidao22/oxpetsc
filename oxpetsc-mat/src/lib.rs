@@ -23,7 +23,7 @@ pub use csr::Csr;
 pub use csr_mat::{CsrMat, InsertMode, JacobiStep, MatBuilder, SubmatrixMap};
 #[cfg(feature = "cuda")]
 pub use cuda::{DeviceBlock, DeviceRows};
-pub use dense::{DenseLu, DenseRows};
+pub use dense::{DenseLu, DenseMat, DenseMatLu, DenseRows};
 pub use fd_coloring::{FdColoring, FdStep, VectorFn};
 pub use gauss_seidel::GaussSeidel;
 pub use matching::{Matching, weak_diagonal};
