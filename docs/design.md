@@ -238,9 +238,9 @@ G1 and G2 come before M3.
   in the ILU solves; four vectors per pass in VecMAXPY and VecMDot; partial sums per SIMD lane in
   reductions, which lets the compiler vectorize them without fast-math. `-C target-cpu=native`
   gave nothing at these sizes, which are bandwidth bound.
-- Not yet done from sections 8 and 9: a storage type behind `Vector`, dense matrices, and
-  monitors and convergence tests as closures. `Ksp` has a fixed monitor and the PETSc default
-  test.
+- Not yet done from sections 8 and 9: a storage type behind `Vector` and dense matrices.
+  `Ksp::set_monitor_fn` and `set_convergence_test` take closures of the iteration and the
+  residual norm; the test runs after the default rule and can only add a stop.
 
 ### M2 results
 

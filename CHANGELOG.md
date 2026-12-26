@@ -25,6 +25,10 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ### Linear solvers (M1)
 
+- `Ksp::set_monitor_fn` and `set_convergence_test` take closures of the iteration number and
+  the residual norm. The test runs after the default rule and can only add a stop;
+  `clear_hooks` removes both.
+
 - Layouts, distributed vectors, and star forests for ghost communication.
 - Distributed CSR matrices, assembled from entries given on any process without preallocation.
   `CsrMat::set_block` and `CsrMat::zero_entries` change owned entries in place, keeping the

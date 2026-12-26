@@ -102,6 +102,12 @@ pub struct SolveInfo {
     pub residual_norm: f64,
 }
 
+/// A function of the iteration number and the residual norm that decides whether to stop; see
+/// [`Ksp::set_convergence_test`].
+type StopTest = Box<dyn FnMut(usize, f64) -> Option<ConvergedReason> + Send>;
+/// A function of the iteration number and the residual norm; see [`Ksp::set_monitor_fn`].
+type MonitorFn = Box<dyn FnMut(usize, f64) + Send>;
+
 /// A Krylov solver for `A x = b` (PETSc's `KSP`).
 ///
 /// The defaults are GMRES(30), `rtol = 1e-5`, `atol = 1e-50`, `divtol = 1e5`, 10000 iterations,
@@ -158,6 +164,8 @@ pub struct Ksp<T: Scalar> {
     monitor: bool,
     print_reason: bool,
     tab_level: usize,
+    stop_test: Option<StopTest>,
+    monitor_fn: Option<MonitorFn>,
     pc: Built<T>,
     pc_from_user: bool,
     pc_default: PcType,
@@ -192,6 +200,8 @@ impl<T: Scalar> Ksp<T> {
             monitor: false,
             print_reason: false,
             tab_level: 0,
+            stop_test: None,
+            monitor_fn: None,
             pc: Built::Other(Box::new(BlockPc::new(Box::new(Ilu0::new())))),
             pc_from_user: false,
             pc_default: pc::default_type(comm),
@@ -297,6 +307,34 @@ impl<T: Scalar> Ksp<T> {
     /// Prints the residual norm of every iteration on rank 0.
     pub fn set_monitor(&mut self, monitor: bool) -> &mut Self {
         self.monitor = monitor;
+        self
+    }
+
+    /// Calls `f(iteration, residual_norm)` at every iteration, from iteration 0, on every process.
+    /// The norm is the one the method tests, the same on all processes. Replaces an earlier
+    /// function; `-ksp_monitor` still prints.
+    pub fn set_monitor_fn(&mut self, f: impl FnMut(usize, f64) + Send + 'static) -> &mut Self {
+        self.monitor_fn = Some(Box::new(f));
+        self
+    }
+
+    /// Stops the solve when `f(iteration, residual_norm)` returns a reason, at every iteration
+    /// from iteration 0. It runs after the default test (`rtol`, `atol`, `divtol`, NaN) and
+    /// the iteration limit, so it can add a stop but not hide one; to use it alone, set `rtol` to
+    /// zero. It runs on every process and must return the same on all of them, as a function
+    /// of the norm does. Replaces an earlier function.
+    pub fn set_convergence_test(
+        &mut self,
+        f: impl FnMut(usize, f64) -> Option<ConvergedReason> + Send + 'static,
+    ) -> &mut Self {
+        self.stop_test = Some(Box::new(f));
+        self
+    }
+
+    /// Removes the functions of [`Ksp::set_monitor_fn`] and [`Ksp::set_convergence_test`].
+    pub fn clear_hooks(&mut self) -> &mut Self {
+        self.stop_test = None;
+        self.monitor_fn = None;
         self
     }
 
@@ -594,6 +632,8 @@ impl<T: Scalar> Ksp<T> {
             initial_norm,
             rnorm0: 0.0,
             ttol: 0.0,
+            stop_test: self.stop_test.as_mut(),
+            monitor_fn: self.monitor_fn.as_mut(),
         };
         let info = match self.ksp_type {
             KspType::Cg => cg::solve(&mut ctx, &mut self.work, b, x)?,
@@ -688,6 +728,8 @@ pub(crate) struct Context<'a, T: Scalar> {
     initial_norm: Option<f64>,
     rnorm0: f64,
     ttol: f64,
+    stop_test: Option<&'a mut StopTest>,
+    monitor_fn: Option<&'a mut MonitorFn>,
 }
 
 impl<'a, T: Scalar> Context<'a, T> {
@@ -708,11 +750,16 @@ impl<'a, T: Scalar> Context<'a, T> {
             initial_norm: None,
             rnorm0: 0.0,
             ttol: 0.0,
+            stop_test: None,
+            monitor_fn: None,
         }
     }
 
     /// Prints the residual norm of iteration `n` if monitoring.
-    pub fn monitor(&self, n: usize, rnorm: f64) {
+    pub fn monitor(&mut self, n: usize, rnorm: f64) {
+        if let Some(f) = self.monitor_fn.as_mut() {
+            f(n, rnorm);
+        }
         if self.monitor {
             println!(
                 "{:indent$}{n:3} KSP Residual norm {}",
@@ -726,6 +773,17 @@ impl<'a, T: Scalar> Context<'a, T> {
     /// PETSc's default convergence test. With a nonzero initial guess, tolerances are relative
     /// to the norm of the right-hand side, preconditioned for left-preconditioned methods.
     pub fn test(&mut self, n: usize, rnorm: f64) -> Option<ConvergedReason> {
+        let reason = self.default_test(n, rnorm);
+        match self.stop_test.as_mut() {
+            Some(f) => {
+                let custom = f(n, rnorm);
+                reason.or(custom)
+            }
+            None => reason,
+        }
+    }
+
+    fn default_test(&mut self, n: usize, rnorm: f64) -> Option<ConvergedReason> {
         if n == 0 {
             self.rnorm0 = match self.initial_norm {
                 Some(s) if s != 0.0 => s,
@@ -780,4 +838,67 @@ pub(crate) fn work<'a, T: Scalar, const N: usize>(
 /// The real part as `f64`.
 pub(crate) fn re<T: Scalar>(x: T) -> f64 {
     x.re().to_f64()
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+    use oxpetsc_mat::MatBuilder;
+    use oxpetsc_vec::{Layout, Vector};
+    use std::sync::{Arc, Mutex};
+
+    fn laplacian(comm: &Comm, n: i64) -> (oxpetsc_mat::CsrMat<f64>, Vector<f64>, Arc<Layout>) {
+        let layout = Layout::from_global(comm, n).unwrap();
+        let mut builder = MatBuilder::square(&layout);
+        for i in 0..n {
+            builder.add(i, i, 2.0).unwrap();
+            if i > 0 {
+                builder.add(i, i - 1, -1.0).unwrap();
+                builder.add(i - 1, i, -1.0).unwrap();
+            }
+        }
+        let a = builder.assemble().unwrap();
+        let mut b = Vector::new(&layout);
+        b.set(1.0);
+        (a, b, layout)
+    }
+
+    #[test]
+    fn monitor_sees_every_iteration() {
+        let comm = Comm::serial();
+        let (a, b, layout) = laplacian(&comm, 50);
+        let mut x = Vector::new(&layout);
+        let history = Arc::new(Mutex::new(Vec::new()));
+        let h = history.clone();
+        let mut ksp = Ksp::new(&comm);
+        ksp.set_type(KspType::Cg).set_rtol(1e-8).unwrap();
+        ksp.set_monitor_fn(move |n, r| h.lock().unwrap().push((n, r)));
+        let info = ksp.solve(&a, &b, &mut x).unwrap();
+        let h = history.lock().unwrap();
+        assert_eq!(h.len(), info.iterations + 1);
+        assert!(h.iter().enumerate().all(|(i, &(n, _))| n == i));
+        assert_eq!(h.last().unwrap().1, info.residual_norm);
+    }
+
+    #[test]
+    fn custom_test_adds_a_stop_after_the_default_rule() {
+        let comm = Comm::serial();
+        let (a, b, layout) = laplacian(&comm, 50);
+        let mut x = Vector::new(&layout);
+        let mut ksp = Ksp::new(&comm);
+        ksp.set_type(KspType::Cg).set_rtol(1e-12).unwrap();
+        ksp.set_pc(Box::new(crate::BlockPc::new(
+            Box::new(crate::Jacobi::new()),
+        )));
+        ksp.set_convergence_test(|n, _| (n == 3).then_some(ConvergedReason::ConvergedRtol));
+        let info = ksp.solve(&a, &b, &mut x).unwrap();
+        assert_eq!(info.iterations, 3);
+        assert!(info.reason.converged());
+
+        // Cleared, the default rule runs alone.
+        ksp.clear_hooks();
+        x.set(0.0);
+        let info = ksp.solve(&a, &b, &mut x).unwrap();
+        assert!(info.iterations > 3);
+    }
 }
