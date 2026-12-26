@@ -4,6 +4,10 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ## Unreleased
 
+### Added
+
+- `DenseMat`: a dense matrix distributed by rows, with products and an LU solve on the host and in CUDA memory.
+
 ### Documentation
 
 - The manual (`book/`, mdBook): getting started, options, vectors and matrices, linear and
@@ -43,6 +47,8 @@ Changes that users see. oxpetsc has not had a release yet.
   does, and `Ksp::set_transpose_null_space` from the right-hand side. SNES takes it from the
   problem (`NonlinearProblem::null_space`). Multigrid borders its coarse LU with it
   (`Pc::set_null_space`).
+- Single precision on the GPU takes 0.60 to 0.63 of double's KSPSolve time on ex2's CG solves, and
+  a single-precision ILU inside a double solve 0.82 (design section 15).
 - BoomerAMG in single precision, on the host and the GPU, with a hypre built with
   `-DHYPRE_ENABLE_MIXED_PRECISION=ON`; a double-only hypre still works for f64.
 - Preconditioners in single precision inside a double-precision solve (`-pc_precision single`),

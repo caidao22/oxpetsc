@@ -111,8 +111,12 @@ The crates follow PETSc's package layers. A crate depends only on the crates bel
 
 - `Vector<T>` owns its local storage. `as_slice()` and `as_mut_slice()` replace
   `VecGetArray()` and `VecRestoreArray()`.
-- Storage is a type behind the vector, so a device memory space can be added without changing
-  the vector API. Section 15 gives the GPU design.
+- A vector's memory space is a property of its layout. A host vector holds a `Vec<T>`; a vector
+  in CUDA memory holds a device array and an empty `Vec`. Adding the device changed no vector
+  API. Section 15 gives the GPU design. Alternatives considered: an enum of homes inside the
+  vector (the compiler would forbid two homes, at the cost of a large mechanical change), a trait
+  object per backend (worth it only with a second backend), and generics or separate host and
+  device types (these multiply the solver API).
 - The first matrix formats are CSR (PETSc's AIJ) and dense, sequential and MPI. The MPI CSR matrix
   splits each local row block into diagonal and off-diagonal parts, as in PETSc.
 
@@ -238,7 +242,11 @@ G1 and G2 come before M3.
   in the ILU solves; four vectors per pass in VecMAXPY and VecMDot; partial sums per SIMD lane in
   reductions, which lets the compiler vectorize them without fast-math. `-C target-cpu=native`
   gave nothing at these sizes, which are bandwidth bound.
-- Not yet done from sections 8 and 9: a storage type behind `Vector` and dense matrices.
+- Dense matrices are done: `DenseMat`, distributed by rows (each process holds its rows in every
+  column), an `Operator` whose product gathers the vector (on the device by a star forest) and
+  multiplies; `lu()` gathers the matrix and factors it on every process (host partial pivoting,
+  or cuSOLVER in CUDA memory). It is for small and medium sizes; there is no transposed product
+  or matrix-matrix product yet.
   `Ksp::set_monitor_fn` and `set_convergence_test` take closures of the iteration and the
   residual norm; the test runs after the default rule and can only add a stop.
 
@@ -1620,6 +1628,14 @@ this one has one. GPU-aware MPI came in G3.
   the solve's precision on the host and the GPU, so the f32 vectors need no copy. ex2 matches
   its own f64 GPU run in 54 f32 BoomerAMG configurations (`ONLY=boomeramg` with
   `HYPRE_DIR=... scripts/compare-single.sh`).
+  Timing on the RTX 3090 (ex2, 1000 x 1000, one process, KSPSolve, best of 3), single against
+  double precision, which the card runs at 1/64 of its single rate, so these solves are bound by
+  memory: CG with Jacobi 0.36 s against 0.61 s (0.60, 1716 and 1715 iterations); CG with
+  BoomerAMG 0.0175 s against 0.0279 s (0.63, 12 iterations each); GMRES with block Jacobi and
+  ILU(0) in single precision inside the double solve 20.3 s against 24.7 s (0.82, 6700
+  iterations each). Full single precision with ILU stagnates on this matrix (3600 iterations, error
+  2.6), so only the mixed run counts there. The errors of f32 runs are single precision's
+  (3e-3), not the f64 solve's.
 - `oxpetsc_vec::cuda` (`oxpetsc::cuda`) gives other crates `DeviceArray`, `launch`, and the CUDA C
   header with the complex type, which the matrix kernels use.
 - ex2 with CG, GMRES, or FGMRES and Jacobi or no preconditioner runs with `-device cuda` on 1 to
