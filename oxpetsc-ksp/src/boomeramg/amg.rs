@@ -16,19 +16,21 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// With hypre built for GPUs and the matrix in CUDA memory, hypre sets up and solves on the
 /// device, the matrix copied there without the host.
 ///
-/// The matrix needs real scalars and an MPI communicator. `f32` vectors in host memory are
-/// converted to double precision for hypre; in CUDA memory they must be `f64`.
+/// The matrix needs real scalars and an MPI communicator. `f32` needs hypre built with mixed
+/// precision (`-DHYPRE_ENABLE_MIXED_PRECISION=ON`), and then runs in single precision.
 pub struct BoomerAmg {
     config: Config,
-    state: Option<(Arc<Layout>, Mutex<State>)>,
+    state: Option<(Arc<Layout>, Mutex<Hypre>)>,
     #[cfg(all(feature = "cuda", hypre_gpu))]
-    pattern: Option<DevicePattern>,
+    pattern32: Option<DevicePattern<f32>>,
+    #[cfg(all(feature = "cuda", hypre_gpu))]
+    pattern64: Option<DevicePattern<f64>>,
 }
 
 /// The matrix's pattern in hypre's order in CUDA memory: each row's diagonal block entries,
 /// then its off-diagonal ones, with global columns, and where each value comes from.
 #[cfg(all(feature = "cuda", hypre_gpu))]
-struct DevicePattern {
+struct DevicePattern<R: Copy> {
     key: (Arc<Layout>, (u64, u64), Vec<oxpetsc_core::GlobalIndex>),
     dsize: Vec<HYPRE_Int>,
     osize: Vec<HYPRE_Int>,
@@ -36,14 +38,14 @@ struct DevicePattern {
     rows: DeviceArray<HYPRE_BigInt>,
     cols: DeviceArray<HYPRE_BigInt>,
     src: DeviceArray<u64>,
-    values: DeviceArray<f64>,
+    values: DeviceArray<R>,
 }
 
 #[cfg(all(feature = "cuda", hypre_gpu))]
 use oxpetsc_vec::cuda::DeviceArray;
 
 #[cfg(all(feature = "cuda", hypre_gpu))]
-impl DevicePattern {
+impl<R: HypreReal> DevicePattern<R> {
     #[track_caller]
     fn new<T: Scalar>(pmat: &CsrMat<T>) -> Result<Self> {
         let Some(cuda) = pmat.comm().device().cuda() else {
@@ -103,7 +105,9 @@ impl BoomerAmg {
             config,
             state: None,
             #[cfg(all(feature = "cuda", hypre_gpu))]
-            pattern: None,
+            pattern32: None,
+            #[cfg(all(feature = "cuda", hypre_gpu))]
+            pattern64: None,
         }
     }
 
@@ -175,7 +179,8 @@ fn big(n: i64) -> Result<HYPRE_BigInt> {
 }
 
 /// hypre's objects for one matrix. Dropping it destroys them before the communicator.
-struct State {
+struct State<R: HypreReal> {
+    api: &'static Api<R>,
     solver: HYPRE_Solver,
     matrix: HYPRE_IJMatrix,
     b: HYPRE_IJVector,
@@ -187,22 +192,22 @@ struct State {
 }
 
 // SAFETY: the handles are only used through the Mutex around State, one thread at a time.
-unsafe impl Send for State {}
+unsafe impl<R: HypreReal> Send for State<R> {}
 
-impl Drop for State {
+impl<R: HypreReal> Drop for State<R> {
     fn drop(&mut self) {
         // SAFETY: each handle is null or was created by hypre and is destroyed once.
         unsafe {
             if !self.solver.is_null() {
-                HYPRE_BoomerAMGDestroy(self.solver);
+                (self.api.BoomerAMGDestroy)(self.solver);
             }
             for v in [self.b, self.x] {
                 if !v.is_null() {
-                    HYPRE_IJVectorDestroy(v);
+                    (self.api.IJVectorDestroy)(v);
                 }
             }
             if !self.matrix.is_null() {
-                HYPRE_IJMatrixDestroy(self.matrix);
+                (self.api.IJMatrixDestroy)(self.matrix);
             }
         }
     }
@@ -223,20 +228,28 @@ fn place(device: bool) -> Result<()> {
     }
 }
 
-impl State {
+impl<R: HypreReal> State<R> {
     /// hypre's objects for `pmat`, copied from host memory, or from `pattern` in CUDA memory,
     /// whose values the caller has gathered.
     fn new<T: Scalar>(
         comm: Comm,
         pmat: &CsrMat<T>,
         o: &Config,
-        #[cfg(all(feature = "cuda", hypre_gpu))] pattern: Option<&DevicePattern>,
-    ) -> Result<State> {
+        #[cfg(all(feature = "cuda", hypre_gpu))] pattern: Option<&DevicePattern<R>>,
+    ) -> Result<State<R>> {
         #[cfg(not(all(feature = "cuda", hypre_gpu)))]
         let device = false;
         #[cfg(all(feature = "cuda", hypre_gpu))]
         let device = pattern.is_some();
+        let Some(api) = R::API else {
+            bail!(
+                Unsupported,
+                "this hypre has no single precision; build it with mixed precision \
+                 (-DHYPRE_ENABLE_MIXED_PRECISION=ON)"
+            );
+        };
         let mut s = State {
+            api,
             solver: std::ptr::null_mut(),
             matrix: std::ptr::null_mut(),
             b: std::ptr::null_mut(),
@@ -264,14 +277,14 @@ impl State {
         s.vectors(pmat.rows())?;
         s.solver(o, device)?;
         // SAFETY: the solver, matrix, and vectors were created above.
-        let code = unsafe { HYPRE_BoomerAMGSetup(s.solver, s.a_par, s.b_par, s.x_par) };
+        let code = unsafe { (s.api.BoomerAMGSetup)(s.solver, s.a_par, s.b_par, s.x_par) };
         check(code, "HYPRE_BoomerAMGSetup")?;
         Ok(s)
     }
 
     /// Copies the matrix from `p`, in CUDA memory with its values gathered, into hypre there.
     #[cfg(all(feature = "cuda", hypre_gpu))]
-    fn device_matrix<T: Scalar>(&mut self, pmat: &CsrMat<T>, p: &DevicePattern) -> Result<()> {
+    fn device_matrix<T: Scalar>(&mut self, pmat: &CsrMat<T>, p: &DevicePattern<R>) -> Result<()> {
         let rows = pmat.rows();
         let (start, n) = (rows.start(), rows.local_size());
         let (lo, hi) = (big(start)?, big(start + n as i64 - 1)?);
@@ -281,39 +294,43 @@ impl State {
         // matrix is assembled.
         unsafe {
             check(
-                HYPRE_IJMatrixCreate(comm, lo, hi, lo, hi, &mut self.matrix),
+                (self.api.IJMatrixCreate)(comm, lo, hi, lo, hi, &mut self.matrix),
                 "HYPRE_IJMatrixCreate",
             )?;
             check(
-                HYPRE_IJMatrixSetObjectType(self.matrix, HYPRE_PARCSR),
+                (self.api.IJMatrixSetObjectType)(self.matrix, HYPRE_PARCSR),
                 "HYPRE_IJMatrixSetObjectType",
             )?;
             check(
-                HYPRE_IJMatrixSetDiagOffdSizes(self.matrix, p.dsize.as_ptr(), p.osize.as_ptr()),
+                (self.api.IJMatrixSetDiagOffdSizes)(
+                    self.matrix,
+                    p.dsize.as_ptr(),
+                    p.osize.as_ptr(),
+                ),
                 "HYPRE_IJMatrixSetDiagOffdSizes",
             )?;
             check(
-                HYPRE_IJMatrixInitialize_v2(self.matrix, HYPRE_MEMORY_DEVICE),
+                (self.api.IJMatrixInitialize_v2)(self.matrix, HYPRE_MEMORY_DEVICE),
                 "HYPRE_IJMatrixInitialize",
             )?;
             check(
-                HYPRE_IJMatrixSetValues(
+                (self.api.IJMatrixSetValues)(
                     self.matrix,
                     int(n)?,
                     p.ncols.ptr() as *mut HYPRE_Int,
                     p.rows.ptr() as *const HYPRE_BigInt,
                     p.cols.ptr() as *const HYPRE_BigInt,
-                    p.values.ptr() as *const f64,
+                    p.values.ptr() as *const R,
                 ),
                 "HYPRE_IJMatrixSetValues",
             )?;
             check(
-                HYPRE_IJMatrixAssemble(self.matrix),
+                (self.api.IJMatrixAssemble)(self.matrix),
                 "HYPRE_IJMatrixAssemble",
             )?;
             let mut obj: *mut c_void = std::ptr::null_mut();
             check(
-                HYPRE_IJMatrixGetObject(self.matrix, &mut obj),
+                (self.api.IJMatrixGetObject)(self.matrix, &mut obj),
                 "HYPRE_IJMatrixGetObject",
             )?;
             self.a_par = obj.cast();
@@ -338,7 +355,7 @@ impl State {
         let mut ids = Vec::with_capacity(n);
         let nnz = d.nnz() + o.nnz();
         let mut cols = Vec::with_capacity(nnz);
-        let mut vals = Vec::with_capacity(nnz);
+        let mut vals: Vec<R> = Vec::with_capacity(nnz);
         for i in 0..n {
             let (dc, dv) = d.row(i);
             let (oc, ov) = o.row(i);
@@ -348,34 +365,34 @@ impl State {
             ids.push(big(start + i as i64)?);
             for (&c, &v) in dc.iter().zip(dv) {
                 cols.push(big(start + c as i64)?);
-                vals.push(v.re().to_f64());
+                vals.push(R::from_f64(v.re().to_f64()));
             }
             for (&c, &v) in oc.iter().zip(ov) {
                 cols.push(big(garray[c as usize])?);
-                vals.push(v.re().to_f64());
+                vals.push(R::from_f64(v.re().to_f64()));
             }
         }
         let comm = self.raw_comm();
         // SAFETY: the arrays have n entries, or nnz for cols and vals, and outlive the calls.
         unsafe {
             check(
-                HYPRE_IJMatrixCreate(comm, lo, hi, lo, hi, &mut self.matrix),
+                (self.api.IJMatrixCreate)(comm, lo, hi, lo, hi, &mut self.matrix),
                 "HYPRE_IJMatrixCreate",
             )?;
             check(
-                HYPRE_IJMatrixSetObjectType(self.matrix, HYPRE_PARCSR),
+                (self.api.IJMatrixSetObjectType)(self.matrix, HYPRE_PARCSR),
                 "HYPRE_IJMatrixSetObjectType",
             )?;
             check(
-                HYPRE_IJMatrixSetDiagOffdSizes(self.matrix, dsize.as_ptr(), osize.as_ptr()),
+                (self.api.IJMatrixSetDiagOffdSizes)(self.matrix, dsize.as_ptr(), osize.as_ptr()),
                 "HYPRE_IJMatrixSetDiagOffdSizes",
             )?;
             check(
-                HYPRE_IJMatrixInitialize_v2(self.matrix, HYPRE_MEMORY_HOST),
+                (self.api.IJMatrixInitialize_v2)(self.matrix, HYPRE_MEMORY_HOST),
                 "HYPRE_IJMatrixInitialize",
             )?;
             check(
-                HYPRE_IJMatrixSetValues(
+                (self.api.IJMatrixSetValues)(
                     self.matrix,
                     int(n)?,
                     ncols.as_mut_ptr(),
@@ -386,12 +403,12 @@ impl State {
                 "HYPRE_IJMatrixSetValues",
             )?;
             check(
-                HYPRE_IJMatrixAssemble(self.matrix),
+                (self.api.IJMatrixAssemble)(self.matrix),
                 "HYPRE_IJMatrixAssemble",
             )?;
             let mut obj: *mut c_void = std::ptr::null_mut();
             check(
-                HYPRE_IJMatrixGetObject(self.matrix, &mut obj),
+                (self.api.IJMatrixGetObject)(self.matrix, &mut obj),
                 "HYPRE_IJMatrixGetObject",
             )?;
             self.a_par = obj.cast();
@@ -411,20 +428,20 @@ impl State {
             // SAFETY: v receives a new vector; the other calls take it.
             unsafe {
                 check(
-                    HYPRE_IJVectorCreate(comm, lo, hi, v),
+                    (self.api.IJVectorCreate)(comm, lo, hi, v),
                     "HYPRE_IJVectorCreate",
                 )?;
                 check(
-                    HYPRE_IJVectorSetObjectType(*v, HYPRE_PARCSR),
+                    (self.api.IJVectorSetObjectType)(*v, HYPRE_PARCSR),
                     "HYPRE_IJVectorSetObjectType",
                 )?;
                 check(
-                    HYPRE_IJVectorInitializeShell(*v),
+                    (self.api.IJVectorInitializeShell)(*v),
                     "HYPRE_IJVectorInitializeShell",
                 )?;
                 let mut obj: *mut c_void = std::ptr::null_mut();
                 check(
-                    HYPRE_IJVectorGetObject(*v, &mut obj),
+                    (self.api.IJVectorGetObject)(*v, &mut obj),
                     "HYPRE_IJVectorGetObject",
                 )?;
                 *par = obj.cast();
@@ -437,9 +454,10 @@ impl State {
     /// hypre's GPU settings on the device.
     fn solver(&mut self, o: &Config, device: bool) -> Result<()> {
         // SAFETY: HYPRE_BoomerAMGCreate writes a new solver.
-        let code = unsafe { HYPRE_BoomerAMGCreate(&mut self.solver) };
+        let code = unsafe { (self.api.BoomerAMGCreate)(&mut self.solver) };
         check(code, "HYPRE_BoomerAMGCreate")?;
         let s = self.solver;
+        let api = self.api;
         let i = |v: u32| -> Result<HYPRE_Int> { int(v as usize) };
         let cycle = match o.cycle {
             super::Cycle::V => 1,
@@ -486,55 +504,45 @@ impl State {
         let sweeps = [o.sweeps, o.sweeps, o.coarse_sweeps];
         macro_rules! set {
             ($f:ident($($v:expr),+)) => {
-                check($f(s, $($v),+), stringify!($f))?
+                check((api.$f)(s, $($v),+), stringify!($f))?
             };
         }
         // SAFETY: s is the solver created above; the setters take values only.
         unsafe {
-            set!(HYPRE_BoomerAMGSetCycleType(cycle));
-            set!(HYPRE_BoomerAMGSetMaxIter(i(o.cycles)?));
-            set!(HYPRE_BoomerAMGSetTol(0.0));
-            set!(HYPRE_BoomerAMGSetMaxLevels(i(o.max_levels)?));
-            set!(HYPRE_BoomerAMGSetMaxCoarseSize(i(o.coarse_size)?));
-            set!(HYPRE_BoomerAMGSetCoarsenType(coarsening.code() as HYPRE_Int));
-            set!(HYPRE_BoomerAMGSetStrongThreshold(o.strong_threshold));
-            set!(HYPRE_BoomerAMGSetMaxRowSum(o.max_row_sum));
-            set!(HYPRE_BoomerAMGSetAggNumLevels(i(o.aggressive_levels)?));
-            set!(HYPRE_BoomerAMGSetNumPaths(i(o.aggressive_paths)?));
-            set!(HYPRE_BoomerAMGSetInterpType(
-                o.interpolation.code() as HYPRE_Int
-            ));
-            set!(HYPRE_BoomerAMGSetPMaxElmts(i(o.interp_max_entries)?));
-            set!(HYPRE_BoomerAMGSetTruncFactor(o.interp_trunc));
+            set!(BoomerAMGSetCycleType(cycle));
+            set!(BoomerAMGSetMaxIter(i(o.cycles)?));
+            set!(BoomerAMGSetTol(R::from_f64(0.0)));
+            set!(BoomerAMGSetMaxLevels(i(o.max_levels)?));
+            set!(BoomerAMGSetMaxCoarseSize(i(o.coarse_size)?));
+            set!(BoomerAMGSetCoarsenType(coarsening.code() as HYPRE_Int));
+            set!(BoomerAMGSetStrongThreshold(R::from_f64(o.strong_threshold)));
+            set!(BoomerAMGSetMaxRowSum(R::from_f64(o.max_row_sum)));
+            set!(BoomerAMGSetAggNumLevels(i(o.aggressive_levels)?));
+            set!(BoomerAMGSetNumPaths(i(o.aggressive_paths)?));
+            set!(BoomerAMGSetInterpType(o.interpolation.code() as HYPRE_Int));
+            set!(BoomerAMGSetPMaxElmts(i(o.interp_max_entries)?));
+            set!(BoomerAMGSetTruncFactor(R::from_f64(o.interp_trunc)));
             for (k, (sm, n)) in (1..).zip(smoothers.into_iter().zip(sweeps)) {
-                set!(HYPRE_BoomerAMGSetCycleRelaxType(sm.code() as HYPRE_Int, k));
-                set!(HYPRE_BoomerAMGSetCycleNumSweeps(i(n)?, k));
+                set!(BoomerAMGSetCycleRelaxType(sm.code() as HYPRE_Int, k));
+                set!(BoomerAMGSetCycleNumSweeps(i(n)?, k));
             }
-            set!(HYPRE_BoomerAMGSetRelaxOrder(HYPRE_Int::from(
-                o.cf_relaxation
+            set!(BoomerAMGSetRelaxOrder(HYPRE_Int::from(o.cf_relaxation)));
+            set!(BoomerAMGSetRelaxWt(R::from_f64(
+                o.smoother_weight.unwrap_or(1.0)
             )));
-            set!(HYPRE_BoomerAMGSetRelaxWt(o.smoother_weight.unwrap_or(1.0)));
-            set!(HYPRE_BoomerAMGSetOuterWt(o.outer_weight.unwrap_or(1.0)));
-            set!(HYPRE_BoomerAMGSetNumFunctions(i(o
-                .components
-                .unwrap_or(1))?));
-            set!(HYPRE_BoomerAMGSetPrintLevel(i(o.print_level)?));
+            set!(BoomerAMGSetOuterWt(R::from_f64(
+                o.outer_weight.unwrap_or(1.0)
+            )));
+            set!(BoomerAMGSetNumFunctions(i(o.components.unwrap_or(1))?));
+            set!(BoomerAMGSetPrintLevel(i(o.print_level)?));
             // hypre's choices for GPUs, as PCHYPRE's: the transposes kept for the Galerkin
             // product, which takes two steps, and aggressive coarsening's interpolation.
             let gpu = HYPRE_Int::from(device);
-            set!(HYPRE_BoomerAMGSetKeepTranspose(gpu));
-            set!(HYPRE_BoomerAMGSetModuleRAP2(gpu));
-            set!(HYPRE_BoomerAMGSetAggInterpType(if device { 7 } else { 4 }));
+            set!(BoomerAMGSetKeepTranspose(gpu));
+            set!(BoomerAMGSetModuleRAP2(gpu));
+            set!(BoomerAMGSetAggInterpType(if device { 7 } else { 4 }));
         }
         Ok(())
-    }
-
-    /// Solves with BoomerAMG from a zero guess, `y = B x`, in place in `x` and `y`.
-    fn apply(&mut self, x: &[f64], y: &mut [f64]) -> Result<()> {
-        y.fill(0.0);
-        place(false)?;
-        // SAFETY: x and y have the local size of the vectors.
-        unsafe { self.solve(x.as_ptr().cast_mut(), y.as_mut_ptr()) }
     }
 
     /// Solves with BoomerAMG, `y = B x`, from the guess in `y`, with the vectors at `x` and `y`
@@ -544,14 +552,20 @@ impl State {
     ///
     /// `x` and `y` must address the local entries of the vectors there, which do not own them
     /// and only hold them until the end of this call. hypre reads but never writes `x`.
-    unsafe fn solve(&mut self, x: *mut f64, y: *mut f64) -> Result<()> {
+    unsafe fn solve(&mut self, x: *mut R, y: *mut R) -> Result<()> {
         // SAFETY: by the caller's contract.
         unsafe {
-            check(HYPRE_IJVectorSetData(self.b, x), "HYPRE_IJVectorSetData")?;
-            check(HYPRE_IJVectorSetData(self.x, y), "HYPRE_IJVectorSetData")?;
-            let code = HYPRE_BoomerAMGSolve(self.solver, self.a_par, self.b_par, self.x_par);
-            HYPRE_IJVectorSetData(self.b, std::ptr::null_mut());
-            HYPRE_IJVectorSetData(self.x, std::ptr::null_mut());
+            check(
+                (self.api.IJVectorSetData)(self.b, x),
+                "HYPRE_IJVectorSetData",
+            )?;
+            check(
+                (self.api.IJVectorSetData)(self.x, y),
+                "HYPRE_IJVectorSetData",
+            )?;
+            let code = (self.api.BoomerAMGSolve)(self.solver, self.a_par, self.b_par, self.x_par);
+            (self.api.IJVectorSetData)(self.b, std::ptr::null_mut());
+            (self.api.IJVectorSetData)(self.x, std::ptr::null_mut());
             if code == HYPRE_ERROR_CONV {
                 HYPRE_ClearAllErrors();
                 return Ok(());
@@ -561,17 +575,81 @@ impl State {
     }
 }
 
-/// `v` as `f64`, when `T` is `f64`.
-fn as_f64<T: Scalar>(v: &[T]) -> Option<&[f64]> {
-    // SAFETY: T is f64, checked by TypeId.
-    (TypeId::of::<T>() == TypeId::of::<f64>())
-        .then(|| unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len()) })
+/// hypre's objects in either precision.
+enum Hypre {
+    F32(State<f32>),
+    F64(State<f64>),
 }
 
-fn as_f64_mut<T: Scalar>(v: &mut [T]) -> Option<&mut [f64]> {
-    // SAFETY: T is f64, checked by TypeId.
-    (TypeId::of::<T>() == TypeId::of::<f64>())
-        .then(|| unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), v.len()) })
+/// The real types hypre computes in, with where this preconditioner keeps their objects.
+trait Slot: HypreReal {
+    fn wrap(s: State<Self>) -> Hypre;
+    #[cfg(all(feature = "cuda", hypre_gpu))]
+    fn pattern(p: &mut BoomerAmg) -> &mut Option<DevicePattern<Self>>;
+}
+
+impl Slot for f32 {
+    fn wrap(s: State<f32>) -> Hypre {
+        Hypre::F32(s)
+    }
+    #[cfg(all(feature = "cuda", hypre_gpu))]
+    fn pattern(p: &mut BoomerAmg) -> &mut Option<DevicePattern<f32>> {
+        &mut p.pattern32
+    }
+}
+
+impl Slot for f64 {
+    fn wrap(s: State<f64>) -> Hypre {
+        Hypre::F64(s)
+    }
+    #[cfg(all(feature = "cuda", hypre_gpu))]
+    fn pattern(p: &mut BoomerAmg) -> &mut Option<DevicePattern<f64>> {
+        &mut p.pattern64
+    }
+}
+
+impl BoomerAmg {
+    /// Sets up hypre in precision `R`, which is `T`'s.
+    #[track_caller]
+    fn setup_in<T: Scalar, R: Slot>(&mut self, pmat: &CsrMat<T>, device: bool) -> Result<Hypre> {
+        let comm = pmat.comm();
+        let hcomm = comm.dup()?;
+        let config = self.config;
+        #[cfg(not(all(feature = "cuda", hypre_gpu)))]
+        let _ = device;
+        #[cfg(all(feature = "cuda", hypre_gpu))]
+        {
+            let pattern = if device {
+                if !R::pattern(self).as_ref().is_some_and(|p| p.matches(pmat)) {
+                    *R::pattern(self) = None;
+                    *R::pattern(self) = Some(comm.all_ok(DevicePattern::<R>::new(pmat))?);
+                }
+                let p = R::pattern(self).as_ref().expect("made above");
+                // SAFETY: the sources index the blocks' entries, and the values hold one per
+                // source.
+                comm.all_ok(unsafe { pmat.gather_device_values(&p.src, p.values.ptr()) })?;
+                // hypre computes on its own streams.
+                let cuda = comm.device().cuda().expect("checked by the layout");
+                comm.all_ok(cuda.synchronize())?;
+                Some(p)
+            } else {
+                None
+            };
+            let state = comm.all_ok(
+                initialize().and_then(|()| State::<R>::new(hcomm, pmat, &config, pattern)),
+            )?;
+            if let Some(cuda) = comm.device().cuda().filter(|_| device) {
+                comm.all_ok(cuda.synchronize())?;
+            }
+            Ok(R::wrap(state))
+        }
+        #[cfg(not(all(feature = "cuda", hypre_gpu)))]
+        {
+            let state =
+                comm.all_ok(initialize().and_then(|()| State::<R>::new(hcomm, pmat, &config)))?;
+            Ok(R::wrap(state))
+        }
+    }
 }
 
 impl<T: Scalar> Pc<T> for BoomerAmg {
@@ -595,10 +673,11 @@ impl<T: Scalar> Pc<T> for BoomerAmg {
             Unsupported,
             "hypre runs in CUDA memory only when built for GPUs, with oxpetsc's cuda feature"
         );
+        let single = TypeId::of::<T>() == TypeId::of::<f32>();
         ensure!(
-            !device || TypeId::of::<T>() == TypeId::of::<f64>(),
+            single || TypeId::of::<T>() == TypeId::of::<f64>(),
             Unsupported,
-            "hypre in CUDA memory needs f64, not {}",
+            "hypre needs f32 or f64, not {}",
             T::NAME
         );
         let comm = pmat.comm();
@@ -610,36 +689,11 @@ impl<T: Scalar> Pc<T> for BoomerAmg {
         self.config.check()?;
         let _e = log_event!("PCSetUp");
         self.state = None;
-        let hcomm = comm.dup()?;
-        #[cfg(all(feature = "cuda", hypre_gpu))]
-        let state = {
-            let pattern = if device {
-                if !self.pattern.as_ref().is_some_and(|p| p.matches(pmat)) {
-                    self.pattern = None;
-                    self.pattern = Some(comm.all_ok(DevicePattern::new(pmat))?);
-                }
-                let p = self.pattern.as_ref().expect("made above");
-                // SAFETY: the sources index the blocks' entries, and the values hold one per
-                // source.
-                comm.all_ok(unsafe { pmat.gather_device_values(&p.src, p.values.ptr()) })?;
-                // hypre computes on its own streams.
-                let cuda = comm.device().cuda().expect("checked by the layout");
-                comm.all_ok(cuda.synchronize())?;
-                Some(p)
-            } else {
-                None
-            };
-            let state = comm.all_ok(
-                initialize().and_then(|()| State::new(hcomm, pmat, &self.config, pattern)),
-            )?;
-            if let Some(cuda) = comm.device().cuda().filter(|_| device) {
-                comm.all_ok(cuda.synchronize())?;
-            }
-            state
+        let state = if single {
+            self.setup_in::<T, f32>(pmat, device)?
+        } else {
+            self.setup_in::<T, f64>(pmat, device)?
         };
-        #[cfg(not(all(feature = "cuda", hypre_gpu)))]
-        let state =
-            comm.all_ok(initialize().and_then(|()| State::new(hcomm, pmat, &self.config)))?;
         self.state = Some((pmat.rows().clone(), Mutex::new(state)));
         Ok(())
     }
@@ -670,22 +724,25 @@ impl<T: Scalar> Pc<T> for BoomerAmg {
             y.set(T::zero());
             cuda.synchronize()?;
             place(true)?;
-            // SAFETY: the vectors hold the local entries of f64 (checked at setup) in CUDA
+            // SAFETY: the vectors hold the local entries of T (f32 or f64, as at setup) in CUDA
             // memory, hypre's memory location.
-            unsafe { s.solve(src as *mut f64, dst as *mut f64)? };
+            unsafe {
+                match &mut *s {
+                    Hypre::F32(s) => s.solve(src as *mut f32, dst as *mut f32)?,
+                    Hypre::F64(s) => s.solve(src as *mut f64, dst as *mut f64)?,
+                }
+            }
             return cuda.synchronize();
         }
         let (xs, ys) = (x.cpu()?, y.cpu_mut()?);
-        match (as_f64(xs), as_f64_mut(ys)) {
-            (Some(xs), Some(ys)) => s.apply(xs, ys),
-            _ => {
-                let b: Vec<f64> = xs.iter().map(|v| v.re().to_f64()).collect();
-                let mut out = vec![0.0; ys.len()];
-                s.apply(&b, &mut out)?;
-                for (y, v) in ys.iter_mut().zip(out) {
-                    *y = T::from_f64(v);
-                }
-                Ok(())
+        ys.fill(T::zero());
+        place(false)?;
+        // SAFETY: T is the precision of the state, as at setup, and the slices have the local
+        // size of the vectors.
+        unsafe {
+            match &mut *s {
+                Hypre::F32(s) => s.solve(xs.as_ptr() as *mut f32, ys.as_mut_ptr() as *mut f32),
+                Hypre::F64(s) => s.solve(xs.as_ptr() as *mut f64, ys.as_mut_ptr() as *mut f64),
             }
         }
     }

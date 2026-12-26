@@ -13,8 +13,6 @@ pub(crate) type HYPRE_Int = i32;
 pub(crate) type HYPRE_BigInt = i64;
 #[cfg(not(any(hypre_bigint, hypre_mixedint)))]
 pub(crate) type HYPRE_BigInt = i32;
-pub(crate) type HYPRE_Real = f64;
-pub(crate) type HYPRE_Complex = f64;
 
 #[repr(C)]
 pub(crate) struct Opaque {
@@ -44,98 +42,108 @@ unsafe extern "C" {
     pub(crate) fn HYPRE_SetSpGemmUseVendor(use_vendor: HYPRE_Int) -> HYPRE_Int;
     pub(crate) fn HYPRE_DescribeError(code: HYPRE_Int, descr: *mut c_char);
     pub(crate) fn HYPRE_ClearAllErrors() -> HYPRE_Int;
+}
 
-    pub(crate) fn HYPRE_IJMatrixCreate(
-        comm: MPI_Comm,
-        ilower: HYPRE_BigInt,
-        iupper: HYPRE_BigInt,
-        jlower: HYPRE_BigInt,
-        jupper: HYPRE_BigInt,
-        matrix: *mut HYPRE_IJMatrix,
-    ) -> HYPRE_Int;
-    pub(crate) fn HYPRE_IJMatrixDestroy(matrix: HYPRE_IJMatrix) -> HYPRE_Int;
-    pub(crate) fn HYPRE_IJMatrixSetObjectType(matrix: HYPRE_IJMatrix, ty: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_IJMatrixSetDiagOffdSizes(
-        matrix: HYPRE_IJMatrix,
-        diag_sizes: *const HYPRE_Int,
-        offd_sizes: *const HYPRE_Int,
-    ) -> HYPRE_Int;
-    pub(crate) fn HYPRE_IJMatrixInitialize_v2(matrix: HYPRE_IJMatrix, location: i32) -> HYPRE_Int;
-    pub(crate) fn HYPRE_IJMatrixSetValues(
-        matrix: HYPRE_IJMatrix,
-        nrows: HYPRE_Int,
-        ncols: *mut HYPRE_Int,
-        rows: *const HYPRE_BigInt,
-        cols: *const HYPRE_BigInt,
-        values: *const HYPRE_Complex,
-    ) -> HYPRE_Int;
-    pub(crate) fn HYPRE_IJMatrixAssemble(matrix: HYPRE_IJMatrix) -> HYPRE_Int;
-    pub(crate) fn HYPRE_IJMatrixGetObject(
-        matrix: HYPRE_IJMatrix,
-        object: *mut *mut c_void,
-    ) -> HYPRE_Int;
+/// A real type hypre computes in: `f64` always, and `f32` when hypre is built with mixed
+/// precision (`hypre_mp`), which gives every function `_flt` and `_dbl` variants.
+pub(crate) trait HypreReal: Copy + Default + 'static {
+    /// The functions of hypre in this precision.
+    const API: Option<&'static Api<Self>>;
+    fn from_f64(v: f64) -> Self;
+}
 
-    pub(crate) fn HYPRE_IJVectorCreate(
-        comm: MPI_Comm,
-        jlower: HYPRE_BigInt,
-        jupper: HYPRE_BigInt,
-        vector: *mut HYPRE_IJVector,
-    ) -> HYPRE_Int;
-    pub(crate) fn HYPRE_IJVectorDestroy(vector: HYPRE_IJVector) -> HYPRE_Int;
-    pub(crate) fn HYPRE_IJVectorSetObjectType(vector: HYPRE_IJVector, ty: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_IJVectorInitializeShell(vector: HYPRE_IJVector) -> HYPRE_Int;
-    pub(crate) fn HYPRE_IJVectorSetData(
-        vector: HYPRE_IJVector,
-        data: *mut HYPRE_Complex,
-    ) -> HYPRE_Int;
-    pub(crate) fn HYPRE_IJVectorGetObject(
-        vector: HYPRE_IJVector,
-        object: *mut *mut c_void,
-    ) -> HYPRE_Int;
+impl HypreReal for f64 {
+    const API: Option<&'static Api<f64>> = Some(&dbl::API);
+    fn from_f64(v: f64) -> f64 {
+        v
+    }
+}
 
-    pub(crate) fn HYPRE_BoomerAMGCreate(solver: *mut HYPRE_Solver) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGDestroy(solver: HYPRE_Solver) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetup(
-        solver: HYPRE_Solver,
-        a: HYPRE_ParCSRMatrix,
-        b: HYPRE_ParVector,
-        x: HYPRE_ParVector,
-    ) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSolve(
-        solver: HYPRE_Solver,
-        a: HYPRE_ParCSRMatrix,
-        b: HYPRE_ParVector,
-        x: HYPRE_ParVector,
-    ) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetCycleType(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetMaxLevels(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetMaxIter(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetTol(s: HYPRE_Solver, v: HYPRE_Real) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetTruncFactor(s: HYPRE_Solver, v: HYPRE_Real) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetStrongThreshold(s: HYPRE_Solver, v: HYPRE_Real) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetMaxRowSum(s: HYPRE_Solver, v: HYPRE_Real) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetAggNumLevels(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetPMaxElmts(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetNumPaths(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetCycleNumSweeps(
-        s: HYPRE_Solver,
-        v: HYPRE_Int,
-        k: HYPRE_Int,
-    ) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetMaxCoarseSize(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetCoarsenType(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetRelaxOrder(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetInterpType(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetCycleRelaxType(
-        s: HYPRE_Solver,
-        v: HYPRE_Int,
-        k: HYPRE_Int,
-    ) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetNumFunctions(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetRelaxWt(s: HYPRE_Solver, v: HYPRE_Real) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetOuterWt(s: HYPRE_Solver, v: HYPRE_Real) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetPrintLevel(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetKeepTranspose(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetModuleRAP2(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
-    pub(crate) fn HYPRE_BoomerAMGSetAggInterpType(s: HYPRE_Solver, v: HYPRE_Int) -> HYPRE_Int;
+impl HypreReal for f32 {
+    #[cfg(hypre_mp)]
+    const API: Option<&'static Api<f32>> = Some(&flt::API);
+    #[cfg(not(hypre_mp))]
+    const API: Option<&'static Api<f32>> = None;
+    fn from_f64(v: f64) -> f32 {
+        v as f32
+    }
+}
+
+macro_rules! hypre_api {
+    ($($name:ident = $sym:literal ($($arg:ty),*);)*) => {
+        /// The functions that depend on hypre's precision `R`.
+        pub(crate) struct Api<R: 'static> {
+            $(pub(crate) $name: unsafe extern "C" fn($($arg),*) -> HYPRE_Int,)*
+        }
+
+        mod dbl {
+            use super::*;
+            type R = f64;
+            unsafe extern "C" {
+                $(
+                    #[cfg_attr(hypre_mp, link_name = concat!($sym, "_dbl"))]
+                    #[cfg_attr(not(hypre_mp), link_name = $sym)]
+                    fn $name($(_: $arg),*) -> HYPRE_Int;
+                )*
+            }
+            pub(super) static API: Api<f64> = Api { $($name,)* };
+        }
+
+        #[cfg(hypre_mp)]
+        mod flt {
+            use super::*;
+            type R = f32;
+            unsafe extern "C" {
+                $(
+                    #[link_name = concat!($sym, "_flt")]
+                    fn $name($(_: $arg),*) -> HYPRE_Int;
+                )*
+            }
+            pub(super) static API: Api<f32> = Api { $($name,)* };
+        }
+    };
+}
+
+hypre_api! {
+    IJMatrixCreate = "HYPRE_IJMatrixCreate"(MPI_Comm, HYPRE_BigInt, HYPRE_BigInt, HYPRE_BigInt, HYPRE_BigInt, *mut HYPRE_IJMatrix);
+    IJMatrixDestroy = "HYPRE_IJMatrixDestroy"(HYPRE_IJMatrix);
+    IJMatrixSetObjectType = "HYPRE_IJMatrixSetObjectType"(HYPRE_IJMatrix, HYPRE_Int);
+    IJMatrixSetDiagOffdSizes = "HYPRE_IJMatrixSetDiagOffdSizes"(HYPRE_IJMatrix, *const HYPRE_Int, *const HYPRE_Int);
+    IJMatrixInitialize_v2 = "HYPRE_IJMatrixInitialize_v2"(HYPRE_IJMatrix, i32);
+    IJMatrixSetValues = "HYPRE_IJMatrixSetValues"(HYPRE_IJMatrix, HYPRE_Int, *mut HYPRE_Int, *const HYPRE_BigInt, *const HYPRE_BigInt, *const R);
+    IJMatrixAssemble = "HYPRE_IJMatrixAssemble"(HYPRE_IJMatrix);
+    IJMatrixGetObject = "HYPRE_IJMatrixGetObject"(HYPRE_IJMatrix, *mut *mut c_void);
+    IJVectorCreate = "HYPRE_IJVectorCreate"(MPI_Comm, HYPRE_BigInt, HYPRE_BigInt, *mut HYPRE_IJVector);
+    IJVectorDestroy = "HYPRE_IJVectorDestroy"(HYPRE_IJVector);
+    IJVectorSetObjectType = "HYPRE_IJVectorSetObjectType"(HYPRE_IJVector, HYPRE_Int);
+    IJVectorInitializeShell = "HYPRE_IJVectorInitializeShell"(HYPRE_IJVector);
+    IJVectorSetData = "HYPRE_IJVectorSetData"(HYPRE_IJVector, *mut R);
+    IJVectorGetObject = "HYPRE_IJVectorGetObject"(HYPRE_IJVector, *mut *mut c_void);
+    BoomerAMGCreate = "HYPRE_BoomerAMGCreate"(*mut HYPRE_Solver);
+    BoomerAMGDestroy = "HYPRE_BoomerAMGDestroy"(HYPRE_Solver);
+    BoomerAMGSetup = "HYPRE_BoomerAMGSetup"(HYPRE_Solver, HYPRE_ParCSRMatrix, HYPRE_ParVector, HYPRE_ParVector);
+    BoomerAMGSolve = "HYPRE_BoomerAMGSolve"(HYPRE_Solver, HYPRE_ParCSRMatrix, HYPRE_ParVector, HYPRE_ParVector);
+    BoomerAMGSetCycleType = "HYPRE_BoomerAMGSetCycleType"(HYPRE_Solver, HYPRE_Int);
+    BoomerAMGSetMaxLevels = "HYPRE_BoomerAMGSetMaxLevels"(HYPRE_Solver, HYPRE_Int);
+    BoomerAMGSetMaxIter = "HYPRE_BoomerAMGSetMaxIter"(HYPRE_Solver, HYPRE_Int);
+    BoomerAMGSetTol = "HYPRE_BoomerAMGSetTol"(HYPRE_Solver, R);
+    BoomerAMGSetTruncFactor = "HYPRE_BoomerAMGSetTruncFactor"(HYPRE_Solver, R);
+    BoomerAMGSetStrongThreshold = "HYPRE_BoomerAMGSetStrongThreshold"(HYPRE_Solver, R);
+    BoomerAMGSetMaxRowSum = "HYPRE_BoomerAMGSetMaxRowSum"(HYPRE_Solver, R);
+    BoomerAMGSetAggNumLevels = "HYPRE_BoomerAMGSetAggNumLevels"(HYPRE_Solver, HYPRE_Int);
+    BoomerAMGSetPMaxElmts = "HYPRE_BoomerAMGSetPMaxElmts"(HYPRE_Solver, HYPRE_Int);
+    BoomerAMGSetNumPaths = "HYPRE_BoomerAMGSetNumPaths"(HYPRE_Solver, HYPRE_Int);
+    BoomerAMGSetCycleNumSweeps = "HYPRE_BoomerAMGSetCycleNumSweeps"(HYPRE_Solver, HYPRE_Int, HYPRE_Int);
+    BoomerAMGSetMaxCoarseSize = "HYPRE_BoomerAMGSetMaxCoarseSize"(HYPRE_Solver, HYPRE_Int);
+    BoomerAMGSetCoarsenType = "HYPRE_BoomerAMGSetCoarsenType"(HYPRE_Solver, HYPRE_Int);
+    BoomerAMGSetRelaxOrder = "HYPRE_BoomerAMGSetRelaxOrder"(HYPRE_Solver, HYPRE_Int);
+    BoomerAMGSetInterpType = "HYPRE_BoomerAMGSetInterpType"(HYPRE_Solver, HYPRE_Int);
+    BoomerAMGSetCycleRelaxType = "HYPRE_BoomerAMGSetCycleRelaxType"(HYPRE_Solver, HYPRE_Int, HYPRE_Int);
+    BoomerAMGSetNumFunctions = "HYPRE_BoomerAMGSetNumFunctions"(HYPRE_Solver, HYPRE_Int);
+    BoomerAMGSetRelaxWt = "HYPRE_BoomerAMGSetRelaxWt"(HYPRE_Solver, R);
+    BoomerAMGSetOuterWt = "HYPRE_BoomerAMGSetOuterWt"(HYPRE_Solver, R);
+    BoomerAMGSetPrintLevel = "HYPRE_BoomerAMGSetPrintLevel"(HYPRE_Solver, HYPRE_Int);
+    BoomerAMGSetKeepTranspose = "HYPRE_BoomerAMGSetKeepTranspose"(HYPRE_Solver, HYPRE_Int);
+    BoomerAMGSetModuleRAP2 = "HYPRE_BoomerAMGSetModuleRAP2"(HYPRE_Solver, HYPRE_Int);
+    BoomerAMGSetAggInterpType = "HYPRE_BoomerAMGSetAggInterpType"(HYPRE_Solver, HYPRE_Int);
 }

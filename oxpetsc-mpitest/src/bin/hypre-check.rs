@@ -1,5 +1,5 @@
 //! Checks hypre's BoomerAMG on the 2-D Laplacian: CG converges in a few iterations in double and
-//! single precision, setup repeats after the matrix changes, settings are checked, and complex
+//! single precision (with a mixed-precision hypre), setup repeats after the matrix changes, settings are checked, and complex
 //! scalars are refused.
 //! Run it with any number of processes.
 
@@ -79,12 +79,19 @@ fn main() -> Result<()> {
     config.smoother = Some(Smoother::HybridGs);
     let mut ksp = Ksp::<f32>::new(comm);
     ksp.set_rtol(1e-5)?.set_pc(Box::new(BoomerAmg::new(config)));
-    let (its32, err) = solve(&mut ksp, &laplacian::<f32>(&layout, n, 0.0)?)?;
-    ensure!(
-        its32 <= 40 && err < 1e-2,
-        NotConverged,
-        "f32: {its32} iterations, error {err:e}"
-    );
+    // hypre in single precision needs a mixed-precision build; without one, f32 is refused.
+    let its32 = match solve(&mut ksp, &laplacian::<f32>(&layout, n, 0.0)?) {
+        Ok((its32, err)) => {
+            ensure!(
+                its32 <= 40 && err < 1e-2,
+                NotConverged,
+                "f32: {its32} iterations, error {err:e}"
+            );
+            its32
+        }
+        Err(e) if e.kind() == ErrorKind::Unsupported => 0,
+        Err(e) => return Err(e),
+    };
 
     config.cycles = 0;
     let mut ksp = Ksp::<f64>::new(comm);
@@ -107,7 +114,7 @@ fn main() -> Result<()> {
 
     if comm.rank() == 0 {
         println!(
-            "hypre-check: ok on {} processes, iterations {its} {its_shifted} {its32}",
+            "hypre-check: ok on {} processes, iterations {its} {its_shifted} {its32} (0: no f32)",
             comm.size()
         );
     }

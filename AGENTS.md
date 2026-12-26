@@ -47,6 +47,9 @@ published.
   from the `nvidia-cudss-cu12` wheel; it needs the CUDA lib64 on `LD_LIBRARY_PATH`.
 - hypre comparisons and timing: `PETSC_ARCH=arch-leapfrog-cuda-opt` (hypre 3.2.1 built with
   CUDA; oxpetsc runs it on the host). `HYPRE_DIR` is the same directory.
+- BoomerAMG in f32 (`scripts/compare-single.sh` with `ONLY=boomeramg`): `HYPRE_DIR=$HOME/soft/hypre-mp`,
+  hypre 3.2.1 from the same source with `-DHYPRE_ENABLE_MIXED_PRECISION=ON -DHYPRE_ENABLE_CUDA=ON
+  -DHYPRE_ENABLE_GPU_AWARE_MPI=ON`, built out of tree; f64 runs use either.
 
 ## Commands
 

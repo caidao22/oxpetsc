@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 fn main() {
-    println!("cargo::rustc-check-cfg=cfg(hypre_bigint, hypre_mixedint, hypre_gpu)");
+    println!("cargo::rustc-check-cfg=cfg(hypre_bigint, hypre_mixedint, hypre_gpu, hypre_mp)");
     println!("cargo::rerun-if-env-changed=HYPRE_DIR");
     if std::env::var_os("CARGO_FEATURE_HYPRE").is_none() {
         return;
@@ -22,17 +22,17 @@ fn main() {
             w.next() == Some("#define") && w.next() == Some(name)
         })
     };
-    for name in [
-        "HYPRE_SINGLE",
-        "HYPRE_LONG_DOUBLE",
-        "HYPRE_COMPLEX",
-        "HYPRE_MIXED_PRECISION",
-    ] {
+    // A mixed-precision hypre has every function in `_flt` and `_dbl` variants.
+    for name in ["HYPRE_SINGLE", "HYPRE_LONG_DOUBLE", "HYPRE_COMPLEX"] {
         assert!(
             !defined(name),
-            "oxpetsc needs hypre with double real scalars, but {} defines {name}",
+            "oxpetsc needs hypre with double real scalars (or mixed precision), but {} defines \
+             {name}",
             config.display()
         );
+    }
+    if defined("HYPRE_MIXED_PRECISION") {
+        println!("cargo::rustc-cfg=hypre_mp");
     }
     // HYPRE_IJVectorSetData, which lends oxpetsc's vectors to hypre, came in 2.33.
     let release = text.lines().find_map(|l| {

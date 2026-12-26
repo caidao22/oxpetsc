@@ -39,6 +39,8 @@ Changes that users see. oxpetsc has not had a release yet.
   does, and `Ksp::set_transpose_null_space` from the right-hand side. SNES takes it from the
   problem (`NonlinearProblem::null_space`). Multigrid borders its coarse LU with it
   (`Pc::set_null_space`).
+- BoomerAMG in single precision, on the host and the GPU, with a hypre built with
+  `-DHYPRE_ENABLE_MIXED_PRECISION=ON`; a double-only hypre still works for f64.
 - Preconditioners in single precision inside a double-precision solve (`-pc_precision single`),
   also on the GPU. Examples take `-scalar f32|f64`; pointwise and finite element GPU kernels
   run in single precision. `-pc_precision single` with multigrid, smoothed aggregation, field

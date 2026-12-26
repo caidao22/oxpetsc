@@ -220,7 +220,8 @@ cargo run --release --no-default-features --example ex2 -- -ksp_type cg -pc_type
 sparse direct solvers (`-pc_type (lu|cholesky)`, built on the pure-Rust faer crate), which
 `--features oxpetsc/faer` adds back. `--features oxpetsc/hypre` adds hypre's BoomerAMG
 (`-pc_type boomeramg`) from the hypre 2.33 or later installation in `HYPRE_DIR`, whose `lib`
-must be on `LD_LIBRARY_PATH` at run time. The default build uses MPI, found through `mpicc` or
+must be on `LD_LIBRARY_PATH` at run time (BoomerAMG in `f32` needs one built with
+`-DHYPRE_ENABLE_MIXED_PRECISION=ON`). The default build uses MPI, found through `mpicc` or
 `MPI_PKG_CONFIG`, and needs `libclang`:
 
 ```sh

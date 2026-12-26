@@ -1612,8 +1612,14 @@ this one has one. GPU-aware MPI came in G3.
   mode against our own f64 GPU run, leaving out precision-sensitive configurations (`-rho`,
   Jacobi at large `-grashof`). `-pc_precision single` applies to local preconditioners (Jacobi,
   ILU, LU, Cholesky, block Jacobi, Schwarz); multigrid, smoothed aggregation, field split, and
-  BoomerAMG refuse it and run in the solve's precision (`-scalar f32`). hypre is built in
-  double, so BoomerAMG on the GPU needs `-scalar f64`; it returns `Unsupported` in f32.
+  BoomerAMG refuse it and run in the solve's precision (`-scalar f32`). BoomerAMG in
+  f32 needs a hypre built for mixed precision (`-DHYPRE_ENABLE_MIXED_PRECISION=ON`, which adds
+  `_flt` and `_dbl` variants of every function; `build.rs` sets `hypre_mp` from its
+  `HYPRE_config.h`); with a double-only hypre it returns `Unsupported` in f32. The binding
+  holds one function table per precision (`Api<R>` in `boomeramg/ffi.rs`), and hypre runs in
+  the solve's precision on the host and the GPU, so the f32 vectors need no copy. ex2 matches
+  its own f64 GPU run in 54 f32 BoomerAMG configurations (`ONLY=boomeramg` with
+  `HYPRE_DIR=... scripts/compare-single.sh`).
 - `oxpetsc_vec::cuda` (`oxpetsc::cuda`) gives other crates `DeviceArray`, `launch`, and the CUDA C
   header with the complex type, which the matrix kernels use.
 - ex2 with CG, GMRES, or FGMRES and Jacobi or no preconditioner runs with `-device cuda` on 1 to
