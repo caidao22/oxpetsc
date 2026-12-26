@@ -901,8 +901,8 @@ impl<T: Scalar> Vector<T> {
     pub fn cast_from<U: Scalar>(&mut self, x: &Vector<U>) -> Result<()> {
         self.check(x)?;
         #[cfg(feature = "cuda")]
-        if self.dev.is_some() {
-            self.dev = Some(dev(x).cast::<T>());
+        if let Some(d) = &mut self.dev {
+            dev(x).cast_into(d);
             return Ok(());
         }
         self.data

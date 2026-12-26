@@ -973,7 +973,14 @@ impl DevVec {
 
     /// A copy converted to `U`, as [`Scalar::cast`].
     pub(crate) fn cast<U: Scalar>(&self) -> DevVec {
-        let out = DevVec::zeros::<U>(&self.cuda, self.len);
+        let mut out = DevVec::zeros::<U>(&self.cuda, self.len);
+        self.cast_into(&mut out);
+        out
+    }
+
+    /// Converts the entries into `out`, which has the same length.
+    pub(crate) fn cast_into(&self, out: &mut DevVec) {
+        assert_eq!(self.len, out.len, "cast_into needs equal lengths");
         let name = format!("cast_{}{}", self.kind.suffix(), out.kind.suffix());
         let f = self
             .cuda
@@ -984,7 +991,6 @@ impl DevVec {
             let r = self.run(&f, blocks, &[self.ptr(), out.ptr(), self.n()]);
             self.cuda.record(r);
         }
-        out
     }
 
     /// The number of blocks of a reduction, which depends only on the length.
