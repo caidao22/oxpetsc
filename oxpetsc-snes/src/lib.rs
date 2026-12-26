@@ -10,11 +10,13 @@
 //!
 #![doc = include_str!("../options.md")]
 
+mod forcing;
 mod linesearch;
 mod mffd;
 mod problem;
 mod snes;
 
+pub use forcing::EisenstatWalker;
 pub use linesearch::LineSearchType;
 pub use problem::{JacobianMethod, NonlinearProblem};
 pub use snes::{JacobianSource, Snes, SnesConvergedReason, SnesInfo};

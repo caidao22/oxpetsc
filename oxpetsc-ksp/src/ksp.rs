@@ -229,6 +229,11 @@ impl<T: Scalar> Ksp<T> {
         self
     }
 
+    /// The relative tolerance.
+    pub fn rtol(&self) -> f64 {
+        self.rtol
+    }
+
     /// Sets the relative tolerance, in `[0, 1)`.
     ///
     /// # Errors

@@ -12,6 +12,7 @@ Nonlinear solver (SNES):
 | `-snes_max_funcs` | `int` | `10000` | maximum number of function evaluations |
 | `-snes_max_fail` | `int` | `1` | line search failures before the solve stops |
 | `-snes_max_linear_solve_fail` | `int` | `1` | linear solve failures before the solve stops |
+| `-snes_ksp_ew` | `bool` | `false` | tolerance of each linear solve by Eisenstat and Walker's forcing term |
 | `-snes_monitor` | `bool` | `false` | print the function norm of each iteration |
 | `-snes_converged_reason` | `bool` | `false` | print why the solve stopped |
 | `-snes_error_if_not_converged` | `bool` | `false` | return an error if the solve does not converge |

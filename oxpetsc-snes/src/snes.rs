@@ -1,5 +1,6 @@
 //! The nonlinear solver object: Newton's method with a line search (PETSc's `SNESNEWTONLS`).
 
+use crate::forcing::EisenstatWalker;
 use crate::linesearch::{LineSearch, LineSearchReason, Problem, Vectors};
 use crate::mffd::{Mffd, MffdParams, Residual};
 use crate::problem::{JacobianMethod, NonlinearProblem};
@@ -184,6 +185,7 @@ pub struct Snes<T: Scalar> {
     max_fail: usize,
     max_linear_fail: usize,
     line_search: LineSearch,
+    ew: Option<EisenstatWalker>,
     monitor: bool,
     print_reason: bool,
     error_if_not_converged: bool,
@@ -222,6 +224,7 @@ impl<T: Scalar> Snes<T> {
             max_fail: 1,
             max_linear_fail: 1,
             line_search: LineSearch::default(),
+            ew: None,
             monitor: false,
             print_reason: false,
             error_if_not_converged: false,
@@ -307,6 +310,14 @@ impl<T: Scalar> Snes<T> {
         self.jacobian
     }
 
+    /// Sets the linear solver's relative tolerance at each Newton step by Eisenstat and Walker's
+    /// formula (`-snes_ksp_ew`), or by the `Ksp`'s own `rtol` for `None`. The `Ksp`'s `rtol` is
+    /// restored when the solve ends.
+    pub fn set_eisenstat_walker(&mut self, ew: Option<EisenstatWalker>) -> &mut Self {
+        self.ew = ew;
+        self
+    }
+
     /// The linear solver.
     pub fn ksp(&self) -> &Ksp<T> {
         &self.ksp
@@ -351,6 +362,35 @@ impl<T: Scalar> Snes<T> {
             self.max_linear_fail,
             "linear solve failures before the solve stops",
         )?;
+        let on = "tolerance of each linear solve by Eisenstat and Walker's forcing term";
+        if o.read("snes_ksp_ew", self.ew.is_some(), on)? {
+            let mut e = self.ew.take().unwrap_or_default();
+            let v = o.read(
+                "snes_ksp_ew_version",
+                i64::from(e.version),
+                "formula, 1 to 4",
+            )?;
+            ensure!(
+                (1..=4).contains(&v),
+                ArgWrong,
+                "-snes_ksp_ew_version {v} is not 1 to 4"
+            );
+            e.version = v as u8;
+            e.rtol_0 = o.read("snes_ksp_ew_rtol0", e.rtol_0, "tolerance of the first step")?;
+            e.rtol_max = e.rtol_max.max(e.rtol_0);
+            e.rtol_max = o.read("snes_ksp_ew_rtolmax", e.rtol_max, "largest tolerance")?;
+            e.gamma = o.read("snes_ksp_ew_gamma", e.gamma, "factor, versions 2 and 3")?;
+            e.alpha = o.read("snes_ksp_ew_alpha", e.alpha, "exponent, versions 2 and 3")?;
+            e.alpha2 = o.read("snes_ksp_ew_alpha2", e.alpha2, "exponent, version 1")?;
+            e.threshold = o.read(
+                "snes_ksp_ew_threshold",
+                e.threshold,
+                "bound from the last step",
+            )?;
+            self.ew = Some(e);
+        } else {
+            self.ew = None;
+        }
         let monitor = "print the function norm of each iteration";
         self.monitor = o.read("snes_monitor", self.monitor, monitor)?;
         let reason = "print why the solve stopped";
@@ -521,8 +561,13 @@ impl<T: Scalar> Snes<T> {
         }
         let mut work = std::mem::take(&mut self.work);
         let nfuncs = Cell::new(0_usize);
+        let linear_rtol = self.ksp.rtol();
+        if let Some(ew) = &mut self.ew {
+            ew.reset();
+        }
         let result = self.newton(problem, &nfuncs, mode, (mf, pure_mf), x, &mut work);
         self.work = work;
+        self.ksp.set_rtol(linear_rtol)?;
         let info = result?;
         if self.print_reason && self.comm.rank() == 0 {
             let solve = match self.prefix.trim_end_matches('_') {
@@ -654,10 +699,28 @@ impl<T: Scalar> Snes<T> {
                 (false, None) => unreachable!("without a matrix the Jacobian is matrix-free"),
             };
             drop(_e);
+            let ew_rtol = match &mut self.ew {
+                Some(ew) => {
+                    let rtol = ew.rtol(iterations, fnorm, self.rtol);
+                    self.ksp.set_rtol(rtol)?;
+                    Some(rtol)
+                }
+                None => None,
+            };
             let solve = match self.ksp.solve_with(op, pmat, f, y) {
                 Err(e) if e.kind() == oxpetsc_core::ErrorKind::NotConverged => None,
                 other => Some(other?),
             };
+            if let (Some(ew), Some(rtol)) = (&mut self.ew, ew_rtol) {
+                let mut lres = 0.0;
+                if ew.needs_residual() {
+                    // The true linear residual |J y - f|, in g, which the line search overwrites.
+                    op.apply(y, g)?;
+                    g.axpy(-T::one(), f)?;
+                    lres = g.norm(NormType::Two)?.to_f64();
+                }
+                ew.finish(rtol, fnorm, lres);
+            }
             if let Some(info) = solve {
                 linear_iterations += info.iterations;
             }

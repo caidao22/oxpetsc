@@ -178,6 +178,9 @@ Changes that users see. oxpetsc has not had a release yet.
 - Newton's method with line searches, and matrix-free Newton.
 - Jacobians by finite differences with coloring, or by automatic differentiation of a residual
   written once over `Scalar`; exact matrix-free products by AD.
+- Eisenstat-Walker forcing terms (`-snes_ksp_ew`, versions 1 to 4, `Snes::set_eisenstat_walker`):
+  each Newton step sets the linear solve's `rtol`, restored when the solve ends. ex19 matches
+  C PETSc with it (`compare-snes.py`).
 
 ### GPU preparation (G1)
 
