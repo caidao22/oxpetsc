@@ -49,7 +49,11 @@ published.
   CUDA; oxpetsc runs it on the host). `HYPRE_DIR` is the same directory.
 - BoomerAMG in f32 (`scripts/compare-single.sh` with `ONLY=boomeramg`): `HYPRE_DIR=$HOME/soft/hypre-mp`,
   hypre 3.2.1 from the same source with `-DHYPRE_ENABLE_MIXED_PRECISION=ON -DHYPRE_ENABLE_CUDA=ON
-  -DHYPRE_ENABLE_GPU_AWARE_MPI=ON`, built out of tree; f64 runs use either.
+  -DHYPRE_ENABLE_GPU_AWARE_MPI=ON -DHYPRE_ENABLE_UMPIRE=ON -DHYPRE_ENABLE_UMPIRE_DEVICE=ON
+  -DHYPRE_ENABLE_UMPIRE_UM=ON`, built out of tree; f64 runs use either. Without Umpire, whole
+  runs take 0.1 to 0.3 s more (allocation). `TPL_UMPIRE_INCLUDE_DIRS` must hold only the `umpire`,
+  `camp`, and `fmt` headers (`$HOME/soft/umpire-inc`, links into the arch's include): the arch's
+  own include has its hypre headers, which then replace the source's and break the build.
 
 ## Commands
 
