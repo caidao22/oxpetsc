@@ -15,44 +15,13 @@
 
 use oxpetsc::cfmt::fmt_g_point;
 use oxpetsc::{
-    Boundary, Da, DaBuilder, Env, GlobalIndex, GridOde, Model, Params, Patch, ReduceOp, Result,
-    Scalar, Stencil, Terms, Ts, TsType, Vector,
+    Boundary, Da, DaBuilder, Env, GlobalIndex, GridOde, ReduceOp, Result, Stencil, Ts, TsType,
+    Vector,
 };
 use std::f64::consts::PI;
 
-struct GrayScott {
-    sx: f64,
-    sy: f64,
-}
-
-const D1: f64 = 8.0e-5;
-const D2: f64 = 4.0e-5;
-const GAMMA: f64 = 0.024;
-const KAPPA: f64 = 0.06;
-
-impl Model<2> for GrayScott {
-    #[inline]
-    fn eval<S: Scalar>(&self, _t: f64, x: &Patch<S, 2>, _p: &Params<S>, eq: &mut Terms<S, 2>) {
-        let c = S::from_f64;
-        let (sx, sy, two) = (c(self.sx), c(self.sy), c(2.0));
-        let [uc, vc] = x[(0, 0)];
-        let (w, e, s, n) = (x[(-1, 0)], x[(1, 0)], x[(0, -1)], x[(0, 1)]);
-        let uxx = (-two * uc + w[0] + e[0]) * sx;
-        let uyy = (-two * uc + s[0] + n[0]) * sy;
-        let vxx = (-two * vc + w[1] + e[1]) * sx;
-        let vyy = (-two * vc + s[1] + n[1]) * sy;
-        eq.stiff = [c(D1) * (uxx + uyy), c(D2) * (vxx + vyy)];
-        let uvv = uc * vc * vc;
-        eq.nonstiff = [
-            -uvv + c(GAMMA) * (S::one() - uc),
-            uvv - c(GAMMA + KAPPA) * vc,
-        ];
-    }
-
-    fn flops(&self) -> f64 {
-        16.0
-    }
-}
+mod grayscott;
+use grayscott::GrayScott;
 
 fn initial_conditions(da: &Da, u: &mut Vector<f64>) -> Result<()> {
     let (hx, hy) = (2.5 / da.mx() as f64, 2.5 / da.my() as f64);
@@ -128,10 +97,7 @@ fn main() -> Result<()> {
         .set_from_options(options)?
         .build()?;
     let (hx, hy) = (2.5 / da.mx() as f64, 2.5 / da.my() as f64);
-    let model = GrayScott {
-        sx: 1.0 / (hx * hx),
-        sy: 1.0 / (hy * hy),
-    };
+    let model = GrayScott::new(1.0 / (hx * hx), 1.0 / (hy * hy));
 
     let mut ts = Ts::<f64>::new(comm);
     ts.set_type(if implicit { TsType::Cn } else { TsType::Rk });

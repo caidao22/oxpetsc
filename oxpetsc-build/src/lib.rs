@@ -51,6 +51,32 @@ pub fn point_functions(file: &str, items: &[(&str, usize)]) {
     build(file, &items);
 }
 
+/// Compiles the models (`Model`) `items` of `file` for GPUs, each a type name and its values per
+/// point, as [`point_functions`] does. The model must be plain data. `oxpetsc_ts::GridOde` runs
+/// them on the device.
+///
+/// ```no_run
+/// // build.rs
+/// oxpetsc_build::ode_models("examples/ex5adj/grayscott.rs", &[("GrayScott", 2)]);
+/// ```
+///
+/// # Panics
+///
+/// As [`point_functions`].
+pub fn ode_models(file: &str, items: &[(&str, usize)]) {
+    let items: Vec<Item> = items
+        .iter()
+        .map(|&(name, dof)| Item {
+            ty: name.to_owned(),
+            symbol: name.to_owned(),
+            dof,
+            dim: 0,
+            time: true,
+        })
+        .collect();
+    build(file, &items);
+}
+
 /// Compiles the finite element models `items`, each a type name, its components, and the
 /// dimension, of `file` for GPUs, as [`point_functions`] does. A model generic in the dimension
 /// takes one item per dimension it runs in.
@@ -97,8 +123,8 @@ fn fe(file: &str, items: &[(&str, usize, usize)], time: bool) {
 }
 
 /// A type to compile: its name, its symbol prefix, values per point (or components), and the
-/// dimension of a finite element model (0 for pointwise functions), and whether the model is
-/// time-dependent.
+/// dimension of a finite element model (0 for pointwise functions and models), and whether the
+/// model is time-dependent (with dimension 0, a `Model`).
 struct Item {
     ty: String,
     symbol: String,
@@ -185,7 +211,8 @@ fn compile(out: &Path, source: &Path, stem: &str, items: &[Item]) -> Result<Path
          extern crate oxpetsc_kernel as oxpetsc;\n\
          extern crate oxpetsc_kernel as oxpetsc_core;\n\
          extern crate oxpetsc_kernel as oxpetsc_dm;\n\
-         extern crate oxpetsc_kernel as oxpetsc_fe;\n\n\
+         extern crate oxpetsc_kernel as oxpetsc_fe;\n\
+         extern crate oxpetsc_kernel as oxpetsc_ts;\n\n\
          #[path = {:?}]\nmod {stem};\n\n",
         source.display().to_string()
     );
@@ -197,7 +224,9 @@ fn compile(out: &Path, source: &Path, stem: &str, items: &[Item]) -> Result<Path
         time,
     } in items
     {
-        let line = if *dim == 0 {
+        let line = if *dim == 0 && *time {
+            format!("oxpetsc_kernel::export_ode_model!({stem}::{ty}, {dof}, {symbol});")
+        } else if *dim == 0 {
             format!("oxpetsc_kernel::export_point_function!({stem}::{ty}, {dof}, {symbol});")
         } else if *time {
             format!("oxpetsc_kernel::export_fe_time_model!({stem}::{ty}, {dof}, {dim}, {symbol});")

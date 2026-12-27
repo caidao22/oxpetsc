@@ -1,10 +1,11 @@
 //! A model on a grid bound to the time stepper: evaluations, Jacobians, transposed products, and
 //! parameter derivatives.
 
-use crate::model::{Cost, Model, Params, Part, TerminalOf, Terms};
+use crate::model::{Cost, Model, Params, Part, TerminalOf};
 use crate::problem::{Fun, Stage, Tangent, TimeCost, TimeProblem};
-use oxpetsc_core::{Dual, RealScalar, ReduceOp, Result, Scalar, ensure, log_event};
+use oxpetsc_core::{Dual, GlobalIndex, RealScalar, ReduceOp, Result, Scalar, ensure, log_event};
 use oxpetsc_dm::{AdJacobian, AdProduct, Da, Patch, PointFunction, Region};
+use oxpetsc_kernel::{OdeArgs, OdeFn, OdeKind};
 use oxpetsc_mat::{CsrMat, Transposer};
 use oxpetsc_snes::{NonlinearProblem, Snes, SnesInfo};
 use oxpetsc_vec::{Layout, Vector};
@@ -22,14 +23,11 @@ pub(crate) enum Kind<'v, T> {
     Mass,
 }
 
-/// A model evaluation of one kind at one time, as a point function.
+/// A model evaluation of one kind at one time, as a point function: an [`OdeFn`] over the
+/// host's arrays, which live as long as `'v`.
 pub(crate) struct PointFn<'a, 'v, M, T> {
-    model: &'a M,
-    t: f64,
-    params: &'a [f64],
-    kind: Kind<'v, T>,
-    tan: Option<Tan<'v, T>>,
-    owned: Region,
+    f: OdeFn<&'a M, T>,
+    arrays: std::marker::PhantomData<&'v [T]>,
 }
 
 /// A [`Tangent`] with `dz` in host memory.
@@ -48,73 +46,68 @@ impl<'v, T: RealScalar> Tan<'v, T> {
     }
 }
 
-impl<M, T: RealScalar> PointFn<'_, '_, M, T> {
-    /// The parameters, with their tangents if any.
-    #[inline(always)]
-    fn params<S: Scalar>(&self) -> Params<'_, S> {
-        let p = Params::new(self.params);
-        match self.tan {
-            Some(t) => p.with_tangent(t.dp),
-            None => p,
+impl<'a, 'v, M, T: RealScalar> PointFn<'a, 'v, M, T> {
+    fn new(
+        model: &'a M,
+        t: f64,
+        params: &'a [f64],
+        kind: Kind<'v, T>,
+        tan: Option<Tan<'v, T>>,
+        owned: Region,
+    ) -> Self {
+        let o = [
+            owned.xs,
+            owned.ys,
+            owned.zs,
+            owned.xm() as GlobalIndex,
+            owned.ym() as GlobalIndex,
+            owned.zm() as GlobalIndex,
+        ];
+        let mut args = match kind {
+            Kind::Slope(part) => OdeArgs::new(t, 0.0, OdeKind::Slope(part), o),
+            Kind::Stage(part, shift, z) => {
+                let mut a = OdeArgs::new(t, shift, OdeKind::Stage(part), o);
+                a.z = z.as_ptr();
+                a
+            }
+            Kind::Mass => OdeArgs::new(t, 0.0, OdeKind::Mass, o),
+        };
+        args.params = params.as_ptr();
+        args.nparams = params.len() as u64;
+        if let Some(tan) = tan {
+            args.dp = tan.dp.as_ptr();
+            if let Some(dz) = tan.dz {
+                args.dz = dz.as_ptr();
+            }
+        }
+        // SAFETY: the pointers are those of slices that live for 'a and 'v, which the point
+        // function's type borrows; z and dz hold D values per owned point.
+        let f = unsafe { OdeFn::new(model, args) };
+        PointFn {
+            f,
+            arrays: std::marker::PhantomData,
         }
     }
+}
 
-    /// The position of the patch's point among the owned points.
-    #[inline(always)]
-    fn index<S, const D: usize>(&self, x: &Patch<S, D>) -> usize {
-        let o = self.owned;
-        ((x.k() - o.zs) as usize * o.ym() + (x.j() - o.ys) as usize) * o.xm()
-            + (x.i() - o.xs) as usize
-    }
-
+impl<T: RealScalar, M> PointFn<'_, '_, M, T> {
     #[inline(always)]
     fn value<S: Scalar, const D: usize>(&self, x: &Patch<S, D>, p: &Params<S>) -> [S; D]
     where
         M: Model<D>,
     {
-        let mut eq = Terms::new();
-        self.model.eval(self.t, x, p, &mut eq);
-        let dz = self.tan.and_then(|t| t.dz);
-        let aux = |v: &[T], n: usize, c: usize| {
-            let i = n * D + c;
-            match dz {
-                Some(dz) => S::from_tangent(v[i].to_f64(), dz[i].to_f64()),
-                None => S::from_f64(v[i].to_f64()),
-            }
-        };
-        match self.kind {
-            Kind::Slope(part) => {
-                let f = part.of(&eq);
-                std::array::from_fn(|c| {
-                    // Algebraic components get slope 0, as in PETSc's TSARKIMEX.
-                    if eq.mass[c] == S::zero() {
-                        S::zero()
-                    } else {
-                        f[c] / eq.mass[c]
-                    }
-                })
-            }
-            Kind::Stage(part, shift, z) => {
-                let n = self.index(x);
-                let f = part.of(&eq);
-                let u = x.center();
-                let (a, b) = (S::from_f64(-shift), S::from_f64(shift));
-                // Ydot = -shift z + shift x, in the order PETSc forms it.
-                std::array::from_fn(|c| eq.mass[c] * (a * aux(z, n, c) + b * u[c]) - f[c])
-            }
-            Kind::Mass => eq.mass,
-        }
+        self.f.value(x, p)
     }
 }
 
 impl<M: Model<D>, T: RealScalar, const D: usize> PointFunction<D> for PointFn<'_, '_, M, T> {
     #[inline(always)]
     fn eval<S: Scalar>(&self, x: &Patch<S, D>) -> [S; D] {
-        self.value(x, &self.params())
+        self.f.eval(x)
     }
 
     fn flops(&self) -> f64 {
-        self.model.flops()
+        PointFunction::<D>::flops(&self.f)
     }
 }
 
@@ -228,21 +221,11 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> GridOde<'a, T, M, D> {
     }
 
     fn point<'v>(&self, t: f64, kind: Kind<'v, T>) -> PointFn<'a, 'v, M, T> {
-        PointFn {
-            model: self.model,
-            t,
-            params: self.params,
-            kind,
-            tan: None,
-            owned: self.owned,
-        }
+        PointFn::new(self.model, t, self.params, kind, None, self.owned)
     }
 
     fn point_tan<'v>(&self, t: f64, kind: Kind<'v, T>, tan: Tan<'v, T>) -> PointFn<'a, 'v, M, T> {
-        PointFn {
-            tan: Some(tan),
-            ..self.point(t, kind)
-        }
+        PointFn::new(self.model, t, self.params, kind, Some(tan), self.owned)
     }
 
     /// `out = F(x)` for the kind at time `t`.

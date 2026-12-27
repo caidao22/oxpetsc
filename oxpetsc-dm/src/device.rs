@@ -125,7 +125,11 @@ pub(crate) fn find<F, const D: usize>()
     let key = type_key::<F>();
     let loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     for k in loaded.iter() {
-        let Some(at) = k.entries.iter().position(|e| e.key == key && e.dim == 0) else {
+        let Some(at) = k
+            .entries
+            .iter()
+            .position(|e| e.key == key && e.dim == 0 && !e.time)
+        else {
             continue;
         };
         let e = &k.entries[at];

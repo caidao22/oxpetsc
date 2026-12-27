@@ -3,6 +3,7 @@
 
 fn main() {
     oxpetsc_build::point_functions("examples/ex19/cavity.rs", &[("Cavity", 4)]);
+    oxpetsc_build::ode_models("examples/ex5adj/grayscott.rs", &[("GrayScott", 2)]);
     oxpetsc_build::fe_models(
         "examples/ex12/poisson.rs",
         &[("Poisson", 1, 2), ("Poisson", 1, 3)],

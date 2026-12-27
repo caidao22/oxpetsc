@@ -390,3 +390,19 @@ macro_rules! export_point_function_as {
         };
     };
 }
+
+/// Exports the device loops of a [`Model`](crate::Model) at one time: as
+/// [`export_point_function`] for [`OdeFn<M, f64>`](crate::OdeFn) (symbols `oxp_<name>_...`) and
+/// `OdeFn<M, f32>` (`_f32`), with the global `oxp_<name>_size` that of `OdeFn<M, f64>`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! export_ode_model {
+    ($m:ty, $d:literal, $name:ident) => {
+        $crate::export_point_function_as!($crate::OdeFn<$m, f64>, $d, $name, f64, "");
+        $crate::export_point_function_as!($crate::OdeFn<$m, f32>, $d, $name, f32, "_f32");
+        const _: () = {
+            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_size"))]
+            static SIZE: u64 = core::mem::size_of::<$crate::OdeFn<$m, f64>>() as u64;
+        };
+    };
+}
