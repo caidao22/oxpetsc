@@ -122,6 +122,23 @@ fn dense<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
     Ok(())
 }
 
+/// The weighted error sums of a device pair agree with the host's.
+fn error_sums<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
+    let n = 1001;
+    let (lh, ld) = (Layout::from_global(host, n)?, Layout::from_global(gpu, n)?);
+    let (x, y) = (local_values::<T>(&lh, 1.0), local_values::<T>(&lh, 1.001));
+    let (xh, yh) = (
+        Vector::from_vec(&lh, x.clone())?,
+        Vector::from_vec(&lh, y.clone())?,
+    );
+    let (xd, yd) = (Vector::from_vec(&ld, x)?, Vector::from_vec(&ld, y)?);
+    let a = xh.local_wrms_sums(&yh, 1e-3, 1e-2)?;
+    let b = xd.local_wrms_sums(&yd, 1e-3, 1e-2)?;
+    assert_eq!(a.1, b.1);
+    assert!((a.0 - b.0).abs() <= 1e-4 * a.0.max(1.0), "{a:?} {b:?}");
+    Ok(())
+}
+
 /// Products and diagonals agree to rounding, also after values change; with `width` times the
 /// entries in each row (rows of 8 or more take lane groups on the GPU).
 fn products<T: Scalar>(host: &Comm, gpu: &Comm, width: i64) -> Result<()> {
@@ -1032,6 +1049,8 @@ fn main() -> Result<()> {
     for comm in [&gpu, &exact] {
         for width in [1, 20] {
             if width == 1 {
+                error_sums::<f64>(world, comm)?;
+                error_sums::<f32>(world, comm)?;
                 dense::<f64>(world, comm)?;
                 dense::<f32>(world, comm)?;
             }

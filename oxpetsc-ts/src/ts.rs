@@ -954,17 +954,8 @@ impl<T: RealScalar, P: TimeProblem<T>> Ops<T> for StepOps<'_, T, P> {
 
     fn error_norm(&self, u: &Vector<T>, y: &Vector<T>) -> Result<f64> {
         let (atol, rtol) = self.tol;
-        let mut sums = [0.0, 0.0];
-        // Device runs copy both vectors: a reduction kernel can come when adaptive runs need it.
-        let (uh, yh) = (u.host_view(), y.host_view());
-        for (&u, &y) in uh.iter().zip(yh.iter()) {
-            let err = (y - u).abs().to_f64();
-            let tol = atol + rtol * u.abs().to_f64().max(y.abs().to_f64());
-            if tol > 0.0 {
-                sums[0] += (err / tol).powi(2);
-                sums[1] += 1.0;
-            }
-        }
+        let (sum, count) = u.local_wrms_sums(y, atol, rtol)?;
+        let mut sums = [sum, count];
         u.comm().all_reduce_in_place(&mut sums, ReduceOp::Sum)?;
         Ok((sums[0] / sums[1]).sqrt())
     }

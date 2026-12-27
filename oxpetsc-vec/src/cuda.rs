@@ -176,6 +176,14 @@ extern "C" __global__ void rsum_##S(const T* part, int g, T* out) { \
   TREE(sh, 1, add) \
   if (threadIdx.x == 0) out[blockIdx.x] = sh[0][0]; \
 } \
+extern "C" __global__ void wrms_##S(const T* x, const T* y, R atol, R rtol, u64 n, R* part) { \
+  __shared__ R sh[1][NT]; \
+  R a = 0; \
+  LOOP(i, n) { R tol = atol + rtol * nanmax(absv(x[i]), absv(y[i])); R e = absv(y[i] - x[i]) / tol; a = a + e * e; } \
+  sh[0][threadIdx.x] = a; \
+  TREE(sh, 1, add) \
+  if (threadIdx.x == 0) part[blockIdx.x] = sh[0][0]; \
+} \
 extern "C" __global__ void norm_##S(const T* x, int kind, u64 n, R* part) { \
   __shared__ R sh[1][NT]; \
   R a = 0; \
@@ -1105,6 +1113,30 @@ impl DevVec {
             self.run(&f, g, &a)
         };
         Ok(self.sums::<T>(first, 1)?[0])
+    }
+
+    /// The sum over the entries of `(|y - x| / (atol + rtol max(|x|, |y|)))^2`.
+    pub(crate) fn wrms_part<T: Scalar>(&self, y: &DevVec, atol: f64, rtol: f64) -> Result<T::Real> {
+        let real = if self.kind.single() { 's' } else { 'd' };
+        let second = format!("rnorm_{real}");
+        let f = self.kernel("wrms");
+        let (a, r) = if self.kind.single() {
+            (Arg::F32(atol as f32), Arg::F32(rtol as f32))
+        } else {
+            (Arg::F64(atol), Arg::F64(rtol))
+        };
+        let first = |part, g| {
+            self.run(
+                &f,
+                g,
+                &[self.ptr(), y.ptr(), a, r, self.n(), Arg::U64(part)],
+            )
+        };
+        let rargs = |p, g, o| vec![p, Arg::I32(1), Arg::I32(g), o];
+        let v = self.reduce::<T::Real>(first, &second, rargs, 1, |out| {
+            self.values::<T::Real>(out, 1)
+        })?;
+        Ok(v[0])
     }
 
     /// The local part of a norm: the sum of the absolute values, of their squares for the

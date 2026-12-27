@@ -1,7 +1,7 @@
 //! Distributed vectors (PETSc's `Vec`).
 
 use crate::Layout;
-use oxpetsc_core::{MemSpace, ReduceOp, Result, Scalar, bail, ensure, log, log_event};
+use oxpetsc_core::{MemSpace, RealScalar, ReduceOp, Result, Scalar, bail, ensure, log, log_event};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
@@ -802,6 +802,42 @@ impl<T: Scalar> Vector<T> {
             NormType::Two => sum_sqr(&self.data),
             NormType::Infinity => max_abs(&self.data),
         })
+    }
+
+    /// The sum over this process's entries of `(|y - x| / (atol + rtol max(|x|, |y|)))^2`, with
+    /// `x` this vector, and the number of entries counted (those with a positive tolerance), for
+    /// weighted RMS error norms. On the device, for `atol > 0`, in one kernel and no copies.
+    ///
+    /// # Errors
+    ///
+    /// `Incompatible` if the vectors differ in layout or memory space.
+    #[track_caller]
+    pub fn local_wrms_sums(&self, y: &Vector<T>, atol: f64, rtol: f64) -> Result<(f64, f64)> {
+        ensure!(
+            self.layout.local_size() == y.layout.local_size()
+                && self.layout.space() == y.layout.space(),
+            Incompatible,
+            "vectors of other layouts or memory spaces"
+        );
+        flops(5 * self.local_len());
+        #[cfg(feature = "cuda")]
+        if let (Some(d), Some(e)) = (&self.dev, &y.dev) {
+            if atol > 0.0 {
+                let sum = d.wrms_part::<T>(e, atol, rtol)?;
+                return Ok((sum.to_f64(), self.local_len() as f64));
+            }
+        }
+        let (u, v) = (self.host_view(), y.host_view());
+        let mut sums = (0.0, 0.0);
+        for (&u, &y) in u.iter().zip(v.iter()) {
+            let err = (y - u).abs().to_f64();
+            let tol = atol + rtol * u.abs().to_f64().max(y.abs().to_f64());
+            if tol > 0.0 {
+                sums.0 += (err / tol).powi(2);
+                sums.1 += 1.0;
+            }
+        }
+        Ok(sums)
     }
 
     /// Scales the vector to unit 2-norm and returns the norm it had. Collective. A zero vector
