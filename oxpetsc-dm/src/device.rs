@@ -122,13 +122,21 @@ pub fn load_device_kernels(kernels: DeviceKernels) {
 #[cfg(feature = "cuda")]
 pub(crate) fn find<F, const D: usize>()
 -> std::result::Result<Option<(Arc<DeviceKernels>, usize)>, String> {
+    find_in::<F, D>(false)
+}
+
+/// As [`find`] for a model of `oxpetsc_build::ode_models` if `ode`.
+#[cfg(feature = "cuda")]
+pub(crate) fn find_in<F, const D: usize>(
+    ode: bool,
+) -> std::result::Result<Option<(Arc<DeviceKernels>, usize)>, String> {
     let key = type_key::<F>();
     let loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     for k in loaded.iter() {
         let Some(at) = k
             .entries
             .iter()
-            .position(|e| e.key == key && e.dim == 0 && !e.time)
+            .position(|e| e.key == key && e.dim == 0 && e.time == ode)
         else {
             continue;
         };

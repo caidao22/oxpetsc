@@ -17,6 +17,8 @@ mpi = [
     "oxpetsc-dm/mpi",
     "oxpetsc-snes/mpi",
 ]
+# Grid models on the GPU.
+cuda = ["oxpetsc-core/cuda", "oxpetsc-vec/cuda", "oxpetsc-mat/cuda", "oxpetsc-dm/cuda"]
 # The step interface for new families of integrators. It may change until a multistep family
 # has used it.
 unstable-method = []

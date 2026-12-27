@@ -574,6 +574,20 @@ impl<R: RealScalar> DevicePoints<R> {
         kernels: Arc<DeviceKernels>,
         at: usize,
     ) -> Result<Self> {
+        let fun = DeviceArray::from_bytes_of(cuda, fun)?;
+        Self::with_function(cuda, da, fun, flops, kernels, at)
+    }
+
+    /// As [`new`](Self::new), for a function that `fun` holds the bytes of.
+    #[track_caller]
+    pub(crate) fn with_function(
+        cuda: &Arc<Cuda>,
+        da: &Da,
+        fun: DeviceArray<u64>,
+        flops: f64,
+        kernels: Arc<DeviceKernels>,
+        at: usize,
+    ) -> Result<Self> {
         let walk = Walk::new(da);
         let region = |r: crate::Region| {
             [
@@ -595,7 +609,7 @@ impl<R: RealScalar> DevicePoints<R> {
             name: kernels.entries[at].name,
             kernels,
             at,
-            fun: DeviceArray::from_bytes_of(cuda, fun)?,
+            fun,
             grid: DeviceArray::from_bytes_of(cuda, &grid)?,
             points: walk.owned.len(),
             flops,
@@ -603,6 +617,12 @@ impl<R: RealScalar> DevicePoints<R> {
             product: None,
             jacobian: None,
         })
+    }
+
+    /// Replaces the function's bytes, `bytes` as 8-byte words, for the next launches.
+    #[track_caller]
+    pub(crate) fn set_function(&mut self, bytes: &[u64]) -> Result<()> {
+        self.fun.copy_from_host(bytes)
     }
 
     /// The same function, `fun`, on another grid, such as a coarse grid of multigrid.

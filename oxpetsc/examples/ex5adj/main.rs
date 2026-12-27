@@ -26,7 +26,8 @@ use grayscott::GrayScott;
 fn initial_conditions(da: &Da, u: &mut Vector<f64>) -> Result<()> {
     let (hx, hy) = (2.5 / da.mx() as f64, 2.5 / da.my() as f64);
     let r = da.owned();
-    let mut view = da.owned_view_mut::<f64, 2>(u)?;
+    let mut host = u.host_view_mut();
+    let mut view = da.owned_view::<f64, 2>(&mut host)?;
     // PETSc's PetscApproximateGTE() and PetscApproximateLTE().
     let inside = |z: f64| (1.0 - 1e-10..=1.5 + 1e-10).contains(&z);
     for j in r.ys..r.ye {
@@ -83,6 +84,8 @@ fn view(da: &Da, v: &Vector<f64>) -> Result<()> {
 
 fn main() -> Result<()> {
     let env = Env::init()?;
+    // The model's GPU code, for -device cuda.
+    oxpetsc::load_device_kernels(oxpetsc::device_kernels!(grayscott));
     let options = env.options();
     let comm = env.world();
     options.section("ex5adj");

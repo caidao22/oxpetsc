@@ -30,6 +30,7 @@ cuda = [
     "oxpetsc-ksp/cuda",
     "oxpetsc-dm/cuda",
     "oxpetsc-fe/cuda",
+    "oxpetsc-ts/cuda",
 ]
 
 [dependencies]

@@ -3,7 +3,10 @@
 
 use crate::model::{Cost, Model, Params, Part, TerminalOf};
 use crate::problem::{Fun, Stage, Tangent, TimeCost, TimeProblem};
-use oxpetsc_core::{Dual, GlobalIndex, RealScalar, ReduceOp, Result, Scalar, ensure, log_event};
+use oxpetsc_core::{
+    Dual, GlobalIndex, RealScalar, ReduceOp, Result, Scalar, bail, ensure, log_event,
+};
+use oxpetsc_dm::DeviceFun;
 use oxpetsc_dm::{AdJacobian, AdProduct, Da, Patch, PointFunction, Region};
 use oxpetsc_kernel::{OdeArgs, OdeFn, OdeKind};
 use oxpetsc_mat::{CsrMat, Transposer};
@@ -21,6 +24,43 @@ pub(crate) enum Kind<'v, T> {
     Stage(Part, f64, &'v [T]),
     /// The mass.
     Mass,
+}
+
+/// Whether `x` is in CUDA memory.
+fn is_device<T: RealScalar>(x: &Vector<T>) -> bool {
+    #[cfg(feature = "cuda")]
+    return x.device_ptr().is_some();
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = x;
+        false
+    }
+}
+
+/// The bytes of `OdeFn<M, T>` as 8-byte words: the model, then the arguments, as the kernels
+/// of `export_ode_model!` lay out their function (the model inline, not by reference).
+fn function_words<M, T: RealScalar>(model: &M, args: OdeArgs<T>) -> Vec<u64> {
+    let size = std::mem::size_of::<OdeFn<M, T>>();
+    let at = std::mem::offset_of!(OdeFn<M, T>, args);
+    let mut bytes = vec![0u8; size.div_ceil(8) * 8];
+    // SAFETY: `model` and `args` are plain data of the sizes copied, and both ranges lie in
+    // `bytes` by the layout of the `repr(C)` `OdeFn`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            std::ptr::from_ref(model).cast::<u8>(),
+            bytes.as_mut_ptr(),
+            std::mem::size_of::<M>(),
+        );
+        std::ptr::copy_nonoverlapping(
+            std::ptr::from_ref(&args).cast::<u8>(),
+            bytes.as_mut_ptr().add(at),
+            std::mem::size_of::<OdeArgs<T>>(),
+        );
+    }
+    bytes
+        .chunks_exact(8)
+        .map(|c| u64::from_ne_bytes(c.try_into().expect("eight bytes")))
+        .collect()
 }
 
 /// A model evaluation of one kind at one time, as a point function: an [`OdeFn`] over the
@@ -180,7 +220,8 @@ pub struct GridOde<'a, T: RealScalar, M, const D: usize> {
     owned: Region,
     local: Vec<T>,
     ad: AdJacobian<T>,
-    product: AdProduct<T>,
+    // Made at the first implicit stage: dual vectors live in host memory only.
+    product: Option<AdProduct<T>>,
     jac: CsrMat<T>,
     transposer: Option<Transposer<T>>,
     second: Option<SecondWork<T>>,
@@ -188,9 +229,11 @@ pub struct GridOde<'a, T: RealScalar, M, const D: usize> {
     evaluations: usize,
     // A vector for the mass.
     work: Option<Vector<T>>,
+    // The model's function in CUDA memory, made at the first evaluation on the device.
+    device: Option<DeviceFun<T>>,
 }
 
-impl<'a, T: RealScalar, M: Model<D>, const D: usize> GridOde<'a, T, M, D> {
+impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M, D> {
     /// Binds `model` with the parameters `params` to the grid `da`.
     ///
     /// # Errors
@@ -211,12 +254,13 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> GridOde<'a, T, M, D> {
             owned: da.owned(),
             local: da.local_vec(),
             ad: AdJacobian::new(da),
-            product: AdProduct::new(da),
+            product: None,
             jac: da.create_matrix()?,
             transposer: None,
             second: None,
             evaluations: 0,
             work: None,
+            device: None,
         })
     }
 
@@ -238,8 +282,57 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> GridOde<'a, T, M, D> {
     ) -> Result<()> {
         self.evaluations += 1;
         let _e = log_event!("TSFunctionEval");
+        if is_device(x) {
+            return self.eval_device(t, kind, x, out);
+        }
         let f = self.point(t, kind);
         self.da.eval_points(&f, x, out, &mut self.local)
+    }
+
+    /// `out = F(x)` on the device. The function's bytes are the model's and the arguments
+    /// of this call, which a kernel reads in place of the host's `OdeFn` (see `OdeFn`).
+    fn eval_device(
+        &mut self,
+        t: f64,
+        kind: Kind<'_, T>,
+        x: &Vector<T>,
+        out: &mut Vector<T>,
+    ) -> Result<()> {
+        let okind = match kind {
+            Kind::Slope(p) => OdeKind::Slope(p),
+            Kind::Mass => OdeKind::Mass,
+            Kind::Stage(..) => {
+                bail!(
+                    Unsupported,
+                    "implicit methods on the GPU are not available yet"
+                )
+            }
+        };
+        let o = &self.owned;
+        let owned = [
+            o.xs,
+            o.ys,
+            o.zs,
+            o.xm() as GlobalIndex,
+            o.ym() as GlobalIndex,
+            o.zm() as GlobalIndex,
+        ];
+        let mut args = OdeArgs::<T>::new(t, 0.0, okind, owned);
+        args.nparams = self.params.len() as u64;
+        if self.device.is_none() {
+            let words = function_words(self.model, args);
+            let flops = PointFunction::<D>::flops(&self.point(t, Kind::Slope(Part::Full)));
+            self.device = DeviceFun::new::<M, D>(self.da, &words, self.params, flops)?;
+        }
+        let Some(dev) = self.device.as_mut() else {
+            bail!(
+                Unsupported,
+                "the vectors are in CUDA memory but the communicator has no device"
+            )
+        };
+        args.params = dev.params_ptr() as *const f64;
+        dev.set_function(&function_words(self.model, args))?;
+        dev.residual(self.da, x, out)
     }
 
     /// The transposed Jacobian of the kind at `x`, formed explicitly (design decision 10).
@@ -678,7 +771,7 @@ impl<'a, T: RealScalar, M: Model<D>, const D: usize> GridOde<'a, T, M, D> {
             local: RefCell::new(&mut self.local),
             evaluations: &evaluations,
             ad: &mut self.ad,
-            product: RefCell::new(&mut self.product),
+            product: RefCell::new(self.product.get_or_insert_with(|| AdProduct::new(self.da))),
             jac: &mut self.jac,
         };
         let info = snes.solve(&mut stage, x);
@@ -744,7 +837,7 @@ fn fun_kind<T: RealScalar>(f: Fun<'_, T>) -> Result<Kind<'_, T>> {
     })
 }
 
-impl<T: RealScalar, M: Model<D>, const D: usize> TimeProblem<T> for GridOde<'_, T, M, D> {
+impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for GridOde<'_, T, M, D> {
     fn layout(&self) -> &Arc<Layout> {
         self.da.layout()
     }
@@ -935,7 +1028,7 @@ impl<T: RealScalar, M: Model<D>, const D: usize> TimeProblem<T> for GridOde<'_, 
     }
 }
 
-impl<T: RealScalar, M: Model<D>, I: Cost<D>, const D: usize> TimeCost<T, I>
+impl<T: RealScalar, M: Model<D> + 'static, I: Cost<D>, const D: usize> TimeCost<T, I>
     for GridOde<'_, T, M, D>
 {
     fn costs(&self, cost: &I) -> usize {

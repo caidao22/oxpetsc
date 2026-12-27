@@ -23,6 +23,7 @@ mod distribute;
 mod faces;
 mod gmsh;
 mod mesh;
+mod ode;
 mod point;
 mod refine;
 mod residual;
@@ -33,6 +34,8 @@ pub use da::{Boundary, Da, DaBuilder, GhostedView, GridPoint, OwnedViewMut, Regi
 pub use device::{DeviceKernels, load_device_kernels};
 pub use faces::Faces;
 pub use mesh::{CellType, Group, Mesh, TENSOR_CORNERS};
+#[doc(hidden)]
+pub use ode::DeviceFun;
 pub use point::{Patch, PointFunction};
 pub use residual::GridResidual;
 pub use vtu::{Location, VtuField};
