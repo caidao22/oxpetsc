@@ -32,8 +32,13 @@ tutorial each one ports, which `make compare` runs beside it.
 
 | Example | What it shows | PETSc |
 | --- | --- | --- |
+| [`ts-hessian`](ts-hessian.rs) | Second-order adjoints: the gradient and a Hessian-vector product from one recorded run, checked against central differences of the gradient. | none |
 | [`ts-grayscott`](ts-grayscott) | Gray-Scott reaction-diffusion on a periodic grid: implicit stages with multigrid, the adjoint for the whole state, in parallel and on the GPU. | `ts ex5adj` |
 | [`ts-generator`](ts-generator.rs) | A swing equation with a fault: an integral cost and its gradients for the initial state and a parameter. | `ts ex9adj` |
+
+`ts-grayscott` and `fe-heat` run their time stepping on the GPU with `-device cuda` (build with
+`--features oxpetsc/cuda`): implicit stages, adjoints, tangents, and Hessian products stay in CUDA
+memory, and checkpoints stay on the host.
 
 ## Finite elements and finite volumes
 
