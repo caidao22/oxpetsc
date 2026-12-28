@@ -44,6 +44,9 @@ from tuning:
   pointers.
 - **Whole solvers on the GPU.** Residuals, AD Jacobians, matrix assembly, multigrid setup, and
   smoothers run on the device; in ex19, C PETSc computes the Jacobian on the host and copies it.
+- **Time stepping on the GPU.** Grid and finite element models run their implicit stages,
+  adjoints, tangents, Hessian-vector products, and cost integrals on the device; checkpoints
+  stay in host memory.
 - **Better multigrid.** p-multigrid takes 9 to 14 iterations where GAMG takes 20 to 24, and
   smoothed aggregation sets up in a fraction of GAMG's time with no settings to tune.
 
@@ -302,6 +305,12 @@ the CUDA `lib64` directory on `LD_LIBRARY_PATH`.
   atomically in one launch (or by cell colors, for sums that repeat), from the model compiled
   to PTX (`oxpetsc_build::fe_models`; see `oxpetsc/build.rs` and
   [`ex12`](oxpetsc/examples/ex12)), with field split in CUDA memory.
+- Time stepping (`oxpetsc-ts`) runs on the device for grid models (`oxpetsc_build::ode_models`)
+  and finite element models (`fe_time_models`, with costs through `fe_time_models_with_costs`):
+  implicit stages, adjoints, tangents, Hessian-vector products, parameter gradients, and cost
+  integrals. On a 240,000-node finite element model (1 process), the adjoint takes 4.3 s and a
+  Hessian product 8.0 s, against 8.8 s and 27.5 s on the host. A model or cost without GPU code
+  runs on the host, with a warning for a cost.
 - Pointwise residuals run on the device with their AD Jacobians and products, bit for bit as
   on the CPU. The residual lives in a file of its own, which the program includes as a module
   and the build script also compiles for the GPU (`oxpetsc_build::point_functions`; see

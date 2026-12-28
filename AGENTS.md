@@ -155,6 +155,14 @@ selects the launcher.
   30; ex2 matches PCHYPRE's GPU runs in 108 configurations, totals 0.73 to 0.80, setup 0.68 to
   0.85) and multigrid's Gauss-Seidel as multicolor sweeps (decision 31; ex29 within one
   iteration of C's SOR, totals 0.52 to 0.57). FV stays on the host.
+- TS on the GPU is done (design section 15): grid models (`ode_models`) and FE models
+  (`fe_time_models`, costs by `fe_time_models_with_costs`) run implicit stages, adjoints,
+  tangents, Hessian-vector products, parameter gradients, and cost integrals on the device;
+  checkpoints stay in host memory. FE on 240,000 nodes, 1 process: adjoint 4.3 s and Hessian
+  product 8.0 s, against 8.8 s and 27.5 s on the host. A cost without GPU code falls back to
+  the host with a warning. The 11.7 s first run is the driver's PTX JIT, cached in `~/.nv/ComputeCache` (a rerun
+  takes 1.7 s; `CUDA_CACHE_MAXSIZE` raises the 256 MB default). Left: terminal
+  costs of grid models (host), `MatTranspose` and `MatCopyToHost` in the adjoint.
 - FE on the GPU is done (decision 34): residuals, AD Jacobians, and AD products by atomic adds
   in one launch (`-fe_device_assembly colors` for repeatable sums), `FeOde`, mixed spaces,
   and field split in CUDA memory; sparse product patterns by our own

@@ -865,7 +865,18 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
         );
         let d = match d {
             Ok(d) => d,
-            Err(e) if e.kind() == oxpetsc_core::ErrorKind::Unsupported => return Ok(None),
+            Err(e) if e.kind() == oxpetsc_core::ErrorKind::Unsupported => {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if x.comm().rank() == 0 && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    eprintln!(
+                        "oxpetsc: cost {ty} has no GPU code (register it with \
+                         fe_time_models_with_costs); its passes run on the host"
+                    );
+                }
+                return Ok(None);
+            }
             Err(e) => return Err(e),
         };
         let Some(mut d) = d else { return Ok(None) };

@@ -30,19 +30,47 @@ impl FeTimeModel<2, 2> for FeBruss {
     }
 }
 
-/// `∫∫ u v + a v^2 / 100 dx dt`.
+/// Two costs with integrands and terminal terms: `∫∫ u v + a v^2 / 100 dx dt` and
+/// `∫∫ b u^2 / 10 dx dt`, plus `∫ u^2 / 2 dx` and `∫ a v dx` at the end.
 #[repr(C)]
 pub struct FeObjective;
 
 impl FeCost<2, 2> for FeObjective {
-    const TERMINAL: bool = false;
-
     fn costs(&self) -> usize {
-        1
+        2
     }
 
     fn integrand<S: Scalar>(&self, _t: f64, q: &QuadPoint<S, 2, 2>, p: &Params<S>, r: &mut [S]) {
         let [u, v] = q.u;
         r[0] = u * v + S::from_f64(0.01) * p.global(0) * v * v;
+        r[1] = S::from_f64(0.1) * p.global(1) * u * u;
+    }
+
+    fn terminal<S: Scalar>(&self, _t: f64, q: &QuadPoint<S, 2, 2>, p: &Params<S>, r: &mut [S]) {
+        let [u, v] = q.u;
+        r[0] = S::from_f64(0.5) * u * u;
+        r[1] = p.global(0) * v;
+    }
+}
+
+/// [`FeBruss`] with Dirichlet values that depend on `a`: the device runs the model's loops but
+/// the cost and second-order passes fall back to the host.
+#[repr(C)]
+pub struct FeBrussP;
+
+impl FeTimeModel<2, 2> for FeBrussP {
+    fn eval<S: Scalar>(
+        &self,
+        t: f64,
+        q: &QuadPoint<S, 2, 2>,
+        p: &Params<S>,
+        eq: &mut FeTerms<S, 2, 2>,
+    ) {
+        FeBruss.eval(t, q, p, eq);
+    }
+
+    fn dirichlet<S: Scalar>(&self, g: &str, t: S, x: &[S; 2], p: &Params<S>) -> [S; 2] {
+        let [u, v] = FeBruss.dirichlet(g, t, x, p);
+        [u + S::from_f64(0.05) * p.global(0), v]
     }
 }
