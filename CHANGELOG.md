@@ -7,6 +7,10 @@ Changes that users see. oxpetsc has not had a release yet.
 ### Added
 
 - `DenseMat`: a dense matrix distributed by rows, with products and an LU solve on the host and in CUDA memory.
+- Time stepping of grid models (`GridOde`) on the GPU with `-device cuda`: explicit and implicit
+  methods, error norms, and the discrete adjoint. Time-dependent models register with
+  `ode_models`. Checkpoints and the tape stay in host memory and go to the device when the
+  adjoint reads them. Tangents, Hessian products, and parameter gradients still run on the host.
 
 ### Documentation
 

@@ -51,7 +51,8 @@ fn view(da: &Da, v: &Vector<f64>) -> Result<()> {
     let (mx, my) = (da.mx() as usize, da.my() as usize);
     let mut all = vec![0.0; mx * my * 2];
     let r = da.owned();
-    let mut local = v.as_slice().iter();
+    let host = v.host_view();
+    let mut local = host.iter();
     for j in r.ys..r.ye {
         for i in r.xs..r.xe {
             for c in 0..2 {
@@ -119,7 +120,8 @@ fn main() -> Result<()> {
     let center = |m: GlobalIndex| (0.5 * (m - 1) as f64) as GlobalIndex;
     let (ic, jc) = (center(da.mx()), center(da.my()));
     if da.owned().contains((ic, jc)) {
-        da.owned_view_mut::<f64, 2>(&mut lambda[0])?[(ic, jc)] = [1.0, 1.0];
+        let mut host = lambda[0].host_view_mut();
+        da.owned_view::<f64, 2>(&mut host)?[(ic, jc)] = [1.0, 1.0];
     }
     rec.adjoint(&mut lambda, &mut [])?;
     if view_gradient {

@@ -5,7 +5,7 @@ use crate::methods::{Arkimex, Bdf, BdfStart, Dirk, Rk, Ssp};
 use crate::model::Part;
 use crate::problem::{Fun, Stage, Tangent, TimeCost, TimeProblem};
 use crate::tableau;
-use crate::tape::{Method, Op, Ops, StepContext, Tape, Window, take};
+use crate::tape::{Method, Offload, Op, Ops, StepContext, Tape, Window, take};
 use oxpetsc_core::{Comm, Options, RealScalar, ReduceOp, Result, bail, cfmt, ensure, log_event};
 use oxpetsc_dm::{Da, DaBuilder};
 use oxpetsc_snes::Snes;
@@ -758,6 +758,7 @@ impl<T: RealScalar> Ts<T> {
             times: Vec::new(),
             dts: Vec::new(),
             last: None,
+            off: Offload::default(),
         };
         let mut schedule: Box<dyn Schedule> = Box::new(StoreAll(kind));
         let mut free = usize::MAX;
@@ -878,6 +879,8 @@ struct RecState<T: RealScalar> {
     dts: Vec<f64>,
     // The record of the latest step, kept for the first step of the adjoint.
     last: Option<Tape<T>>,
+    // Moves checkpoints to host memory.
+    off: Offload,
 }
 
 impl<T: RealScalar> RecState<T> {
@@ -888,12 +891,34 @@ impl<T: RealScalar> RecState<T> {
         }
     }
 
-    fn set(&mut self, p: usize, cp: Checkpoint<T>, pool: &mut Vec<Vector<T>>) {
+    /// Stores checkpoint `p` in host memory.
+    fn set(&mut self, p: usize, cp: Checkpoint<T>, pool: &mut Vec<Vector<T>>) -> Result<()> {
+        let cp = match cp {
+            Checkpoint::State(w) => Checkpoint::State(self.off.down_window(w, pool)?),
+            Checkpoint::Tape(t) => Checkpoint::Tape(self.off.down_tape(t, pool)?),
+        };
         while self.cps.len() <= p {
             self.cps.push(None);
         }
         if let Some(old) = self.cps[p].replace(cp) {
-            recycle(old, pool);
+            self.discard(old, pool);
+        }
+        Ok(())
+    }
+
+    /// Drops a stored checkpoint, keeping its device vectors in the pool.
+    fn discard(&self, cp: Checkpoint<T>, pool: &mut Vec<Vector<T>>) {
+        let host = match &cp {
+            Checkpoint::State(w) => self.off.holds(&w.u),
+            Checkpoint::Tape(t) => t
+                .slots
+                .iter()
+                .flatten()
+                .next()
+                .is_some_and(|v| self.off.holds(v)),
+        };
+        if !host {
+            recycle(cp, pool);
         }
     }
 }
@@ -1075,7 +1100,7 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Run<'a, T, P> {
             if let Some(rec) = rec.as_deref_mut() {
                 if rec.kind_at(steps) == Some(CpKind::State) {
                     let v = w.copy(&mut self.pool)?;
-                    rec.set(steps, Checkpoint::State(v), &mut self.pool);
+                    rec.set(steps, Checkpoint::State(v), &mut self.pool)?;
                 }
             }
             let next_w = Window::after(&tape, t + dt, &mut self.pool)?;
@@ -1096,7 +1121,7 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Run<'a, T, P> {
         if let Some(rec) = rec {
             rec.times.push(t);
             if let Some(last) = rec.last.take() {
-                rec.set(steps - 1, Checkpoint::Tape(last), &mut self.pool);
+                rec.set(steps - 1, Checkpoint::Tape(last), &mut self.pool)?;
             }
         }
         self.stats.steps = steps;
@@ -1132,7 +1157,7 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Run<'a, T, P> {
             old.recycle(&mut self.pool);
         }
         if rec.kind_at(p) == Some(CpKind::Tape) {
-            rec.set(p, Checkpoint::Tape(tape), &mut self.pool);
+            rec.set(p, Checkpoint::Tape(tape), &mut self.pool)?;
         } else {
             rec.last = Some(tape);
         }
@@ -1556,8 +1581,9 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
     fn rebuild(&mut self, info: &mut AdjointInfo) -> Result<()> {
         let n = self.rec.dts.len();
         let pool = &mut self.run.pool;
-        for cp in self.rec.cps.iter_mut().filter_map(Option::take) {
-            recycle(cp, pool);
+        let old: Vec<_> = self.rec.cps.iter_mut().filter_map(Option::take).collect();
+        for cp in old {
+            self.rec.discard(cp, pool);
         }
         let mut w = self.w0.copy(pool)?;
         for i in 0..n {
@@ -1569,7 +1595,7 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
             };
             if kind == Some(CpKind::State) {
                 let v = w.copy(&mut self.run.pool)?;
-                self.rec.set(i, Checkpoint::State(v), &mut self.run.pool);
+                self.rec.set(i, Checkpoint::State(v), &mut self.run.pool)?;
             }
             let mut tape = self.run.replay(&w, self.rec.times[i], self.rec.dts[i])?;
             info.recomputed += 1;
@@ -1577,7 +1603,8 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
             std::mem::replace(&mut w, next).recycle(&mut self.run.pool);
             if kind == Some(CpKind::Tape) {
                 tape.compact(&mut self.run.pool);
-                self.rec.set(i, Checkpoint::Tape(tape), &mut self.run.pool);
+                self.rec
+                    .set(i, Checkpoint::Tape(tape), &mut self.run.pool)?;
             } else {
                 tape.recycle(&mut self.run.pool);
             }
@@ -1615,6 +1642,11 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
         store: bool,
         info: &mut AdjointInfo,
     ) -> Result<Vec<Vector<T>>> {
+        ensure!(
+            !self.rec.off.active(),
+            Unsupported,
+            "tangents run on the host"
+        );
         let pool = &mut self.run.pool;
         let mut w = self.w0.copy(pool)?;
         let mut du = take(pool, du0);
@@ -1707,7 +1739,7 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
                         (Checkpoint::Tape(tape), du)
                     }
                 };
-                self.rec.set(p, cp, &mut self.run.pool);
+                self.rec.set(p, cp, &mut self.run.pool)?;
                 if let Some(du) = du {
                     if let Some(old) = self.tan[p].replace(du) {
                         self.run.pool.extend(old);
@@ -1739,6 +1771,7 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
             let (tape, stored, du) = match self.rec.cps.get_mut(i).and_then(Option::take) {
                 Some(Checkpoint::Tape(tape)) => {
                     let du = second.map(|_| self.tan[i].take().expect("checkpoints have tangents"));
+                    let tape = self.rec.off.up_tape(tape, &mut self.run.pool)?;
                     (tape, true, du)
                 }
                 other => {
@@ -1761,12 +1794,13 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
                 _ => self.adjoint_step(&tape, None, end, adj, info)?,
             }
             if stored && keep {
-                self.rec.cps[i] = Some(Checkpoint::Tape(tape));
+                self.rec
+                    .set(i, Checkpoint::Tape(tape), &mut self.run.pool)?;
             } else {
                 tape.recycle(&mut self.run.pool);
                 if !keep {
                     if let Some(Some(cp)) = self.rec.cps.get_mut(i).map(Option::take) {
-                        recycle(cp, &mut self.run.pool);
+                        self.rec.discard(cp, &mut self.run.pool);
                     }
                 }
             }
@@ -1807,7 +1841,16 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
             }
             None => None,
         };
+        let off = &self.rec.off;
         let (mut w, mut i) = match &self.rec.cps[j] {
+            Some(Checkpoint::State(v)) if off.active() => {
+                (off.up_window(v, &mut self.run.pool)?, j)
+            }
+            Some(Checkpoint::Tape(t)) if off.active() => {
+                ensure!(dp.is_none(), Unsupported, "tangents run on the host");
+                let next = off.window_after(t, self.rec.times[j + 1], &mut self.run.pool)?;
+                (next, j + 1)
+            }
             Some(Checkpoint::State(v)) => (v.copy(&mut self.run.pool)?, j),
             Some(Checkpoint::Tape(t)) => {
                 if let (Some(dp), Some(d)) = (dp, dw.as_mut()) {

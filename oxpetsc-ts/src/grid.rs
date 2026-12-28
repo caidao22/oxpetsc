@@ -343,10 +343,20 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         dev.set_function(&function_words(self.model, args))
     }
 
+    /// Fills the matrix with the Jacobian of the kind at `x`, on the device if `x` is there.
+    fn fill_jacobian(&mut self, t: f64, kind: Kind<'_, T>, x: &Vector<T>) -> Result<()> {
+        if is_device(x) || matches!(kind, Kind::StageDev(..)) {
+            self.prepare_device(t, kind)?;
+            let dev = self.device.as_mut().expect("made by prepare_device");
+            return dev.jacobian::<D>(&self.ad, x, &mut self.jac);
+        }
+        let f = self.point(t, kind);
+        self.ad.compute(&f, x, &mut self.jac)
+    }
+
     /// The transposed Jacobian of the kind at `x`, formed explicitly (design decision 10).
     fn transposed_kind(&mut self, t: f64, kind: Kind<'_, T>, x: &Vector<T>) -> Result<&CsrMat<T>> {
-        let f = self.point(t, kind);
-        self.ad.compute(&f, x, &mut self.jac)?;
+        self.fill_jacobian(t, kind, x)?;
         if self.transposer.is_none() {
             self.transposer = Some(Transposer::new(&self.jac)?);
         }
@@ -616,8 +626,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
 
     /// The Jacobian of the kind at `x`, for tangent solves. Collective.
     fn jacobian_kind(&mut self, t: f64, kind: Kind<'_, T>, x: &Vector<T>) -> Result<&CsrMat<T>> {
-        let f = self.point(t, kind);
-        self.ad.compute(&f, x, &mut self.jac)?;
+        self.fill_jacobian(t, kind, x)?;
         Ok(&self.jac)
     }
 
@@ -968,7 +977,7 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
     }
 
     fn jacobian(&mut self, t: f64, stage: Stage<'_, T>, x: &Vector<T>) -> Result<&CsrMat<T>> {
-        self.jacobian_kind(t, stage_kind(stage)?, x)
+        self.jacobian_kind(t, stage_kind_any(stage)?, x)
     }
 
     fn transposed_jacobian(
@@ -977,7 +986,7 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
         stage: Stage<'_, T>,
         x: &Vector<T>,
     ) -> Result<&CsrMat<T>> {
-        self.transposed_kind(t, stage_kind(stage)?, x)
+        self.transposed_kind(t, stage_kind_any(stage)?, x)
     }
 
     fn dual_transposed_jacobians(

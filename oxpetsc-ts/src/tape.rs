@@ -1,8 +1,9 @@
 //! The record of one time step: its vector operations, replayed in reverse for the adjoint.
 
 use crate::model::Part;
-use oxpetsc_core::{RealScalar, Result};
-use oxpetsc_vec::Vector;
+use oxpetsc_core::{Device, MemSpace, RealScalar, Result};
+use oxpetsc_vec::{Layout, Vector};
+use std::sync::Arc;
 
 /// A vector in the record of one step. Each operation writes a new slot, so every value a step
 /// computes stays available to its adjoint.
@@ -464,4 +465,153 @@ pub trait Method<T: RealScalar> {
     ///
     /// Errors of the operations.
     fn step(&mut self, cx: &mut StepContext<'_, T>, t: f64, dt: f64) -> Result<Option<Step>>;
+}
+
+/// Moves checkpoint vectors between the device and the host: checkpoints live in host memory,
+/// and the adjoint copies what it reads back to the device.
+#[derive(Default)]
+pub(crate) struct Offload {
+    /// Device layouts and the host layouts of their copies.
+    pairs: Vec<(Arc<Layout>, Arc<Layout>)>,
+}
+
+impl Offload {
+    /// Whether any vector has gone to the host.
+    pub(crate) fn active(&self) -> bool {
+        !self.pairs.is_empty()
+    }
+
+    /// Whether `v` is a host copy made here.
+    pub(crate) fn holds<T: RealScalar>(&self, v: &Vector<T>) -> bool {
+        self.pairs.iter().any(|(_, h)| Arc::ptr_eq(h, v.layout()))
+    }
+
+    /// The host copy of `v`; a vector in host memory stays as it is. `v` goes to the pool.
+    pub(crate) fn down<T: RealScalar>(
+        &mut self,
+        v: Vector<T>,
+        pool: &mut Vec<Vector<T>>,
+    ) -> Result<Vector<T>> {
+        let l = v.layout();
+        if l.space() == MemSpace::Host {
+            return Ok(v);
+        }
+        let host = match self.pairs.iter().find(|(d, _)| Arc::ptr_eq(d, l)) {
+            Some((_, h)) => h.clone(),
+            None => {
+                let comm = l.comm().with_device(Device::host());
+                let h = Layout::from_local(&comm, l.local_size())?;
+                self.pairs.push((l.clone(), h.clone()));
+                h
+            }
+        };
+        let h = Vector::from_vec(&host, v.host_view().to_vec())?;
+        pool.push(v);
+        Ok(h)
+    }
+
+    /// The device copy of `h`, from the pool; a vector that was never offloaded is copied.
+    pub(crate) fn up<T: RealScalar>(
+        &self,
+        h: &Vector<T>,
+        pool: &mut Vec<Vector<T>>,
+    ) -> Result<Vector<T>> {
+        let Some((dl, _)) = self
+            .pairs
+            .iter()
+            .find(|(_, hl)| Arc::ptr_eq(hl, h.layout()))
+        else {
+            let mut v = take(pool, h);
+            v.copy_from(h)?;
+            return Ok(v);
+        };
+        let mut d = match pool.iter().rposition(|v| Arc::ptr_eq(v.layout(), dl)) {
+            Some(i) => pool.swap_remove(i),
+            None => Vector::new(dl),
+        };
+        d.copy_from_host(h.as_slice())?;
+        Ok(d)
+    }
+
+    pub(crate) fn down_tape<T: RealScalar>(
+        &mut self,
+        mut tape: Tape<T>,
+        pool: &mut Vec<Vector<T>>,
+    ) -> Result<Tape<T>> {
+        for s in tape.slots.iter_mut() {
+            if let Some(v) = s.take() {
+                *s = Some(self.down(v, pool)?);
+            }
+        }
+        Ok(tape)
+    }
+
+    pub(crate) fn down_window<T: RealScalar>(
+        &mut self,
+        w: Window<T>,
+        pool: &mut Vec<Vector<T>>,
+    ) -> Result<Window<T>> {
+        let mut past = Vec::with_capacity(w.past.len());
+        for (t, v) in w.past {
+            past.push((t, self.down(v, pool)?));
+        }
+        Ok(Window {
+            t: w.t,
+            u: self.down(w.u, pool)?,
+            past,
+        })
+    }
+
+    /// The tape on the device, its host vectors dropped.
+    pub(crate) fn up_tape<T: RealScalar>(
+        &self,
+        mut tape: Tape<T>,
+        pool: &mut Vec<Vector<T>>,
+    ) -> Result<Tape<T>> {
+        for s in tape.slots.iter_mut() {
+            if let Some(h) = s.take() {
+                *s = Some(if self.holds(&h) {
+                    self.up(&h, pool)?
+                } else {
+                    h
+                });
+            }
+        }
+        Ok(tape)
+    }
+
+    /// The window on the device, copied from the host window.
+    pub(crate) fn up_window<T: RealScalar>(
+        &self,
+        w: &Window<T>,
+        pool: &mut Vec<Vector<T>>,
+    ) -> Result<Window<T>> {
+        let mut past = Vec::with_capacity(w.past.len());
+        for (t, v) in &w.past {
+            past.push((*t, self.up(v, pool)?));
+        }
+        Ok(Window {
+            t: w.t,
+            u: self.up(&w.u, pool)?,
+            past,
+        })
+    }
+
+    /// [`Window::after`] for a tape on the host.
+    pub(crate) fn window_after<T: RealScalar>(
+        &self,
+        tape: &Tape<T>,
+        t: f64,
+        pool: &mut Vec<Vector<T>>,
+    ) -> Result<Window<T>> {
+        let mut past = Vec::with_capacity(tape.history.len());
+        for &(tp, s) in &tape.history {
+            past.push((tp, self.up(tape.value(s), pool)?));
+        }
+        Ok(Window {
+            t,
+            u: self.up(tape.output(), pool)?,
+            past,
+        })
+    }
 }
