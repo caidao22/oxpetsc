@@ -2,33 +2,16 @@
 //! differences. Run it with any number of processes.
 
 use oxpetsc::{
-    Boundary, Cost, DaBuilder, Env, GridOde, HessianProduct, Model, NormType, Options, Params,
-    Patch, Result, Scalar, Terms, Ts, Vector,
+    Boundary, Cost, DaBuilder, Env, GridOde, HessianProduct, NormType, Options, Params, Patch,
+    Result, Scalar, Ts, Vector,
 };
 
-const N: i64 = 16;
+#[path = "../kernels/brusselator.rs"]
+mod brusselator;
+use brusselator::{Brusselator, N};
 
 /// The gradients for the initial state and the parameters, and their Hessian products.
 type Derivatives = (Vector<f64>, Vec<f64>, Vector<f64>, Vec<f64>);
-
-/// The Brusselator with diffusion and the mass `[1 + u^2 / 2, 2]`, `p = [a, b]`.
-struct Brusselator;
-
-impl Model<2> for Brusselator {
-    fn eval<S: Scalar>(&self, _t: f64, x: &Patch<S, 2>, p: &Params<S>, eq: &mut Terms<S, 2>) {
-        let c = S::from_f64;
-        let [u, v] = x[0];
-        let (w, e) = (x[-1], x[1]);
-        let s = c(0.02 * (N * N) as f64);
-        eq.stiff = [
-            (w[0] - c(2.0) * u + e[0]) * s,
-            (w[1] - c(2.0) * v + e[1]) * s,
-        ];
-        let (a, b) = (p.global(0), p.global(1));
-        eq.nonstiff = [a - (b + S::one()) * u + u * u * v, b * u - u * u * v];
-        eq.mass = [S::one() + c(0.5) * u * u, c(2.0)];
-    }
-}
 
 /// `b u_11(T)^2 + ∫ sum of u_i u_{i+1} + a v_i^2 dt`.
 struct Objective;
@@ -90,7 +73,8 @@ fn main() -> Result<()> {
             let mut ts = Ts::new(world);
             ts.set_from_options(&options)?;
             let mut u = u0.clone();
-            let mut ode = GridOde::new(&da, &Brusselator, p)?;
+            let model = Brusselator::new();
+            let mut ode = GridOde::new(&da, &model, p)?;
             let mut rec = ts.solve_recorded(&mut ode, &mut u)?;
             let mut lambda = [da.global_vector::<f64>()];
             let mut mu = vec![vec![0.0; 2]];
@@ -147,7 +131,7 @@ fn main() -> Result<()> {
             let mut u = u0.clone();
             u.axpy(s * h, &du)?;
             let p = [p0[0] + s * h * dp[0], p0[1] + s * h * dp[1]];
-            ts.solve(&mut GridOde::new(&da, &Brusselator, &p)?, &mut u)?;
+            ts.solve(&mut GridOde::new(&da, &Brusselator::new(), &p)?, &mut u)?;
             Ok(u)
         };
         let mut fd = final_state(1.0)?;
@@ -156,7 +140,8 @@ fn main() -> Result<()> {
         let mut ts = Ts::new(world);
         ts.set_from_options(&options)?;
         let mut u = u0.clone();
-        let mut ode = GridOde::new(&da, &Brusselator, &p0)?;
+        let model = Brusselator::new();
+        let mut ode = GridOde::new(&da, &model, &p0)?;
         let mut rec = ts.solve_recorded(&mut ode, &mut u)?;
         let mut dt = da.global_vector::<f64>();
         rec.tangent(&du, &dp, &mut dt)?;

@@ -26,6 +26,10 @@ name = "gpu-check"
 required-features = ["cuda"]
 
 [[bin]]
+name = "gpu-ts-check"
+required-features = ["cuda"]
+
+[[bin]]
 name = "mg-check"
 required-features = ["faer"]
 
@@ -35,3 +39,7 @@ required-features = ["hypre"]
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "gpu-fe-ts-check"
+required-features = ["cuda"]

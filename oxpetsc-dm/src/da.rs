@@ -727,6 +727,20 @@ impl Da {
         &self.comm
     }
 
+    /// The same grid with its vectors and matrices in host memory, for values that cannot live
+    /// on a device, such as dual numbers.
+    ///
+    /// # Errors
+    ///
+    /// Those of the layout and ghost setup.
+    pub fn on_host(&self) -> Result<Da> {
+        let mut da = self.clone();
+        da.comm = self.comm.with_device(oxpetsc_core::Device::host());
+        da.layout = Layout::from_local(&da.comm, self.owned.len() * self.dof)?;
+        da.setup_ghosts()?;
+        Ok(da)
+    }
+
     /// The number of dimensions: 1, 2, or 3.
     pub fn dim(&self) -> usize {
         self.dim
@@ -890,17 +904,17 @@ impl Da {
         );
         let _e = log_event!("DMGlobalToLocal");
         let sf = self.ghost_sf.as_ref().expect("build() sets up the ghosts");
-        let global = global.cpu()?;
-        let pending = sf.bcast_begin(global)?;
+        let global = global.host_view();
+        let pending = sf.bcast_begin(&global)?;
         let row = o.xm() * dof;
         let rows = (o.zs..o.ze).flat_map(|k| (o.ys..o.ye).map(move |j| (j, k)));
         for (n, (j, k)) in rows.enumerate() {
             let at = g.offset((o.xs, j, k)) * dof;
             local[at..at + row].copy_from_slice(&global[n * row..(n + 1) * row]);
         }
-        let mut ghosts = self.layout.buffer::<T>(self.ghost_positions.len());
-        pending.end(ghosts.cpu_mut()?)?;
-        for (&p, &v) in self.ghost_positions.iter().zip(ghosts.cpu()?) {
+        let mut ghosts = vec![T::zero(); self.ghost_positions.len()];
+        pending.end(&mut ghosts)?;
+        for (&p, &v) in self.ghost_positions.iter().zip(&ghosts) {
             local[p] = v;
         }
         Ok(())

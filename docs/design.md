@@ -1747,8 +1747,17 @@ kernels halved them on any number of processes (chosen 2026-12-17).
   its checkpoints and tape slots in host memory (`Offload`): they are copied down when stored
   and up when the adjoint reads them, so a long store-all run does not fill GPU memory. Host
   and GPU gradients of ex5adj are equal under store-all, revolve, and cams on 1 and 2
-  processes. Tangents, Hessian products, and parameter gradients stay on the host. On
-  512x512 CN, 20 forward steps take 1.70 s against 4.70 s on the host.
+  processes. First-order tangents run on the device too (the product kernel with the
+  parameters' tangent and the `z` tangent as arguments), reading offloaded tapes. Cost
+  integrals and parameter gradients download the state and run the host's AD code, so they are
+  correct but not fast. Hessian products of grid models run on the device: dual vectors cannot
+  live in CUDA memory, so the kernel `oxp_<name>_jacobian_dual` works on the real pairs
+  `[x, dx]` and writes the Jacobian and its derivative along the tangent as two real
+  matrices; the host's dual work space (`Da::on_host`) serves only the cost and parameter
+  passes. Hessian products of `FeOde` refuse a device. `gpu-ts-check` (Brusselator, costs, parameters,
+  checkpoints) and `gpu-fe-ts-check` (ex45's heat equation, P2, adjoint and tangent, 1, 2, and
+  4 processes) compare the device with the host to 1e-9. On 512x512 CN, 20 forward steps take
+  1.70 s against 4.70 s on the host.
 - ex19 runs its residual, AD Jacobian, and AD products on the device, also for rediscretized
   coarse Jacobians. Against C's CUDA build, with C's finite-difference Jacobian
   (`GPU=1 scripts/compare-snes.py ex19`): 126 configurations (Jacobi, block Jacobi, multigrid,

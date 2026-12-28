@@ -107,6 +107,9 @@ extern "C" __global__ void pair_##S(u64 n, const T* x, const T* a, T* out) { \
 extern "C" __global__ void derivative_##S(u64 n, const T* f, T* y) { \
   LOOP(e, n) y[e] = f[2 * e + 1]; \
 } \
+extern "C" __global__ void unpair_##S(u64 n, const T* in, T* a, T* b) { \
+  LOOP(e, n) { a[e] = in[2 * e]; b[e] = in[2 * e + 1]; } \
+} \
 extern "C" __global__ void zero_##S(u64 n, T* y) { LOOP(e, n) y[e] = 0; }
 VEC_KERNELS(d, double)
 VEC_KERNELS(s, float)
@@ -556,10 +559,20 @@ struct Jacobian<R: RealScalar> {
     offsets: DeviceArray<GlobalIndex>,
     m: usize,
     box_shape: DeviceArray<u64>,
+    box_len: usize,
     positions: DeviceArray<i32>,
     threads: usize,
     // The kernel, and for boxes that do not fit in local memory, their scratch memory.
     kernel: String,
+    scratch: Option<DeviceArray<R>>,
+    // The same for nested dual numbers (second derivatives), made on first use: the dual
+    // values of the diagonal and off-diagonal blocks, and the scratch boxes.
+    second: Option<SecondJacobian<R>>,
+}
+
+/// The work space of [`DevicePoints::jacobian_dual`].
+struct SecondJacobian<R: RealScalar> {
+    values: [DeviceArray<R>; 2],
     scratch: Option<DeviceArray<R>>,
 }
 
@@ -767,36 +780,7 @@ impl<R: RealScalar> DevicePoints<R> {
         );
         let _e = log_event!("MatADPointApply");
         let cuda = self.cuda.clone();
-        if self.jacobian.as_ref().is_none_or(|j| j.pattern != mat.id()) {
-            let (offsets, box_shape) = ad.device_stencil();
-            let positions = grid_positions::<R>(&cuda, &da.numbering(), offsets, mat)?;
-            let points = box_shape.len;
-            let nbox = points * D;
-            let m = offsets.len();
-            let per_thread = nbox * size_of::<Dual<R, LANES>>();
-            let most = (BOX_BYTES / per_thread / 256).max(1) * 256;
-            let threads = launch_threads(self.points.min(most));
-            let local = LOCAL_BOXES.contains(&points);
-            let flat: Vec<GlobalIndex> = offsets.iter().flatten().copied().collect();
-            self.jacobian = Some(Jacobian {
-                pattern: mat.id(),
-                offsets: DeviceArray::from_host(&cuda, &flat)?,
-                m,
-                box_shape: DeviceArray::from_bytes_of(&cuda, &box_shape)?,
-                positions,
-                threads,
-                kernel: if local {
-                    format!("jacobian{points}")
-                } else {
-                    "jacobian".into()
-                },
-                scratch: if local {
-                    None
-                } else {
-                    Some(DeviceArray::zeros(&cuda, threads * nbox * (LANES + 1))?)
-                },
-            });
-        }
+        self.prepare_jacobian::<D>(ad, mat)?;
         self.x.update(&cuda, &da, x)?;
         let this = &*self;
         let j = this.jacobian.as_ref().expect("made above");
@@ -841,6 +825,202 @@ impl<R: RealScalar> DevicePoints<R> {
             Ok(())
         })
     }
+
+    /// Makes the stencil, positions, and boxes of the AD Jacobian for `mat`'s pattern.
+    #[track_caller]
+    fn prepare_jacobian<const D: usize>(
+        &mut self,
+        ad: &AdJacobian<R>,
+        mat: &CsrMat<R>,
+    ) -> Result<()> {
+        let da = ad.da().clone();
+        let cuda = self.cuda.clone();
+        if self.jacobian.as_ref().is_none_or(|j| j.pattern != mat.id()) {
+            let (offsets, box_shape) = ad.device_stencil();
+            let positions = grid_positions::<R>(&cuda, &da.numbering(), offsets, mat)?;
+            let points = box_shape.len;
+            let nbox = points * D;
+            let m = offsets.len();
+            let per_thread = nbox * size_of::<Dual<R, LANES>>();
+            let most = (BOX_BYTES / per_thread / 256).max(1) * 256;
+            let threads = launch_threads(self.points.min(most));
+            let local = LOCAL_BOXES.contains(&points);
+            let flat: Vec<GlobalIndex> = offsets.iter().flatten().copied().collect();
+            self.jacobian = Some(Jacobian {
+                pattern: mat.id(),
+                offsets: DeviceArray::from_host(&cuda, &flat)?,
+                m,
+                box_shape: DeviceArray::from_bytes_of(&cuda, &box_shape)?,
+                box_len: points,
+                positions,
+                threads,
+                kernel: if local {
+                    format!("jacobian{points}")
+                } else {
+                    "jacobian".into()
+                },
+                scratch: if local {
+                    None
+                } else {
+                    Some(DeviceArray::zeros(&cuda, threads * nbox * (LANES + 1))?)
+                },
+                second: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// The local vector of duals `x + eps a` in the product's work space, as pairs.
+    #[track_caller]
+    fn dual_local(&mut self, da: &Da, x: &Vector<R>, a: &Vector<R>) -> Result<()> {
+        let cuda = self.cuda.clone();
+        if self.product.is_none() {
+            let len = self.x.local.len();
+            self.product = Some(Product {
+                a: DeviceLocal::new(&cuda, da)?,
+                local: DeviceArray::zeros(&cuda, 2 * len)?,
+                f: DeviceArray::zeros(&cuda, 2 * da.owned().len() * da.dof())?,
+            });
+        }
+        self.x.update(&cuda, da, x)?;
+        let p = self.product.as_mut().expect("made above");
+        p.a.update(&cuda, da, a)?;
+        let n = self.x.local.len();
+        // SAFETY: pair reads n values of each local vector and writes 2 n.
+        unsafe {
+            launch(
+                &cuda,
+                MODULE,
+                source(),
+                &vec_kernel::<R>("pair"),
+                n,
+                &[
+                    KernelArg::U64(n as u64),
+                    KernelArg::U64(self.x.local.ptr()),
+                    KernelArg::U64(p.a.local.ptr()),
+                    KernelArg::U64(p.local.ptr()),
+                ],
+            )
+        }
+    }
+
+    /// Fills `mat` with the Jacobian at `x` and `mdot` with its derivative along the tangent
+    /// `dx`, by nested dual numbers on the device. Both have the pattern of `ad`'s matrices.
+    /// Collective.
+    #[track_caller]
+    pub(crate) fn jacobian_dual<const D: usize>(
+        &mut self,
+        ad: &AdJacobian<R>,
+        x: &Vector<R>,
+        dx: &Vector<R>,
+        mat: &mut CsrMat<R>,
+        mdot: &mut CsrMat<R>,
+    ) -> Result<()> {
+        let da = ad.da().clone();
+        ensure!(
+            mat.rows().same(da.layout()) && mat.cols().same(da.layout()),
+            Incompatible,
+            "the matrix does not belong to this grid"
+        );
+        ensure!(
+            mat.id() != mdot.id()
+                && mat.diag_block().values().len() == mdot.diag_block().values().len()
+                && mat.offd_block().values().len() == mdot.offd_block().values().len(),
+            Incompatible,
+            "the matrices do not have one pattern"
+        );
+        let _e = log_event!("MatADPointApply");
+        let cuda = self.cuda.clone();
+        self.prepare_jacobian::<D>(ad, mat)?;
+        self.dual_local(&da, x, dx)?;
+        let (nd, no) = (
+            mat.diag_block().values().len(),
+            mat.offd_block().values().len(),
+        );
+        {
+            let j = self.jacobian.as_mut().expect("made above");
+            if j.second.is_none() {
+                let nbox = j.box_len * D;
+                j.second = Some(SecondJacobian {
+                    values: [
+                        DeviceArray::zeros(&cuda, 2 * nd.max(1))?,
+                        DeviceArray::zeros(&cuda, 2 * no.max(1))?,
+                    ],
+                    scratch: if j.scratch.is_none() {
+                        None
+                    } else {
+                        Some(DeviceArray::zeros(
+                            &cuda,
+                            2 * j.threads * nbox * (LANES + 1),
+                        )?)
+                    },
+                });
+            }
+        }
+        let this = &*self;
+        let j = this.jacobian.as_ref().expect("made above");
+        let s = j.second.as_ref().expect("made above");
+        let p = this.product.as_ref().expect("made by dual_local");
+        let kernel = j.kernel.replacen("jacobian", "jacobian_dual", 1);
+        mat.with_device_values_mut(|diag, offd| {
+            for (v, n) in s.values.iter().zip([2 * nd, 2 * no]) {
+                // SAFETY: zero writes the 2 nnz values of the block's duals.
+                unsafe {
+                    launch(
+                        &cuda,
+                        MODULE,
+                        source(),
+                        &vec_kernel::<R>("zero"),
+                        n,
+                        &[KernelArg::U64(n as u64), KernelArg::U64(v.ptr())],
+                    )?;
+                }
+            }
+            for start in (0..j.m * D).step_by(LANES) {
+                let mut args = vec![
+                    KernelArg::U64(this.fun.ptr()),
+                    KernelArg::U64(this.grid.ptr()),
+                    KernelArg::U64(p.local.ptr()),
+                    KernelArg::U64(j.offsets.ptr()),
+                    KernelArg::U64(j.m as u64),
+                    KernelArg::U64(j.box_shape.ptr()),
+                    KernelArg::U64(j.positions.ptr()),
+                    KernelArg::U64(diag.rowptr),
+                    KernelArg::U64(offd.rowptr),
+                    KernelArg::U64(s.values[0].ptr()),
+                    KernelArg::U64(s.values[1].ptr()),
+                    KernelArg::U64(start as u64),
+                ];
+                if let Some(scratch) = &s.scratch {
+                    args.push(KernelArg::U64(scratch.ptr()));
+                }
+                // SAFETY: as in `jacobian`, on duals: the local vector holds pairs, the values
+                // and scratch twice the reals.
+                unsafe { this.launch(&kernel, j.threads, &args)? };
+            }
+            mdot.with_device_values_mut(|ddiag, doffd| {
+                for (v, a, b) in [(&s.values[0], &diag, &ddiag), (&s.values[1], &offd, &doffd)] {
+                    // SAFETY: unpair reads 2 nnz values and writes nnz to each block.
+                    unsafe {
+                        launch(
+                            &cuda,
+                            MODULE,
+                            source(),
+                            &vec_kernel::<R>("unpair"),
+                            a.nnz,
+                            &[
+                                KernelArg::U64(a.nnz as u64),
+                                KernelArg::U64(v.ptr()),
+                                KernelArg::U64(a.values),
+                                KernelArg::U64(b.values),
+                            ],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+        })
+    }
 }
 
 impl DeviceKernels {
@@ -883,21 +1063,24 @@ impl DeviceKernels {
                     );
                 }
                 let boxes = LOCAL_BOXES.iter().map(|b| (b.to_string(), ""));
-                let boxes = boxes.chain([(String::new(), ", void* scratch")]);
-                for ((b, scratch), sfx) in boxes.flat_map(|b| [(b.clone(), ""), (b, "_f32")]) {
+                let boxes: Vec<_> = boxes.chain([(String::new(), ", void* scratch")]).collect();
+                let boxes = ["jacobian", "jacobian_dual"]
+                    .into_iter()
+                    .flat_map(|k| boxes.iter().cloned().map(move |b| (k, b)));
+                for ((k, (b, scratch)), sfx) in boxes.flat_map(|b| [(b.clone(), ""), (b, "_f32")]) {
                     let (decl, arg) = if scratch.is_empty() {
                         ("", "")
                     } else {
                         ("void*, ", "scratch, ")
                     };
                     s += &format!(
-                        "extern \"C\" __device__ void oxp_{n}_jacobian{b}{sfx}(const void*, \
+                        "extern \"C\" __device__ void oxp_{n}_{k}{b}{sfx}(const void*, \
                          const void*, const void*, const void*, u64, const void*, const void*, \
                          const void*, const void*, void*, void*, u64, {decl}u64, u64);\n\
-                         extern \"C\" __global__ void {n}_jacobian{b}{sfx}(const void* fun, \
+                         extern \"C\" __global__ void {n}_{k}{b}{sfx}(const void* fun, \
                          const void* grid, const void* local, const void* offsets, u64 m, \
                          const void* box, const void* positions, const void* drows, \
-                         const void* orows, void* dvals, void* ovals, u64 start{scratch}) {{ FIRST oxp_{n}_jacobian{b}{sfx}(fun, grid, local, offsets, m, \
+                         const void* orows, void* dvals, void* ovals, u64 start{scratch}) {{ FIRST oxp_{n}_{k}{b}{sfx}(fun, grid, local, offsets, m, \
                          box, positions, drows, orows, dvals, ovals, start, {arg}first, step); \
                          }}\n"
                     );

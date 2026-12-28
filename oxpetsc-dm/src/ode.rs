@@ -163,6 +163,28 @@ impl<R: RealScalar> DeviceFun<R> {
         #[cfg(not(feature = "cuda"))]
         bail!(Unsupported, "oxpetsc was built without the cuda feature")
     }
+
+    /// Fills `mat` with the Jacobian at `x` and `mdot` with its derivative along the tangent
+    /// `dx`, by nested dual numbers. Collective.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if the vectors are not in CUDA memory.
+    #[track_caller]
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    pub fn jacobian_dual<const D: usize>(
+        &mut self,
+        ad: &crate::AdJacobian<R>,
+        x: &Vector<R>,
+        dx: &Vector<R>,
+        mat: &mut oxpetsc_mat::CsrMat<R>,
+        mdot: &mut oxpetsc_mat::CsrMat<R>,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        return self.inner.points.jacobian_dual::<D>(ad, x, dx, mat, mdot);
+        #[cfg(not(feature = "cuda"))]
+        bail!(Unsupported, "oxpetsc was built without the cuda feature")
+    }
 }
 
 /// `values`, or one zero if there are none: device arrays are not empty.

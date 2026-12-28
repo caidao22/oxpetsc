@@ -10,7 +10,11 @@ Changes that users see. oxpetsc has not had a release yet.
 - Time stepping of grid models (`GridOde`) on the GPU with `-device cuda`: explicit and implicit
   methods, error norms, and the discrete adjoint. Time-dependent models register with
   `ode_models`. Checkpoints and the tape stay in host memory and go to the device when the
-  adjoint reads them. Tangents, Hessian products, and parameter gradients still run on the host.
+  adjoint reads them. First-order tangents, and the adjoints and tangents of finite element time
+  stepping (`FeOde`), run on the device too. Hessian products of grid models run on the device
+  too: one nested-dual AD Jacobian kernel gives the Jacobian and its tangent derivative. Costs
+  and parameter gradients download the state; the Hessian products of finite element time
+  stepping refuse a device (`Unsupported`).
 
 ### Documentation
 

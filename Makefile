@@ -31,7 +31,7 @@ check:
 
 check-cuda:
 	cargo test -p oxpetsc-vec --features cuda
-	cargo test -p oxpetsc-mpitest --features cuda gpu_check
+	cargo test -p oxpetsc-mpitest --features cuda gpu_
 
 check-hypre:
 	cargo clippy --workspace --all-targets --features oxpetsc-mpitest/hypre -- -D warnings

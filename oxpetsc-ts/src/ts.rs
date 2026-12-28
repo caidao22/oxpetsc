@@ -1515,6 +1515,13 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
     fn run_adjoint(&mut self, mut adj: Adj<'_, T, P>) -> Result<AdjointInfo> {
         let np = self.run.problem.num_params();
         let layout = self.run.problem.layout().clone();
+        ensure!(
+            adj.second.is_none()
+                || layout.space() == oxpetsc_core::MemSpace::Host
+                || self.run.problem.second_order_on_device(),
+            Unsupported,
+            "this problem's Hessian products run on the host"
+        );
         let nc = adj.lambda.len();
         ensure!(
             adj.lambda.iter().all(|l| l.layout().same(&layout)),
@@ -1642,11 +1649,6 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
         store: bool,
         info: &mut AdjointInfo,
     ) -> Result<Vec<Vector<T>>> {
-        ensure!(
-            !self.rec.off.active(),
-            Unsupported,
-            "tangents run on the host"
-        );
         let pool = &mut self.run.pool;
         let mut w = self.w0.copy(pool)?;
         let mut du = take(pool, du0);
@@ -1665,7 +1667,16 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
             if store && matches!(self.rec.cps.get(i), Some(Some(_))) {
                 self.tan[i] = Some(copy(&dw, &mut self.run.pool)?);
             }
-            let replayed = match self.rec.cps.get(i) {
+            // A tape in host memory comes up for its step and goes back down after.
+            let mut kept = None;
+            let replayed = match self.rec.cps.get_mut(i) {
+                Some(slot @ Some(Checkpoint::Tape(_))) if self.rec.off.active() => {
+                    let Some(Checkpoint::Tape(t)) = slot.take() else {
+                        unreachable!("matched above")
+                    };
+                    kept = Some(i);
+                    Some(self.rec.off.up_tape(t, &mut self.run.pool)?)
+                }
                 Some(Some(Checkpoint::Tape(_))) => None,
                 _ => {
                     info.recomputed += 1;
@@ -1684,7 +1695,13 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
                 std::mem::replace(&mut w, next).recycle(&mut self.run.pool);
             }
             if let Some(t) = replayed {
-                t.recycle(&mut self.run.pool);
+                match kept {
+                    Some(i) => {
+                        let t = self.rec.off.down_tape(t, &mut self.run.pool)?;
+                        self.rec.cps[i] = Some(Checkpoint::Tape(t));
+                    }
+                    None => t.recycle(&mut self.run.pool),
+                }
             }
         }
         if store && end < self.tan.len() && matches!(self.rec.cps.get(end), Some(Some(_))) {
@@ -1847,7 +1864,13 @@ impl<'a, T: RealScalar, P: TimeProblem<T>> Recording<'a, T, P> {
                 (off.up_window(v, &mut self.run.pool)?, j)
             }
             Some(Checkpoint::Tape(t)) if off.active() => {
-                ensure!(dp.is_none(), Unsupported, "tangents run on the host");
+                if let (Some(dp), Some(d)) = (dp, dw.as_mut()) {
+                    let t = off.up_tape_ref(t, &mut self.run.pool)?;
+                    let tg = self.run.tangents(&t, d, dp, info)?;
+                    let next = self.run.window_tangents(&t, tg);
+                    self.run.pool.extend(std::mem::replace(d, next));
+                    t.recycle(&mut self.run.pool);
+                }
                 let next = off.window_after(t, self.rec.times[j + 1], &mut self.run.pool)?;
                 (next, j + 1)
             }

@@ -580,6 +580,34 @@ impl Offload {
         Ok(tape)
     }
 
+    /// A copy of the host tape on the device; the tape stays.
+    pub(crate) fn up_tape_ref<T: RealScalar>(
+        &self,
+        tape: &Tape<T>,
+        pool: &mut Vec<Vector<T>>,
+    ) -> Result<Tape<T>> {
+        let mut slots = Vec::with_capacity(tape.slots.len());
+        for s in &tape.slots {
+            slots.push(match s {
+                Some(h) if self.holds(h) => Some(self.up(h, pool)?),
+                Some(h) => {
+                    let mut v = take(pool, h);
+                    v.copy_from(h)?;
+                    Some(v)
+                }
+                None => None,
+            });
+        }
+        Ok(Tape {
+            ops: tape.ops.clone(),
+            slots,
+            inputs: tape.inputs,
+            output: tape.output,
+            history: tape.history.clone(),
+            quadrature: tape.quadrature.clone(),
+        })
+    }
+
     /// The window on the device, copied from the host window.
     pub(crate) fn up_window<T: RealScalar>(
         &self,

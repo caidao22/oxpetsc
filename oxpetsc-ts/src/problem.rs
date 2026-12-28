@@ -56,6 +56,12 @@ pub trait TimeProblem<T: RealScalar> {
     /// The number of parameters.
     fn num_params(&self) -> usize;
 
+    /// Whether second-order products (Hessian-vector products) work on states in device memory.
+    /// Problems that return `false` take host states only.
+    fn second_order_on_device(&self) -> bool {
+        false
+    }
+
     /// Whether some equation is algebraic (zero mass) at `u`.
     fn has_algebraic(&mut self, t: f64, u: &Vector<T>) -> Result<bool>;
 

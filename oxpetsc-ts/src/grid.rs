@@ -80,11 +80,12 @@ struct Tan<'v, T> {
 }
 
 impl<'v, T: RealScalar> Tan<'v, T> {
-    fn of(t: Tangent<'v, T>) -> Result<Self> {
-        Ok(Tan {
+    /// The tangent with `dz` in host memory: `dz` holds the copy of a vector in another space.
+    fn of(t: Tangent<'v, T>, dz: &'v Option<oxpetsc_vec::HostView<'v, T>>) -> Self {
+        Tan {
             dp: t.dp,
-            dz: t.dz.map(|v| v.cpu()).transpose()?,
-        })
+            dz: dz.as_deref(),
+        }
     }
 }
 
@@ -192,6 +193,8 @@ impl<I: Cost<D>, const D: usize> PointFunction<D> for IntegrandFn<'_, I> {
 /// The work space of second derivatives: values with tangents, and the Jacobian with its
 /// derivative along the tangent.
 struct SecondWork<T: RealScalar> {
+    // The grid with host memory, where the dual values live.
+    da: Da,
     ad: AdJacobian<Dual<T, 1>>,
     jac: CsrMat<Dual<T, 1>>,
     jdot: CsrMat<T>,
@@ -203,7 +206,7 @@ struct SecondWork<T: RealScalar> {
 
 /// `out = sum of the derivative parts of the dual values` into a real vector.
 fn tangent_parts<T: RealScalar>(d: &Vector<Dual<T, 1>>, out: &mut Vector<T>) -> Result<()> {
-    for (o, v) in out.cpu_mut()?.iter_mut().zip(d.cpu()?) {
+    for (o, v) in out.host_view_mut().iter_mut().zip(d.host_view().iter()) {
         *o = v.derivatives()[0];
     }
     Ok(())
@@ -308,6 +311,17 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
 
     /// The device function, made if need be, with the bytes of `kind` at time `t` set.
     fn prepare_device(&mut self, t: f64, kind: Kind<'_, T>) -> Result<()> {
+        self.prepare_device_tangent(t, kind, None)
+    }
+
+    /// [`Self::prepare_device`] with a tangent: the tangents of the parameters and the device
+    /// address of the tangent of the stage's `z`.
+    fn prepare_device_tangent(
+        &mut self,
+        t: f64,
+        kind: Kind<'_, T>,
+        tangent: Option<(&[f64], Option<u64>)>,
+    ) -> Result<()> {
         let o = &self.owned;
         let owned = [
             o.xs,
@@ -340,6 +354,14 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
             )
         };
         args.params = dev.params_ptr() as *const f64;
+        if let Some((dp, dz)) = tangent {
+            if !dp.is_empty() {
+                args.dp = dev.dp_ptr(dp)? as *const f64;
+            }
+            if let Some(dz) = dz {
+                args.dz = dz as *const T;
+            }
+        }
         dev.set_function(&function_words(self.model, args))
     }
 
@@ -381,7 +403,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         }
         self.da.global_to_local(x, &mut self.local)?;
         let local: Vec<Dual<T, 1>> = self.local.iter().map(|&v| Dual::constant(v)).collect();
-        let w = w.cpu()?;
+        let w = w.host_view();
         let f = self.point(t, kind);
         let mut sums = vec![0.0; self.params.len()];
         for (k, sum) in sums.iter_mut().enumerate() {
@@ -464,7 +486,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
                 .expect("created above")
                 .update(&self.jac)?;
             for (k, g) in grads[c0..].iter_mut().take(D).enumerate() {
-                for (i, v) in ones.cpu_mut()?.iter_mut().enumerate() {
+                for (i, v) in ones.host_view_mut().iter_mut().enumerate() {
                     *v = if i % D == k { T::one() } else { T::zero() };
                 }
                 jt.mult(&ones, g)?;
@@ -521,14 +543,16 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
     fn second(&mut self) -> Result<&mut SecondWork<T>> {
         if self.second.is_none() {
             let da = self.da;
+            let host = da.on_host()?;
             self.second = Some(SecondWork {
-                ad: AdJacobian::new(da),
-                jac: da.create_matrix()?,
+                ad: AdJacobian::new(&host),
+                jac: host.create_matrix()?,
                 jdot: da.create_matrix()?,
                 transposer: None,
-                x: da.global_vector(),
-                f: da.global_vector(),
-                local: da.local_vec(),
+                x: host.global_vector(),
+                f: host.global_vector(),
+                local: host.local_vec(),
+                da: host,
             });
         }
         Ok(self.second.as_mut().expect("created above"))
@@ -537,7 +561,8 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
     /// Sets the dual state `x + eps dx` of the second-derivative work space.
     fn set_dual(&mut self, x: &Vector<T>, dx: &Vector<T>) -> Result<()> {
         let w = self.second()?;
-        for ((d, &v), &t) in w.x.cpu_mut()?.iter_mut().zip(x.cpu()?).zip(dx.cpu()?) {
+        let (xh, dh) = (x.host_view(), dx.host_view());
+        for ((d, &v), &t) in w.x.host_view_mut().iter_mut().zip(xh.iter()).zip(dh.iter()) {
             *d = Dual::new(v, [t]);
         }
         Ok(())
@@ -555,10 +580,23 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         out: &mut Vector<T>,
     ) -> Result<()> {
         self.evaluations += 1;
+        if is_device(x) || matches!(kind, Kind::StageDev(..)) {
+            let dz = match tan.dz {
+                Some(v) => match device_address(v) {
+                    Some(a) => Some(a),
+                    None => bail!(Unsupported, "dz is not in CUDA memory"),
+                },
+                None => None,
+            };
+            self.prepare_device_tangent(t, kind, Some((tan.dp, dz)))?;
+            let dev = self.device.as_mut().expect("made by prepare_device");
+            return dev.product(self.da, x, dx, out);
+        }
         self.set_dual(x, dx)?;
-        let f = self.point_tan(t, kind, Tan::of(tan)?);
+        let dz = tan.dz.map(|v| v.host_view());
+        let f = self.point_tan(t, kind, Tan::of(tan, &dz));
         let w = self.second.as_mut().expect("set up");
-        self.da.eval_points(&f, &w.x, &mut w.f, &mut w.local)?;
+        w.da.eval_points(&f, &w.x, &mut w.f, &mut w.local)?;
         tangent_parts(&w.f, out)
     }
 
@@ -592,6 +630,12 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
                 *a = b.derivatives()[0];
             }
         }
+        self.finish_transposes()
+    }
+
+    /// The transposes of `self.jac` and the second work space's `jdot`.
+    fn finish_transposes(&mut self) -> Result<(&CsrMat<T>, &CsrMat<T>)> {
+        let w = self.second.as_mut().expect("set up");
         if self.transposer.is_none() {
             self.transposer = Some(Transposer::new(&self.jac)?);
         }
@@ -620,7 +664,23 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         x: &Vector<T>,
         dx: &Vector<T>,
     ) -> Result<(&CsrMat<T>, &CsrMat<T>)> {
-        let f = self.point_tan(t, kind, Tan::of(tan)?);
+        if is_device(x) || matches!(kind, Kind::StageDev(..)) {
+            let dz = match tan.dz {
+                Some(v) => match device_address(v) {
+                    Some(a) => Some(a),
+                    None => bail!(Unsupported, "dz is not in CUDA memory"),
+                },
+                None => None,
+            };
+            self.prepare_device_tangent(t, kind, Some((tan.dp, dz)))?;
+            self.second()?;
+            let w = self.second.as_mut().expect("set up");
+            let dev = self.device.as_mut().expect("made by prepare_device");
+            dev.jacobian_dual::<D>(&self.ad, x, dx, &mut self.jac, &mut w.jdot)?;
+            return self.finish_transposes();
+        }
+        let dz = tan.dz.map(|v| v.host_view());
+        let f = self.point_tan(t, kind, Tan::of(tan, &dz));
         self.dual_transposes(&f, x, dx)
     }
 
@@ -647,8 +707,9 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         if self.params.is_empty() {
             return Ok(());
         }
-        let f = self.point_tan(t, kind, Tan::of(tan)?);
-        let (w0, w1) = (w.0.cpu()?, w.1.cpu()?);
+        let dz = tan.dz.map(|v| v.host_view());
+        let f = self.point_tan(t, kind, Tan::of(tan, &dz));
+        let (w0, w1) = (w.0.host_view(), w.1.host_view());
         let sums = self.nested_param_pass(x, dx, tan.dp, 2, |n, x, p, acc| {
             let v = f.value(x, p);
             for (c, vc) in v.iter().enumerate() {
@@ -680,7 +741,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
     {
         self.set_dual(x, dx)?;
         let sw = self.second.as_mut().expect("set up");
-        self.da.global_to_local(&sw.x, &mut sw.local)?;
+        sw.da.global_to_local(&sw.x, &mut sw.local)?;
         let local: Vec<Dual<Dual<T, 1>, 1>> = sw.local.iter().map(|&v| Dual::constant(v)).collect();
         let np = self.params.len();
         let mut sums = vec![0.0; m * np];
@@ -725,7 +786,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
             };
             let (jt, jdt) = self.dual_transposes(&f, x, dx)?;
             for k in 0..D.min(grads.len() - c0) {
-                for (i, v) in ones.cpu_mut()?.iter_mut().enumerate() {
+                for (i, v) in ones.host_view_mut().iter_mut().enumerate() {
                     *v = if i % D == k { T::one() } else { T::zero() };
                 }
                 jt.mult(&ones, &mut grads[c0 + k])?;
@@ -925,7 +986,7 @@ fn stage_kind<T: RealScalar>(s: Stage<'_, T>) -> Result<Kind<'_, T>> {
 fn fun_kind<T: RealScalar>(f: Fun<'_, T>) -> Result<Kind<'_, T>> {
     Ok(match f {
         Fun::Slope(part) => Kind::Slope(part),
-        Fun::Stage(s) => stage_kind(s)?,
+        Fun::Stage(s) => stage_kind_any(s)?,
     })
 }
 
@@ -936,6 +997,10 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
 
     fn num_params(&self) -> usize {
         self.params.len()
+    }
+
+    fn second_order_on_device(&self) -> bool {
+        true
     }
 
     fn has_algebraic(&mut self, t: f64, u: &Vector<T>) -> Result<bool> {
@@ -997,7 +1062,7 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
         x: &Vector<T>,
         dx: &Vector<T>,
     ) -> Result<(&CsrMat<T>, &CsrMat<T>)> {
-        self.dual_transposed_kind(t, stage_kind(stage)?, tan, x, dx)
+        self.dual_transposed_kind(t, stage_kind_any(stage)?, tan, x, dx)
     }
 
     fn stage_param_add(
@@ -1009,7 +1074,8 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
         w: &Vector<T>,
         mu: &mut [f64],
     ) -> Result<()> {
-        self.param_kind_add(t, stage_kind(stage)?, x, alpha, w, mu)
+        let z = stage.z.host_view();
+        self.param_kind_add(t, Kind::Stage(stage.part, stage.shift, &z), x, alpha, w, mu)
     }
 
     fn stage_param_dual(
@@ -1023,7 +1089,9 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
         w: (&Vector<T>, &Vector<T>),
         mu: (&mut [f64], &mut [f64]),
     ) -> Result<()> {
-        self.param_kind_dual(t, stage_kind(stage)?, tan, x, dx, alpha, w, mu)
+        let z = stage.z.host_view();
+        let kind = Kind::Stage(stage.part, stage.shift, &z);
+        self.param_kind_dual(t, kind, tan, x, dx, alpha, w, mu)
     }
 
     fn mass_transposed(

@@ -387,6 +387,111 @@ macro_rules! export_point_function_as {
             jacobian_local!(25);
             jacobian_local!(27);
             jacobian_local!(125);
+
+            /// # Safety
+            ///
+            /// As `oxpetsc_kernel::device::jacobian`, on nested dual numbers: the local vector and
+            /// the values are `Dual<$r, 1>`, a value and its derivative along a tangent.
+            #[allow(clippy::too_many_arguments)]
+            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_jacobian_dual", $sfx))]
+            unsafe extern "C" fn jacobian_dual(
+                fun: *const $f,
+                grid: *const DeviceGrid,
+                local: *const Dual<$r, 1>,
+                offsets: *const [GlobalIndex; 3],
+                m: u64,
+                box_: *const BoxShape,
+                positions: *const u32,
+                drows: *const LocalIndex,
+                orows: *const LocalIndex,
+                dvals: *mut Dual<$r, 1>,
+                ovals: *mut Dual<$r, 1>,
+                start: u64,
+                scratch: *mut Dual<Dual<$r, 1>, { $crate::device::LANES }>,
+                first: u64,
+                step: u64,
+            ) {
+                // SAFETY: by the caller's contract.
+                unsafe {
+                    $crate::device::jacobian::<$f, Dual<$r, 1>, $d, { $crate::device::LANES }>(
+                        &*fun,
+                        &*grid,
+                        local,
+                        offsets,
+                        m as usize,
+                        &*box_,
+                        positions,
+                        [drows, orows],
+                        [dvals, ovals],
+                        start as usize,
+                        scratch,
+                        first,
+                        step,
+                    )
+                }
+            }
+
+            macro_rules! jacobian_dual_local {
+                ($b:literal) => {
+                    const _: () = {
+                        /// # Safety
+                        ///
+                        /// As `jacobian_dual`, with boxes of `$b` points in local memory.
+                        #[allow(clippy::too_many_arguments)]
+                        #[unsafe(export_name = concat!(
+                            "oxp_", stringify!($name), "_jacobian_dual", stringify!($b), $sfx
+                        ))]
+                        unsafe extern "C" fn jacobian(
+                            fun: *const $f,
+                            grid: *const DeviceGrid,
+                            local: *const Dual<$r, 1>,
+                            offsets: *const [GlobalIndex; 3],
+                            m: u64,
+                            box_: *const BoxShape,
+                            positions: *const u32,
+                            drows: *const LocalIndex,
+                            orows: *const LocalIndex,
+                            dvals: *mut Dual<$r, 1>,
+                            ovals: *mut Dual<$r, 1>,
+                            start: u64,
+                            first: u64,
+                            step: u64,
+                        ) {
+                            let mut buf = [Dual::<Dual<$r, 1>, { $crate::device::LANES }>::default();
+                                $b * $d];
+                            // SAFETY: by the caller's contract, with a box of $b points.
+                            unsafe {
+                                $crate::device::jacobian_in::<
+                                    $f,
+                                    Dual<$r, 1>,
+                                    $d,
+                                    { $crate::device::LANES },
+                                >(
+                                    &*fun,
+                                    &*grid,
+                                    local,
+                                    offsets,
+                                    m as usize,
+                                    &*box_,
+                                    positions,
+                                    [drows, orows],
+                                    [dvals, ovals],
+                                    start as usize,
+                                    &mut buf,
+                                    first,
+                                    step,
+                                )
+                            }
+                        }
+                    };
+                };
+            }
+            jacobian_dual_local!(3);
+            jacobian_dual_local!(5);
+            jacobian_dual_local!(9);
+            jacobian_dual_local!(25);
+            jacobian_dual_local!(27);
+            jacobian_dual_local!(125);
         };
     };
 }
