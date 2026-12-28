@@ -1739,6 +1739,16 @@ kernels halved them on any number of processes (chosen 2026-12-17).
   take 0.63 of the time), and the CUDA C entry points contract too. `gpu-check` finds
   residuals, Jacobians, and products equal to the host's to rounding (2-D box and star
   stencils of widths 1 to 3, periodic or not, and a 3-D grid, on 1 to 4 processes).
+- Time stepping of grid models on the device. Time-dependent models register with
+  `ode_models` and compile as `OdeFn<M, T>`; the host rewrites the function's bytes (time,
+  stage shift, parameters, the stage's `z` as a device address) before each launch. Explicit
+  RK, and the stage residuals, Jacobians, and products of implicit methods (CN, ARKIMEX, DIRK,
+  BDF), run on the device, as do the error norms. The discrete adjoint runs there too, with
+  its checkpoints and tape slots in host memory (`Offload`): they are copied down when stored
+  and up when the adjoint reads them, so a long store-all run does not fill GPU memory. Host
+  and GPU gradients of ex5adj are equal under store-all, revolve, and cams on 1 and 2
+  processes. Tangents, Hessian products, and parameter gradients stay on the host. On
+  512x512 CN, 20 forward steps take 1.70 s against 4.70 s on the host.
 - ex19 runs its residual, AD Jacobian, and AD products on the device, also for rediscretized
   coarse Jacobians. Against C's CUDA build, with C's finite-difference Jacobian
   (`GPU=1 scripts/compare-snes.py ex19`): 126 configurations (Jacobi, block Jacobi, multigrid,
