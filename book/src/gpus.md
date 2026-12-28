@@ -38,6 +38,7 @@ A residual written as a `PointFunction` or `FeModel` is stable Rust. The build s
 | `-gpu_aware_mpi auto\|on\|off` | pass device buffers to MPI (default `auto`: when MPI reports CUDA support) |
 | `-device_mat_mult library\|cpu_order` | kernel of matrix products |
 | `-fe_device_assembly atomic\|colors` | finite element assembly by atomic adds, or by colors for the same sums on every run |
+| `-ts_cost_device auto\|require` | a finite element cost without GPU code: warn and use the host (`auto`), or an error |
 | `-log_view_gpu_time` | time each kernel in the `-log_view` summary |
 
 The default for GPU assembly sums in whatever order the threads arrive, so floating-point results

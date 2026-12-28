@@ -36,6 +36,9 @@ pub struct Transposer<T: Scalar> {
     send: Vec<(usize, Vec<usize>)>,
     // Per source rank, the positions in the transpose's off-diagonal block of what it sends.
     recv: Vec<(usize, Vec<usize>)>,
+    // For each entry of the transpose's diagonal block, its source entry, in CUDA memory.
+    #[cfg(feature = "cuda")]
+    inverse: Option<oxpetsc_vec::cuda::DeviceArray<u64>>,
 }
 
 impl<T: Scalar> Transposer<T> {
@@ -112,6 +115,8 @@ impl<T: Scalar> Transposer<T> {
             diag_pos,
             send,
             recv,
+            #[cfg(feature = "cuda")]
+            inverse: None,
         })
     }
 
@@ -128,12 +133,35 @@ impl<T: Scalar> Transposer<T> {
     /// - `Comm` if the communication library fails.
     pub fn update(&mut self, a: &CsrMat<T>) -> Result<&CsrMat<T>> {
         let _e = log_event!("MatTranspose");
-        let (dg, og) = (a.diag_block(), a.offd_block());
+        let [dnnz, onnz] = a.block_nnz();
         ensure!(
-            self.source == (a.id(), dg.nnz(), og.nnz()),
+            self.source == (a.id(), dnnz, onnz),
             Incompatible,
             "a transpose plan applies to the matrix it was made from"
         );
+        // Values that only CUDA memory holds move there, if no entry goes to another process.
+        #[cfg(feature = "cuda")]
+        if self.send.is_empty() && self.recv.is_empty() && !a.on_host() {
+            if let Some(cuda) = a.comm().device().cuda() {
+                if oxpetsc_vec::cuda::suffix::<T>().is_some() {
+                    if self.inverse.is_none() {
+                        let mut inv = vec![0u64; self.diag_pos.len()];
+                        for (k, &p) in self.diag_pos.iter().enumerate() {
+                            inv[p] = k as u64;
+                        }
+                        self.inverse = Some(oxpetsc_vec::cuda::DeviceArray::from_host(cuda, &inv)?);
+                    }
+                    let inv = self.inverse.as_ref().expect("made above");
+                    self.out.with_device_values_mut(|d, _| {
+                        // SAFETY: d.values holds one entry per source, each below the
+                        // diagonal block's entries.
+                        unsafe { a.gather_device_values(inv, d.values) }
+                    })?;
+                    return Ok(&self.out);
+                }
+            }
+        }
+        let (dg, og) = (a.diag_block(), a.offd_block());
         let sends: Vec<(usize, Vec<T>)> = self
             .send
             .iter()

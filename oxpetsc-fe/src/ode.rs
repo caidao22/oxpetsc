@@ -87,6 +87,9 @@ pub struct FeOde<'a, T: RealScalar, M, const C: usize, const D: usize> {
     cost_ty: std::cell::Cell<&'static str>,
     #[cfg(feature = "cuda")]
     lumped_ok: bool,
+    // Whether a cost without GPU code is an error (`-ts_cost_device require`).
+    #[cfg(feature = "cuda")]
+    cost_required: bool,
 }
 
 /// How the time derivative enters a residual: interpolated against the mass (consistent), or
@@ -250,6 +253,8 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
             cost_ty: std::cell::Cell::new(""),
             #[cfg(feature = "cuda")]
             lumped_ok: false,
+            #[cfg(feature = "cuda")]
+            cost_required: false,
         })
     }
 
@@ -260,12 +265,27 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
         self
     }
 
-    /// Reads the options of the mass's linear solver (prefix `mass_`).
+    /// Reads the options of the mass's linear solver (prefix `mass_`), and `-ts_cost_device
+    /// (auto|require)`: with `require`, a cost on vectors in CUDA memory that has no GPU code is
+    /// an error, where `auto` (the default) warns once and runs it on the host.
     ///
     /// # Errors
     ///
     /// Errors of the options.
     pub fn set_from_options(&mut self, options: &Options) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            let mode: String = options.read(
+                "ts_cost_device",
+                "auto".to_owned(),
+                "costs without GPU code: auto (warn, use the host) or require (error)",
+            )?;
+            self.cost_required = match mode.as_str() {
+                "auto" => false,
+                "require" => true,
+                other => oxpetsc_core::bail!(Options, "-ts_cost_device {other}: auto or require"),
+            };
+        }
         self.ksp.set_from_options(options)
     }
 
@@ -865,6 +885,9 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
         );
         let d = match d {
             Ok(d) => d,
+            Err(e) if e.kind() == oxpetsc_core::ErrorKind::Unsupported && self.cost_required => {
+                return Err(e);
+            }
             Err(e) if e.kind() == oxpetsc_core::ErrorKind::Unsupported => {
                 static WARNED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);

@@ -34,6 +34,7 @@ fn run_second<M: FeTimeModel<2, 2>>(
         .build()?;
     let p = [1.0, 3.0];
     let mut ode: FeOde<f64, _, 2, 2> = FeOde::new(&space, model, &p)?;
+    ode.set_from_options(options)?;
     let mut ts = Ts::<f64>::new(comm);
     ts.set_from_options(options)?;
     let mut u = space.global_vector::<f64>();
@@ -144,7 +145,7 @@ fn main() -> Result<()> {
     ] {
         let options = Options::new();
         options.parse_str(&format!(
-            "-ts_time_step 0.02 -ts_max_time 0.2 -snes_rtol 1e-13 -snes_atol 1e-14 \
+            "-ts_cost_device require -ts_time_step 0.02 -ts_max_time 0.2 -snes_rtol 1e-13 -snes_atol 1e-14 \
              -ksp_rtol 1e-14 -ksp_type cg -pc_type jacobi {opts}"
         ));
         let host = run(world, &options, mesh, MemSpace::Host)?;

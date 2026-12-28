@@ -161,8 +161,11 @@ selects the launcher.
   checkpoints stay in host memory. FE on 240,000 nodes, 1 process: adjoint 4.3 s and Hessian
   product 8.0 s, against 8.8 s and 27.5 s on the host. A cost without GPU code falls back to
   the host with a warning. The 11.7 s first run is the driver's PTX JIT, cached in `~/.nv/ComputeCache` (a rerun
-  takes 1.7 s; `CUDA_CACHE_MAXSIZE` raises the 256 MB default). Left: terminal
-  costs of grid models (host), `MatTranspose` and `MatCopyToHost` in the adjoint.
+  takes 1.7 s; `CUDA_CACHE_MAXSIZE` raises the 256 MB default). Terminal
+  costs of grid models run on the device too (a flag in `CostArgs`), and `Transposer` moves
+  values in CUDA memory when no entry goes to another process (`MatCopyToHost` in the FE
+  adjoint 5 times less, `MatTranspose` 1.8 times). `-ts_cost_device require` makes a cost
+  without GPU code an error.
 - FE on the GPU is done (decision 34): residuals, AD Jacobians, and AD products by atomic adds
   in one launch (`-fe_device_assembly colors` for repeatable sums), `FeOde`, mixed spaces,
   and field split in CUDA memory; sparse product patterns by our own

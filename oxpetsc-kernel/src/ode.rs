@@ -202,6 +202,8 @@ pub struct CostArgs {
     pub nparams: u64,
     /// The first cost of the window.
     pub c0: u64,
+    /// Nonzero for the terminal terms in place of the integrands.
+    pub terminal: u64,
 }
 
 /// The integrands `c0..c0 + D` of a [`Cost`] at one time, as a point function, zero past the
@@ -242,7 +244,11 @@ impl<C> CostFn<C> {
     {
         let mut r = [S::zero(); MAX_DEVICE_COSTS];
         let n = self.cost.costs().min(MAX_DEVICE_COSTS);
-        self.cost.integrand(self.args.t, x, p, &mut r[..n]);
+        if self.args.terminal != 0 {
+            self.cost.terminal(self.args.t, x, p, &mut r[..n]);
+        } else {
+            self.cost.integrand(self.args.t, x, p, &mut r[..n]);
+        }
         core::array::from_fn(|k| {
             r.get(self.args.c0 as usize + k)
                 .copied()

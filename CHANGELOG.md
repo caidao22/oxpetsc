@@ -6,6 +6,7 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ### Added
 
+- `-ts_cost_device auto|require` for finite element costs: a cost without GPU code warns once (`auto`) or is an error (`require`). Terminal costs of grid models run on the GPU, and the transposes of the adjoint stay in CUDA memory on one process.
 - `DenseMat`: a dense matrix distributed by rows, with products and an LU solve on the host and in CUDA memory.
 - Time stepping of grid models (`GridOde`) on the GPU with `-device cuda`: explicit and implicit
   methods, error norms, and the discrete adjoint. Time-dependent models register with

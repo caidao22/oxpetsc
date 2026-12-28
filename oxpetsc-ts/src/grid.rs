@@ -1,7 +1,7 @@
 //! A model on a grid bound to the time stepper: evaluations, Jacobians, transposed products, and
 //! parameter derivatives.
 
-use crate::model::{Cost, Model, Params, Part, TerminalOf};
+use crate::model::{Cost, Model, Params, Part};
 use crate::problem::{Fun, Stage, Tangent, TimeCost, TimeProblem};
 use oxpetsc_core::{
     Dual, GlobalIndex, RealScalar, ReduceOp, Result, Scalar, bail, ensure, log_event,
@@ -183,6 +183,23 @@ fn with_buffer<S: Scalar, R>(n: usize, f: impl FnOnce(&mut [S]) -> R) -> R {
     }
 }
 
+/// The integrands of `cost`, or its terminal terms, at the point of `x`.
+#[inline(always)]
+fn terms_of<I: Cost<D>, S: Scalar, const D: usize>(
+    cost: &I,
+    terminal: bool,
+    t: f64,
+    x: &Patch<S, D>,
+    p: &Params<S>,
+    r: &mut [S],
+) {
+    if terminal {
+        cost.terminal(t, x, p, r);
+    } else {
+        cost.integrand(t, x, p, r);
+    }
+}
+
 /// Integrands `c0..c0 + D` of a cost as a point function, zero past the last cost.
 struct IntegrandFn<'a, I> {
     cost: &'a I,
@@ -190,6 +207,7 @@ struct IntegrandFn<'a, I> {
     params: &'a [f64],
     dp: Option<&'a [f64]>,
     c0: usize,
+    terminal: bool,
 }
 
 impl<I: Cost<D>, const D: usize> PointFunction<D> for IntegrandFn<'_, I> {
@@ -202,7 +220,7 @@ impl<I: Cost<D>, const D: usize> PointFunction<D> for IntegrandFn<'_, I> {
             None => p,
         };
         with_buffer(n, |r| {
-            self.cost.integrand(self.t, x, &p, r);
+            terms_of(self.cost, self.terminal, self.t, x, &p, r);
             std::array::from_fn(|k| r.get(self.c0 + k).copied().unwrap_or(S::zero()))
         })
     }
@@ -257,6 +275,8 @@ pub struct GridOde<'a, T: RealScalar, M, const D: usize> {
     device: Option<DeviceFun<T>>,
     // The registered costs' functions by type name, `None` where the cost has no GPU code.
     cost_funs: Vec<(&'static str, Option<DeviceFun<T>>)>,
+    // Whether the cost passes take the terminal terms in place of the integrands.
+    terminal: bool,
     // Vectors that are one at component `k` of each point and zero elsewhere, for sums.
     masks: Vec<Vector<T>>,
 }
@@ -290,6 +310,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
             work: None,
             device: None,
             cost_funs: Vec::new(),
+            terminal: false,
             masks: Vec::new(),
         })
     }
@@ -478,12 +499,14 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         }
         let name = std::any::type_name::<I>();
         let nparams = self.params.len() as u64;
+        let terminal = self.terminal;
         let args = |params: u64, dp: u64| CostArgs {
             t,
             params: params as *const f64,
             dp: dp as *const f64,
             nparams,
             c0: c0 as u64,
+            terminal: u64::from(terminal),
         };
         let at = match self.cost_funs.iter().position(|(n, _)| *n == name) {
             Some(at) => at,
@@ -529,6 +552,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         w: f64,
         out: &mut [f64],
     ) -> Result<()> {
+        let terminal = self.terminal;
         let nc = cost.costs();
         if is_device(x) && self.cost_fun(cost, t, 0, None)?.is_some() {
             let masks = self.take_masks(x);
@@ -551,7 +575,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         let p = Params::new(self.params);
         self.da.visit_points(&self.local, |_, x: &Patch<T, D>| {
             with_buffer(sums.len(), |r| {
-                cost.integrand(t, x, &p, r);
+                terms_of(cost, terminal, t, x, &p, r);
                 for (s, &v) in sums.iter_mut().zip(r.iter()) {
                     *s += v;
                 }
@@ -590,6 +614,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
                     params: self.params,
                     dp: None,
                     c0,
+                    terminal: self.terminal,
                 };
                 self.ad.compute(&f, x, &mut self.jac)?;
             }
@@ -621,6 +646,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         w: f64,
         mu: &mut [Vec<f64>],
     ) -> Result<()> {
+        let terminal = self.terminal;
         let (np, nc) = (self.params.len(), cost.costs());
         if np == 0 || mu.is_empty() {
             return Ok(());
@@ -656,7 +682,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
             self.da
                 .visit_points(&local, |_, x: &Patch<Dual<T, 1>, D>| {
                     with_buffer(nc, |r| {
-                        cost.integrand(t, x, &p, r);
+                        terms_of(cost, terminal, t, x, &p, r);
                         for (s, v) in s.iter_mut().zip(r.iter()) {
                             *s += v.derivatives()[0];
                         }
@@ -956,6 +982,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
                 params: self.params,
                 dp: Some(dp),
                 c0,
+                terminal: self.terminal,
             };
             let (jt, jdt) = self.dual_transposes(&f, x, dx)?;
             for k in 0..D.min(grads.len() - c0) {
@@ -982,6 +1009,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         w: f64,
         mu: (&mut [Vec<f64>], &mut [Vec<f64>]),
     ) -> Result<()> {
+        let terminal = self.terminal;
         let (np, nc) = (self.params.len(), cost.costs());
         if np == 0 || mu.0.is_empty() {
             return Ok(());
@@ -1007,7 +1035,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         // Per parameter: the derivative of each cost and its tangent.
         let sums = self.nested_param_pass(x, dx, dp, 2 * nc, |_, x, p, acc| {
             with_buffer(nc, |r| {
-                cost.integrand(t, x, p, r);
+                terms_of(cost, terminal, t, x, p, r);
                 for (c, v) in r.iter().enumerate() {
                     let g = v.derivatives()[0];
                     acc[2 * c] += g.value();
@@ -1400,10 +1428,10 @@ impl<T: RealScalar, M: Model<D> + 'static, I: Cost<D>, const D: usize> TimeCost<
         w: f64,
         value: &mut [f64],
     ) -> Result<()> {
-        match terminal {
-            true => self.integral_add(&TerminalOf(cost), t, x, w, value),
-            false => self.integral_add(cost, t, x, w, value),
-        }
+        self.terminal = terminal;
+        let r = self.integral_add(cost, t, x, w, value);
+        self.terminal = false;
+        r
     }
 
     fn cost_gradients(
@@ -1414,10 +1442,10 @@ impl<T: RealScalar, M: Model<D> + 'static, I: Cost<D>, const D: usize> TimeCost<
         x: &Vector<T>,
         grads: &mut [Vector<T>],
     ) -> Result<()> {
-        match terminal {
-            true => self.integrand_gradients(&TerminalOf(cost), t, x, grads),
-            false => self.integrand_gradients(cost, t, x, grads),
-        }
+        self.terminal = terminal;
+        let r = self.integrand_gradients(cost, t, x, grads);
+        self.terminal = false;
+        r
     }
 
     fn cost_param_add(
@@ -1429,10 +1457,10 @@ impl<T: RealScalar, M: Model<D> + 'static, I: Cost<D>, const D: usize> TimeCost<
         w: f64,
         mu: &mut [Vec<f64>],
     ) -> Result<()> {
-        match terminal {
-            true => self.integrand_param_add(&TerminalOf(cost), t, x, w, mu),
-            false => self.integrand_param_add(cost, t, x, w, mu),
-        }
+        self.terminal = terminal;
+        let r = self.integrand_param_add(cost, t, x, w, mu);
+        self.terminal = false;
+        r
     }
 
     fn cost_gradients_dual(
@@ -1445,10 +1473,10 @@ impl<T: RealScalar, M: Model<D> + 'static, I: Cost<D>, const D: usize> TimeCost<
         dp: &[f64],
         grads: (&mut [Vector<T>], &mut [Vector<T>]),
     ) -> Result<()> {
-        match terminal {
-            true => self.integrand_gradients_dual(&TerminalOf(cost), t, x, dx, dp, grads),
-            false => self.integrand_gradients_dual(cost, t, x, dx, dp, grads),
-        }
+        self.terminal = terminal;
+        let r = self.integrand_gradients_dual(cost, t, x, dx, dp, grads);
+        self.terminal = false;
+        r
     }
 
     fn cost_param_dual(
@@ -1462,10 +1490,10 @@ impl<T: RealScalar, M: Model<D> + 'static, I: Cost<D>, const D: usize> TimeCost<
         w: f64,
         mu: (&mut [Vec<f64>], &mut [Vec<f64>]),
     ) -> Result<()> {
-        match terminal {
-            true => self.integrand_param_dual(&TerminalOf(cost), t, x, dx, dp, w, mu),
-            false => self.integrand_param_dual(cost, t, x, dx, dp, w, mu),
-        }
+        self.terminal = terminal;
+        let r = self.integrand_param_dual(cost, t, x, dx, dp, w, mu);
+        self.terminal = false;
+        r
     }
 }
 

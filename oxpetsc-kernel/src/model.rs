@@ -99,24 +99,6 @@ pub trait Cost<const D: usize> {
     fn terminal<S: Scalar>(&self, _t: f64, _u: &Patch<S, D>, _p: &Params<S>, _phi: &mut [S]) {}
 }
 
-/// The terminal terms of a cost as the integrands of another, for the code of integrands.
-#[doc(hidden)]
-pub struct TerminalOf<'a, C>(pub &'a C);
-
-impl<C: Cost<D>, const D: usize> Cost<D> for TerminalOf<'_, C> {
-    const INTEGRAND: bool = C::TERMINAL;
-    const TERMINAL: bool = false;
-
-    fn costs(&self) -> usize {
-        self.0.costs()
-    }
-
-    #[inline(always)]
-    fn integrand<S: Scalar>(&self, t: f64, u: &Patch<S, D>, p: &Params<S>, r: &mut [S]) {
-        self.0.terminal(t, u, p, r);
-    }
-}
-
 /// The labeled terms of `m(u) u' = stiff + nonstiff` at one point.
 #[derive(Clone, Copy, Debug)]
 pub struct Terms<S, const D: usize> {
