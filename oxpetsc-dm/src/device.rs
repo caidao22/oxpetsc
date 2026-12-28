@@ -33,9 +33,11 @@ pub(crate) struct Entry {
     pub(crate) size: usize,
     align: usize,
     pub(crate) time: bool,
+    /// Whether the function has the second-order parameter kernel (models and costs).
+    pub(crate) seeded: bool,
 }
 
-type Item = (TypeId, &'static str, usize, usize, usize, usize, bool);
+type Item = (TypeId, &'static str, usize, usize, usize, usize, bool, bool);
 
 impl DeviceKernels {
     /// The code `ptx` of module `module`, or none and why in `unavailable`, with `entries` of
@@ -48,7 +50,7 @@ impl DeviceKernels {
     ) -> Self {
         let entries = entries
             .into_iter()
-            .map(|(key, name, dof, dim, size, align, time)| Entry {
+            .map(|(key, name, dof, dim, size, align, time, seeded)| Entry {
                 key,
                 name,
                 dof,
@@ -56,6 +58,7 @@ impl DeviceKernels {
                 size,
                 align,
                 time,
+                seeded,
             })
             .collect();
         DeviceKernels {

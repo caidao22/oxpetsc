@@ -325,7 +325,7 @@ pub trait Form<const C: usize, const D: usize> {
     const RATE: bool;
 
     /// Fills `r`, zero on entry, at `p` with the rate `v`.
-    fn eval<S: Scalar>(&self, p: &QuadPoint<S, C, D>, v: &[S; C], r: &mut Integrands<S, C, D>);
+    fn eval<S: RealScalar>(&self, p: &QuadPoint<S, C, D>, v: &[S; C], r: &mut Integrands<S, C, D>);
 
     /// As [`FeModel::eval_preconditioner`].
     fn eval_preconditioner<S: Scalar>(
@@ -351,7 +351,7 @@ impl<M: FeModel<C, D>, const C: usize, const D: usize> Form<C, D> for Steady<'_,
     const RATE: bool = false;
 
     #[inline(always)]
-    fn eval<S: Scalar>(&self, p: &QuadPoint<S, C, D>, _: &[S; C], r: &mut Integrands<S, C, D>) {
+    fn eval<S: RealScalar>(&self, p: &QuadPoint<S, C, D>, _: &[S; C], r: &mut Integrands<S, C, D>) {
         self.0.eval(p, r)
     }
 
@@ -382,10 +382,32 @@ pub struct Timed<'a, M> {
     pub model: &'a M,
     pub t: f64,
     pub params: &'a [f64],
+    /// The parameters' tangents, if any, for second derivatives.
+    pub dp: &'a [f64],
+    /// The parameter seeded in the outermost dual number, if any (`np` or more for none).
+    pub seed: usize,
     pub sel: u32,
 }
 
+/// The parameters `params`, with the tangents `dp` if there are any and `seed` seeded in the
+/// scalar.
+#[inline(always)]
+pub fn params_of<'a, S: Scalar>(params: &'a [f64], dp: &'a [f64], seed: usize) -> Params<'a, S> {
+    let p = match (seed < params.len(), dp.is_empty()) {
+        (true, false) => Params::with_seed(params, seed, S::from_seed(params[seed], dp[seed])),
+        (true, true) => Params::with_seed(params, seed, S::from_seed(params[seed], 0.0)),
+        _ => Params::new(params),
+    };
+    if dp.is_empty() { p } else { p.with_tangent(dp) }
+}
+
 impl<M> Timed<'_, M> {
+    /// The parameters, with their tangents if there are any.
+    #[inline(always)]
+    fn params<S: Scalar>(&self) -> Params<'_, S> {
+        params_of(self.params, self.dp, self.seed)
+    }
+
     #[inline(always)]
     fn select<S: Scalar, const C: usize, const D: usize>(
         &self,
@@ -416,10 +438,9 @@ impl<M: FeTimeModel<C, D>, const C: usize, const D: usize> Form<C, D> for Timed<
     const RATE: bool = true;
 
     #[inline(always)]
-    fn eval<S: Scalar>(&self, p: &QuadPoint<S, C, D>, v: &[S; C], r: &mut Integrands<S, C, D>) {
+    fn eval<S: RealScalar>(&self, p: &QuadPoint<S, C, D>, v: &[S; C], r: &mut Integrands<S, C, D>) {
         let mut eq = FeTerms::new();
-        self.model
-            .eval(self.t, p, &Params::new(self.params), &mut eq);
+        self.model.eval(self.t, p, &self.params(), &mut eq);
         self.select(&eq, r);
         for ((f, &m), &v) in r.f0.iter_mut().zip(&eq.mass).zip(v) {
             *f += m * v;
@@ -444,10 +465,13 @@ impl<M: FeTimeModel<C, D>, const C: usize, const D: usize> Form<C, D> for Timed<
     ) {
         let mut eq = FeTerms::new();
         self.model
-            .boundary(group, self.t, p, &Params::new(self.params), &mut eq);
+            .boundary(group, self.t, p, &self.params(), &mut eq);
         self.select(&eq, r);
     }
 }
+
+/// [`Rate::at`] or [`Rate::at_r`].
+type RateAt<R, S> = unsafe fn(&Rate<R>, i32, S, usize, &[f64]) -> S;
 
 /// The rates of a cell's values: `c0 + a z + b x` for free values (`z` with its ghosts, or
 /// none), `c0 + cbt bct` for constrained ones, and `c0` for unused ones.
@@ -490,6 +514,27 @@ impl<R: RealScalar> Rate<R> {
             }
             i32::MIN => S::from_f64(self.c0),
             _ => S::from_f64(self.c0 + self.cbt * bct[(-1 - s) as usize]),
+        }
+    }
+}
+
+impl<R: RealScalar> Rate<R> {
+    /// [`Rate::at`] for values of the loops' own type, keeping the derivatives of `z`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Rate::at`].
+    #[inline(always)]
+    unsafe fn at_r(&self, s: i32, u: R, owned: usize, bct: &[f64]) -> R {
+        match s {
+            0.. if self.z[0].is_null() => R::from_f64(self.c0) + R::from_f64(self.b) * u,
+            0.. => {
+                // SAFETY: by the caller's contract.
+                let z = unsafe { free(self.z[0], self.z[1], owned, s as usize) };
+                R::from_f64(self.c0) + R::from_f64(self.a) * z + R::from_f64(self.b) * u
+            }
+            i32::MIN => R::from_f64(self.c0),
+            _ => R::from_f64(self.c0 + self.cbt * bct[(-1 - s) as usize]),
         }
     }
 }
@@ -554,6 +599,17 @@ macro_rules! real {
         }
     };
 }
+impl<R: Real> Real for Dual<R, 1> {
+    #[inline(always)]
+    unsafe fn add(p: *mut Self, v: Self) {
+        // SAFETY: by the caller's contract; a dual number is its value, then its derivative.
+        unsafe {
+            <R as Real>::add(p.cast::<R>(), v.value());
+            <R as Real>::add(p.cast::<R>().add(1), v.derivatives()[0]);
+        }
+    }
+}
+
 real!(f64, oxp_atomic_add);
 real!(f32, oxp_atomic_add_f32);
 
@@ -650,7 +706,7 @@ unsafe fn interpolate<S: Scalar, const C: usize, const D: usize>(
 pub unsafe fn residual<F, S, R, const C: usize, const D: usize, const N: usize>(
     form: &F,
     space: &DeviceSpace,
-    rate: &Rate<R>,
+    (rate, at): (&Rate<R>, RateAt<R, S>),
     value: impl Fn(usize) -> S,
     mut out: impl FnMut(usize, S),
     cells: *const u32,
@@ -661,7 +717,7 @@ pub unsafe fn residual<F, S, R, const C: usize, const D: usize, const N: usize>(
     step: u64,
 ) where
     F: Form<C, D>,
-    S: Scalar,
+    S: RealScalar,
     R: RealScalar,
 {
     // SAFETY: by the caller's contract.
@@ -702,7 +758,7 @@ pub unsafe fn residual<F, S, R, const C: usize, const D: usize, const N: usize>(
                 let u = space.value(sl[j], &value, bc);
                 *ue.add(j) = u;
                 if F::RATE {
-                    *ve.add(j) = rate.at(sl[j], u, owned as usize, bct);
+                    *ve.add(j) = at(rate, sl[j], u, owned as usize, bct);
                 }
                 *re.add(j) = S::zero();
             }
@@ -828,7 +884,7 @@ pub unsafe fn residual_vec<F, R, const C: usize, const D: usize, const N: usize>
         residual::<F, R, R, C, D, N>(
             form,
             space,
-            rate,
+            (rate, Rate::<R>::at_r),
             |i| free(x, xg, owned, i),
             |i, v| add(f.add(i), v),
             cells,
@@ -838,6 +894,102 @@ pub unsafe fn residual_vec<F, R, const C: usize, const D: usize, const N: usize>
             first,
             step,
         )
+    }
+}
+
+/// The parameters `np` values at `params`, then for `dp` 1 or 2 their tangents, then for 2 the
+/// seeded parameter's index.
+///
+/// # Safety
+///
+/// `params` must hold what `dp` says, in device memory.
+#[doc(hidden)]
+#[inline(always)]
+pub unsafe fn param_views<'a>(
+    params: *const f64,
+    np: u64,
+    dp: u32,
+) -> (&'a [f64], &'a [f64], usize) {
+    let np = np as usize;
+    // SAFETY: by the caller's contract.
+    unsafe {
+        if np == 0 {
+            (&[], &[], usize::MAX)
+        } else if dp >= 1 {
+            (
+                core::slice::from_raw_parts(params, np),
+                core::slice::from_raw_parts(params.add(np), np),
+                if dp == 2 {
+                    *params.add(2 * np) as usize
+                } else {
+                    usize::MAX
+                },
+            )
+        } else {
+            (core::slice::from_raw_parts(params, np), &[], usize::MAX)
+        }
+    }
+}
+
+/// `out[j] += ` the sum over cells `first, first + step, ...` below `ncells` of the weighted
+/// integrand (or terminal term) `j` of `cost` at each quadrature point, the cell by one thread.
+/// `ue` is the thread's scratch for the cell values.
+///
+/// # Safety
+///
+/// `space` must be in device memory with no embedding (`low` 0); `x`, `xg`, and `out` must hold
+/// the owned values, ghosts, and the sums; the first `ncells` cells must be the owned ones.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub unsafe fn cost_sum<I, R, const C: usize, const D: usize, const N: usize>(
+    cost: &I,
+    space: &DeviceSpace,
+    (x, xg): (*const R, *const R),
+    out: *mut R,
+    (t, terminal): (f64, bool),
+    params: &Params<R>,
+    ue: &mut [R],
+    ncells: u64,
+    first: u64,
+    step: u64,
+) where
+    I: super::FeCost<C, D>,
+    R: Real,
+{
+    // SAFETY: by the caller's contract.
+    let (tab, slots, bc) = unsafe { (space.tables(), space.slots.get(), space.bc.get()) };
+    let (nv, owned) = (tab.nodes * C, space.owned as usize);
+    let nc = cost.costs().min(8);
+    let mut c = first;
+    while c < ncells {
+        let cu = c as usize;
+        c += step;
+        let sl = &slots[cu * nv..][..nv];
+        for j in 0..nv {
+            // SAFETY: by the caller's contract.
+            ue[j] = unsafe { space.value(sl[j], |i| free(x, xg, owned, i), bc) };
+        }
+        let mut sums = [R::zero(); 8];
+        for q in 0..tab.weights.len() {
+            let p = cell::cell_ref_point::<D, N>(&tab, cu, q);
+            // SAFETY: ue holds the cell values.
+            let (u, grad) = unsafe { interpolate::<R, C, D>(&p, ue.as_ptr()) };
+            let qp = QuadPoint::new(u, grad, p.x.map(R::from_f64));
+            let mut r = [R::zero(); 8];
+            match terminal {
+                true => cost.terminal(t, &qp, params, &mut r[..nc]),
+                false => cost.integrand(t, &qp, params, &mut r[..nc]),
+            }
+            let w = R::from_f64(p.w);
+            for j in 0..nc {
+                sums[j] += w * r[j];
+            }
+        }
+        for (j, &s) in sums.iter().enumerate().take(nc) {
+            // SAFETY: out holds a sum per cost.
+            unsafe { add(out.add(j), s) };
+        }
     }
 }
 
@@ -872,7 +1024,7 @@ pub unsafe fn product<F, R, const C: usize, const D: usize, const N: usize>(
         residual::<F, Dual<R, 1>, R, C, D, N>(
             form,
             space,
-            rate,
+            (rate, Rate::<R>::at::<Dual<R, 1>>),
             |i| Dual::new(free(x[0], x[1], owned, i), [free(a[0], a[1], owned, i)]),
             |i, v| add(y.add(i), v.derivatives()[0]),
             cells,
@@ -1030,7 +1182,7 @@ pub unsafe fn jacobian<F, R, const C: usize, const D: usize, const L: usize, con
                 let u = space.value(sl[j], |i| free(x[0], x[1], owned as usize, i), bc);
                 *ue.add(j) = u;
                 if F::RATE {
-                    *ve.add(j) = rate.at(sl[j], u, owned as usize, bct);
+                    *ve.add(j) = rate.at_r(sl[j], u, owned as usize, bct);
                 }
             }
         }
@@ -1412,7 +1564,7 @@ macro_rules! export_fe_model_as {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! export_fe_time_model_as {
-    ($m:ty, $c:literal, $d:literal, $name:ident, $r:ty, $sfx:literal) => {
+    ($m:ty, $c:literal, $d:literal, $name:ident, $r:ty, $sfx:literal, $dp:literal) => {
         const _: () = {
             use $crate::fe::device::{DeviceSpace, Rate, Timed};
             use $crate::LocalIndex;
@@ -1421,7 +1573,8 @@ macro_rules! export_fe_time_model_as {
             ///
             /// # Safety
             ///
-            /// `model` and `params` (`np` values) must be in device memory.
+            /// `model` and `params` (`np` values, then their tangents if `$dp` is 1 or 2, then the seeded parameter if 2) must be in device
+            /// memory.
             #[allow(clippy::too_many_arguments)]
             #[inline(always)]
             unsafe fn form<'a>(
@@ -1435,11 +1588,26 @@ macro_rules! export_fe_time_model_as {
                 [c0, a, b, cbt]: [f64; 4],
             ) -> (Timed<'a, $m>, Rate<$r>) {
                 // SAFETY: by the caller's contract.
-                let params = unsafe {
+                let (params, dp, seed): (&[f64], &[f64], usize) = unsafe {
                     if np == 0 {
-                        &[]
+                        (&[], &[], usize::MAX)
+                    } else if $dp >= 1 {
+                        (
+                            core::slice::from_raw_parts(params, np as usize),
+                            core::slice::from_raw_parts(params.add(np as usize), np as usize),
+                            // 2: the seed's index follows the tangents.
+                            if $dp == 2 {
+                                *params.add(2 * np as usize) as usize
+                            } else {
+                                usize::MAX
+                            },
+                        )
                     } else {
-                        core::slice::from_raw_parts(params, np as usize)
+                        (
+                            core::slice::from_raw_parts(params, np as usize),
+                            &[],
+                            usize::MAX,
+                        )
                     }
                 };
                 (
@@ -1448,6 +1616,8 @@ macro_rules! export_fe_time_model_as {
                         model: unsafe { &*model },
                         t,
                         params,
+                        dp,
+                        seed,
                         sel: sel as u32,
                     },
                     Rate {
@@ -1662,7 +1832,153 @@ macro_rules! export_fe_time_model {
             #[unsafe(export_name = concat!("oxp_", stringify!($name), "_size"))]
             static SIZE: u64 = core::mem::size_of::<$m>() as u64;
         };
-        $crate::export_fe_time_model_as!($m, $c, $d, $name, f64, "");
-        $crate::export_fe_time_model_as!($m, $c, $d, $name, f32, "_f32");
+        $crate::export_fe_time_model_as!($m, $c, $d, $name, f64, "", 0);
+        $crate::export_fe_time_model_as!($m, $c, $d, $name, f32, "_f32", 0);
+        // Pairs of a value and a tangent, with the parameters' tangents: the second-order
+        // passes of adjoints.
+        $crate::export_fe_time_model_as!($m, $c, $d, $name, $crate::Dual<f64, 1>, "_dual", 1);
+        // Nested pairs with one parameter seeded in the outer one: parameter derivatives.
+        $crate::export_fe_time_model_as!(
+            $m, $c, $d, $name, $crate::Dual<$crate::Dual<f64, 1>, 1>, "_dual2", 2
+        );
+    };
+}
+
+/// Exports the device loops of a [`FeCost`](super::FeCost) with `C` components in `D`
+/// dimensions, for the crate that `oxpetsc-build` generates: `oxp_<name>_tresidual<N>` (the
+/// gradient of one cost, selected by `sel = 2 * cost + terminal`, with the time model's
+/// arguments) in `f64` and, with the parameters' tangents, on pairs (`_dual`), `oxp_<name>_csum<N>`
+/// (the sums of the costs over the owned cells) in `f64`, with a seeded parameter on pairs
+/// (`_seed`), and on nested pairs (`_dual2`), and `oxp_<name>_size`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! export_fe_cost {
+    ($i:ty, $c:literal, $d:literal, $name:ident) => {
+        const _: () = {
+            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_size"))]
+            static SIZE: u64 = core::mem::size_of::<$i>() as u64;
+        };
+        $crate::export_fe_cost_as!($i, $c, $d, $name, f64, "", 0, 0);
+        $crate::export_fe_cost_as!($i, $c, $d, $name, $crate::Dual<f64, 1>, "_dual", 1, 2);
+        $crate::export_fe_cost_as!(
+            $i, $c, $d, $name, $crate::Dual<$crate::Dual<f64, 1>, 1>, "_dual2", 2, 2
+        );
+    };
+}
+
+/// One scalar of [`export_fe_cost!`]: the gradient with `$dp` parameter mode and the sums with
+/// `$sdp`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! export_fe_cost_as {
+    ($i:ty, $c:literal, $d:literal, $name:ident, $r:ty, $sfx:literal, $dp:literal, $sdp:literal) => {
+        const _: () = {
+            use $crate::fe::cost::CostForm;
+            use $crate::fe::device::{DeviceSpace, Rate, param_views};
+
+            macro_rules! cells {
+                ($n:literal) => {
+                    const _: () = {
+                        /// # Safety
+                        ///
+                        /// As `oxpetsc_kernel::fe::device::residual_vec`.
+                        #[allow(clippy::too_many_arguments)]
+                        #[unsafe(export_name = concat!(
+                            "oxp_", stringify!($name), "_tresidual", stringify!($n), $sfx
+                        ))]
+                        unsafe extern "C" fn residual(
+                            cost: *const $i,
+                            space: *const DeviceSpace,
+                            x: *const $r,
+                            xg: *const $r,
+                            z: *const $r,
+                            zg: *const $r,
+                            f: *mut $r,
+                            t: f64,
+                            sel: u64,
+                            c0: f64,
+                            a: f64,
+                            b: f64,
+                            cbt: f64,
+                            params: *const f64,
+                            np: u64,
+                            cells: *const u32,
+                            ncells: u64,
+                            sh: *mut u8,
+                            group: u64,
+                            first: u64,
+                            step: u64,
+                        ) {
+                            // SAFETY: by the caller's contract.
+                            unsafe {
+                                let (params, dp, seed) = param_views(params, np, $dp);
+                                let form = CostForm {
+                                    cost: &*cost,
+                                    t,
+                                    params,
+                                    dp,
+                                    seed,
+                                    sel: sel as u32,
+                                };
+                                let rate = Rate::<$r> {
+                                    z: [z, zg],
+                                    c0,
+                                    a,
+                                    b,
+                                    cbt,
+                                };
+                                $crate::fe::device::residual_vec::<_, $r, $c, $d, $n>(
+                                    &form, &*space, &rate, x, xg, f, cells, ncells, sh, group,
+                                    first, step,
+                                )
+                            }
+                        }
+
+                        /// # Safety
+                        ///
+                        /// As `oxpetsc_kernel::fe::device::cost_sum`.
+                        #[allow(clippy::too_many_arguments)]
+                        #[unsafe(export_name = concat!(
+                            "oxp_", stringify!($name), "_csum", stringify!($n), $sfx
+                        ))]
+                        unsafe extern "C" fn sums(
+                            cost: *const $i,
+                            space: *const DeviceSpace,
+                            x: *const $r,
+                            xg: *const $r,
+                            out: *mut $r,
+                            t: f64,
+                            terminal: u64,
+                            params: *const f64,
+                            np: u64,
+                            ncells: u64,
+                            first: u64,
+                            step: u64,
+                        ) {
+                            // SAFETY: by the caller's contract.
+                            unsafe {
+                                let (params, dp, seed) = param_views(params, np, $sdp);
+                                let p = $crate::fe::device::params_of::<$r>(params, dp, seed);
+                                let mut ue = [<$r as $crate::Scalar>::zero(); $n * $c];
+                                $crate::fe::device::cost_sum::<_, $r, $c, $d, $n>(
+                                    &*cost,
+                                    &*space,
+                                    (x, xg),
+                                    out,
+                                    (t, terminal != 0),
+                                    &p,
+                                    &mut ue,
+                                    ncells,
+                                    first,
+                                    step,
+                                )
+                            }
+                        }
+                    };
+                };
+            }
+            cells!(10);
+            cells!(27);
+        };
     };
 }

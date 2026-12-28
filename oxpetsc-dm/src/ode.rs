@@ -41,12 +41,11 @@ impl<R: RealScalar> DeviceFun<R> {
     ) -> Result<Option<Self>> {
         #[cfg(feature = "cuda")]
         {
-            use oxpetsc_vec::cuda::DeviceArray;
             let Some(cuda) = da.comm().device().cuda() else {
                 return Ok(None);
             };
-            let (kernels, at) = match crate::device::find_in::<M, D>(true) {
-                Ok(Some(found)) => found,
+            match crate::device::find_in::<M, D>(true) {
+                Ok(Some(found)) => Self::bind(cuda, da, words, params, flops, found).map(Some),
                 Ok(None) => bail!(
                     Unsupported,
                     "{} has no GPU code; compile it with oxpetsc_build::ode_models and load it \
@@ -54,19 +53,59 @@ impl<R: RealScalar> DeviceFun<R> {
                     std::any::type_name::<M>()
                 ),
                 Err(why) => bail!(Unsupported, "{why}"),
-            };
-            let fun = DeviceArray::from_host(cuda, words)?;
-            let points =
-                crate::cuda::DevicePoints::with_function(cuda, da, fun, flops, kernels, at)?;
-            let params = DeviceArray::from_host(cuda, &pad(params))?;
-            let dp = DeviceArray::zeros(cuda, params.len())?;
-            Ok(Some(DeviceFun {
-                inner: Box::new(Inner { points, params, dp }),
-                _r: PhantomData,
-            }))
+            }
         }
         #[cfg(not(feature = "cuda"))]
         Ok(None)
+    }
+
+    /// As [`new`](Self::new) for the cost `C` (`oxpetsc_build::ode_models_with_costs`), with
+    /// `words` the bytes of its `CostFn`; `None` also if `C` has no GPU code, where the host
+    /// evaluates it.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if `C` is registered with another layout.
+    #[track_caller]
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    pub fn new_cost<C, const D: usize>(
+        da: &Da,
+        words: &[u64],
+        params: &[f64],
+    ) -> Result<Option<Self>> {
+        #[cfg(feature = "cuda")]
+        {
+            let Some(cuda) = da.comm().device().cuda() else {
+                return Ok(None);
+            };
+            match crate::device::find_in::<C, D>(false) {
+                Ok(Some(found)) => Self::bind(cuda, da, words, params, 0.0, found).map(Some),
+                Ok(None) => Ok(None),
+                Err(why) => bail!(Unsupported, "{why}"),
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        Ok(None)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn bind(
+        cuda: &std::sync::Arc<oxpetsc_core::cuda::Cuda>,
+        da: &Da,
+        words: &[u64],
+        params: &[f64],
+        flops: f64,
+        (kernels, at): (std::sync::Arc<crate::DeviceKernels>, usize),
+    ) -> Result<Self> {
+        use oxpetsc_vec::cuda::DeviceArray;
+        let fun = DeviceArray::from_host(cuda, words)?;
+        let points = crate::cuda::DevicePoints::with_function(cuda, da, fun, flops, kernels, at)?;
+        let params = DeviceArray::from_host(cuda, &pad(params))?;
+        let dp = DeviceArray::zeros(cuda, params.len())?;
+        Ok(DeviceFun {
+            inner: Box::new(Inner { points, params, dp }),
+            _r: PhantomData,
+        })
     }
 
     /// The device address of the parameters.
@@ -140,6 +179,29 @@ impl<R: RealScalar> DeviceFun<R> {
     ) -> Result<()> {
         #[cfg(feature = "cuda")]
         return self.inner.points.product(da, x, a, y);
+        #[cfg(not(feature = "cuda"))]
+        bail!(Unsupported, "oxpetsc was built without the cuda feature")
+    }
+
+    /// `a = dF/dp_k` and `b`, its derivative along the tangent `dx`, for the parameter `k` of
+    /// the function as set (its `dp` is the parameter tangent). Collective.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if the vectors are not in CUDA memory.
+    #[track_caller]
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    pub fn param_second(
+        &mut self,
+        da: &Da,
+        x: &Vector<R>,
+        dx: &Vector<R>,
+        k: usize,
+        a: &mut Vector<R>,
+        b: &mut Vector<R>,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        return self.inner.points.param_second(da, x, dx, k, a, b);
         #[cfg(not(feature = "cuda"))]
         bail!(Unsupported, "oxpetsc was built without the cuda feature")
     }

@@ -13,8 +13,12 @@ Changes that users see. oxpetsc has not had a release yet.
   adjoint reads them. First-order tangents, and the adjoints and tangents of finite element time
   stepping (`FeOde`), run on the device too. Hessian products of grid models run on the device
   too: one nested-dual AD Jacobian kernel gives the Jacobian and its tangent derivative. Costs
-  and parameter gradients download the state; the Hessian products of finite element time
-  stepping refuse a device (`Unsupported`).
+  and parameter gradients run on the device too (costs register with
+  `oxpetsc_build::ode_models_with_costs`); terminal costs stay on the host. Hessian
+  products of finite element time stepping take states in CUDA memory; the dual Jacobian
+  transposes run on the device (the host when Dirichlet values depend on the parameters);
+  so do the second-order parameter passes and the cost passes (costs register with
+  `oxpetsc_build::fe_time_models_with_costs`; others run on the host).
 
 ### Documentation
 

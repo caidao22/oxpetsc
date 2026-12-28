@@ -19,10 +19,10 @@ mod point;
 pub mod scalar;
 
 pub use dual::Dual;
-pub use fe::{FacetPoint, FeModel, FeTerms, FeTimeModel, Integrands, QuadPoint};
+pub use fe::{FacetPoint, FeCost, FeModel, FeTerms, FeTimeModel, Integrands, QuadPoint};
 pub use math::CUDA_WRAPPERS;
 pub use model::{Cost, Model, Part, TerminalOf, Terms};
-pub use ode::{OdeArgs, OdeFn, OdeKind};
+pub use ode::{CostArgs, CostFn, MAX_DEVICE_COSTS, OdeArgs, OdeFn, OdeKind, SeededFn};
 pub use params::Params;
 pub use point::{GridPoint, GridShape, Patch, PointFunction, Reach};
 pub use scalar::{GlobalIndex, LocalIndex, RealScalar, Scalar};

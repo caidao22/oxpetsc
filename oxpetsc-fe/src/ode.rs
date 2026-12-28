@@ -80,6 +80,11 @@ pub struct FeOde<'a, T: RealScalar, M, const C: usize, const D: usize> {
     // The model on the communicator's CUDA device, and whether its lumped mass has no zero row.
     #[cfg(feature = "cuda")]
     device: std::cell::RefCell<crate::device::OnDevice<T>>,
+    // The cost on the device, and the name of its type.
+    #[cfg(feature = "cuda")]
+    cost_dev: std::cell::RefCell<crate::device::OnDevice<T>>,
+    #[cfg(feature = "cuda")]
+    cost_ty: std::cell::Cell<&'static str>,
     #[cfg(feature = "cuda")]
     lumped_ok: bool,
 }
@@ -239,6 +244,10 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
             ksp,
             #[cfg(feature = "cuda")]
             device: std::cell::RefCell::new(crate::device::OnDevice::Unknown),
+            #[cfg(feature = "cuda")]
+            cost_dev: std::cell::RefCell::new(crate::device::OnDevice::Unknown),
+            #[cfg(feature = "cuda")]
+            cost_ty: std::cell::Cell::new(""),
             #[cfg(feature = "cuda")]
             lumped_ok: false,
         })
@@ -823,6 +832,74 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
         Ok(Some(d))
     }
 
+    /// The cost on the communicator's CUDA device at time `t` with the model's Dirichlet values,
+    /// or `None` without a device, without GPU code for the cost, or where the cost passes
+    /// cannot run there: `x` not in CUDA memory, not `f64`, or terms the kernels do not take.
+    #[cfg(feature = "cuda")]
+    #[track_caller]
+    fn cost_device<I: FeCost<C, D>>(
+        &self,
+        cost: &I,
+        t: f64,
+        x: &Vector<T>,
+    ) -> Result<Option<std::cell::RefMut<'_, crate::device::DeviceFe<T>>>> {
+        if size_of::<T>() != 8
+            || x.device_ptr().is_none()
+            || cost.costs() > 8
+            || (C * (1 + D)).next_multiple_of(4) > 16
+        {
+            return Ok(None);
+        }
+        let ty = std::any::type_name::<I>();
+        if self.cost_ty.get() != ty {
+            *self.cost_dev.borrow_mut() = crate::device::OnDevice::Unknown;
+            self.cost_ty.set(ty);
+        }
+        let bc = || self.bc::<f64>(t, &Params::new(self.params));
+        let d = crate::device::OnDevice::open::<I>(
+            &self.cost_dev,
+            self.space,
+            cost,
+            || bc().0,
+            oxpetsc_dm::find_fe_time::<I, C, D>,
+        );
+        let d = match d {
+            Ok(d) => d,
+            Err(e) if e.kind() == oxpetsc_core::ErrorKind::Unsupported => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Some(mut d) = d else { return Ok(None) };
+        if !d.sums_ok() {
+            return Ok(None);
+        }
+        d.set_cost(cost)?;
+        d.set_time(t, self.params, bc)?;
+        Ok(Some(d))
+    }
+
+    /// Whether the Dirichlet values depend on the parameters along `dp` (if given) or on any of
+    /// them with its own seed (with `seeds`).
+    #[cfg(feature = "cuda")]
+    fn bc_depends(&self, t: f64, dp: Option<&[f64]>, seeds: bool) -> bool {
+        let depends = |bc: &[Dual<T, 1>], bct: &[Dual<T, 1>]| {
+            bc.iter()
+                .chain(bct)
+                .any(|v| v.derivatives()[0] != T::zero())
+        };
+        if let Some(dp) = dp {
+            let p = Params::<Dual<T, 1>>::new(self.params).with_tangent(dp);
+            let (bc, bct) = self.bc(t, &p);
+            if depends(&bc, &bct) {
+                return true;
+            }
+        }
+        seeds
+            && (0..self.params.len()).any(|k| {
+                let (bc, bct) = self.bc(t, &self.seeded(k));
+                depends(&bc, &bct)
+            })
+    }
+
     /// The slope of `part` at `x` into `out` on the device; false without a device.
     #[cfg(feature = "cuda")]
     fn slope_device(
@@ -953,6 +1030,118 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
         })();
         self.jac = Some(j);
         r
+    }
+
+    /// The Jacobian of the stage (or, with `slope`, of the slope's residual in `x` at the rate
+    /// input `z`) and its derivative along `dx`, `dz`, and the parameters' tangents `dp`, on the
+    /// device into the problem's two matrices; false without a device, and where the
+    /// Dirichlet values depend on the parameters.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn dual_jacobians_device(
+        &mut self,
+        t: f64,
+        ta: crate::device::TimeArgs<'_, T>,
+        coef: [f64; 2],
+        (x, dx): (&Vector<T>, &Vector<T>),
+        dz: Option<&Vector<T>>,
+        dp: &[f64],
+    ) -> Result<bool> {
+        if size_of::<T>() != 8 || self.lumped || x.device_ptr().is_none() {
+            return Ok(false);
+        }
+        let p = Params::<Dual<T, 1>>::new(self.params).with_tangent(dp);
+        let (bc, bct) = self.bc(t, &p);
+        if bc
+            .iter()
+            .chain(&bct)
+            .any(|v| v.derivatives()[0] != T::zero())
+        {
+            return Ok(false);
+        }
+        let mut j = self.jac.take().expect("kept");
+        let jd = self.jdot.take();
+        let mut jd = match jd {
+            Some(m) => m,
+            None => match cell::create_matrix(self.space) {
+                Ok(m) => m.0,
+                Err(e) => {
+                    self.jac = Some(j);
+                    return Err(e);
+                }
+            },
+        };
+        let r = (|| -> Result<bool> {
+            let Some(mut d) = self.device(t)? else {
+                return Ok(false);
+            };
+            let _e = log_event!("FEJacobianAD");
+            d.jacobian_dual(
+                self.space,
+                (x, dx),
+                dz,
+                (&mut j, &mut jd),
+                &self.ghost_cols,
+                (&ta, coef),
+                dp,
+            )?;
+            Ok(true)
+        })();
+        self.jac = Some(j);
+        self.jdot = Some(jd);
+        r
+    }
+
+    /// The sums over the owned entries of `(y_c, yd_c)` for `ws` with the derivative of the
+    /// residual with respect to each parameter and its tangent, in the layout of
+    /// [`param_pass_dual_m`]: on the device, reduced; `None` without a device, and where the
+    /// Dirichlet values depend on the parameters.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn param_second_device(
+        &mut self,
+        t: f64,
+        ta: crate::device::TimeArgs<'_, T>,
+        (x, dx): (&Vector<T>, &Vector<T>),
+        dz: Option<&Vector<T>>,
+        dp: &[f64],
+        ws: &[(&Vector<T>, &Vector<T>)],
+    ) -> Result<Option<Vec<f64>>> {
+        if size_of::<T>() != 8 || self.lumped || x.device_ptr().is_none() {
+            return Ok(None);
+        }
+        let np = self.params.len();
+        let depends = |bc: &[Dual<T, 1>], bct: &[Dual<T, 1>]| {
+            bc.iter()
+                .chain(bct)
+                .any(|v| v.derivatives()[0] != T::zero())
+        };
+        let p = Params::<Dual<T, 1>>::new(self.params).with_tangent(dp);
+        let (bc, bct) = self.bc(t, &p);
+        if depends(&bc, &bct) {
+            return Ok(None);
+        }
+        for k in 0..np {
+            let (bc, bct) = self.bc(t, &self.seeded(k));
+            if depends(&bc, &bct) {
+                return Ok(None);
+            }
+        }
+        let Some(mut d) = self.device(t)? else {
+            return Ok(None);
+        };
+        let nc = ws.len();
+        let mut sums = vec![0.0; 2 * nc * np];
+        let _e = log_event!("FEParamAD");
+        d.param_second(self.space, (x, dx), dz, &ta, dp, |k, g, gd| {
+            for (c, (a, b)) in ws.iter().enumerate() {
+                let (ag, bg, agd) = (a.dot(g)?, b.dot(g)?, a.dot(gd)?);
+                sums[k * 2 * nc + 2 * c] = ag.to_f64();
+                sums[k * 2 * nc + 2 * c + 1] = (bg + agd).to_f64();
+            }
+            Ok(())
+        })?;
+        Ok(Some(sums))
     }
 
     fn mode(&self) -> Mode {
@@ -1199,6 +1388,10 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
         self.space.layout()
     }
 
+    fn second_order_on_device(&self) -> bool {
+        true
+    }
+
     fn num_params(&self) -> usize {
         self.params.len()
     }
@@ -1371,6 +1564,15 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
         x: &Vector<T>,
         dx: &Vector<T>,
     ) -> Result<(&CsrMat<T>, &CsrMat<T>)> {
+        #[cfg(feature = "cuda")]
+        {
+            let ta = stage_args(t, stage.part, stage.shift, stage.z);
+            let coef = [1.0, stage.shift];
+            if self.dual_jacobians_device(t, ta, coef, (x, dx), tan.dz, tan.dp)? {
+                let (jt, jdt) = self.transposes(true)?;
+                return Ok((jt, jdt.expect("dual")));
+            }
+        }
         let (xl, dxl) = (self.ghost(x)?, self.ghost(dx)?);
         let z = self.ghost(stage.z)?;
         let dz = match tan.dz {
@@ -1441,6 +1643,19 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
     ) -> Result<()> {
         if self.params.is_empty() {
             return Ok(());
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let ta = stage_args(t, stage.part, stage.shift, stage.z);
+            if let Some(sums) =
+                self.param_second_device(t, ta, (x, dx), tan.dz, tan.dp, &[(w.0, w.1)])?
+            {
+                for k in 0..self.params.len() {
+                    mu.0[k] += alpha * sums[2 * k];
+                    mu.1[k] += alpha * sums[2 * k + 1];
+                }
+                return Ok(());
+            }
         }
         let xd = duals(&self.ghost(x)?, Some(&self.ghost(dx)?));
         let dz = match tan.dz {
@@ -1542,10 +1757,10 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
         }
         if !mu.is_empty() && !self.params.is_empty() {
             let (xd, sd) = (duals(&xl, None), duals(&sl, None));
-            let yl: Vec<Option<&[T]>> = ys
+            let yl: Vec<Option<Vec<T>>> = ys
                 .iter()
-                .map(|y| y.as_ref().map(|y| y.cpu()).transpose())
-                .collect::<Result<_>>()?;
+                .map(|y| y.as_ref().map(|y| y.host_view().to_vec()))
+                .collect();
             let nc = w.len();
             let sums = self.param_pass(
                 t,
@@ -1637,16 +1852,33 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
         }
         let sd = duals(&sl, Some(&sdl));
         if let Some((xb, xbd)) = xbar {
-            self.fill(
-                t,
-                Some(part),
-                mode,
-                (1.0, 0.0),
-                &xd,
-                &sd,
-                &pt,
-                rate_bc(part),
-            )?;
+            #[cfg(feature = "cuda")]
+            let done = {
+                let ta = crate::device::TimeArgs {
+                    t,
+                    sel: sel_code(Some(part)),
+                    c0: 0.0,
+                    ra: 1.0,
+                    rb: 0.0,
+                    cbt: f64::from(u8::from(rate_bc(part))),
+                    z: Some(&s),
+                };
+                self.dual_jacobians_device(t, ta, [1.0, 0.0], (x, dx), Some(&sdot), dp)?
+            };
+            #[cfg(not(feature = "cuda"))]
+            let done = false;
+            if !done {
+                self.fill(
+                    t,
+                    Some(part),
+                    mode,
+                    (1.0, 0.0),
+                    &xd,
+                    &sd,
+                    &pt,
+                    rate_bc(part),
+                )?;
+            }
             let (jt, jdt) = self.transposes(true)?;
             let jdt = jdt.expect("dual");
             let mut tmp = x.duplicate();
@@ -1665,35 +1897,75 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize> TimePr
                 let lift =
                     |a: &[Dual<T, 1>]| a.iter().map(|&v| Dual::constant(v)).collect::<Vec<_>>();
                 let (x2, s2) = (lift(&xd), lift(&sd));
-                let yl: Vec<Option<(&[T], &[T])>> = ys
+                let yl: Vec<Option<(Vec<T>, Vec<T>)>> = ys
                     .iter()
                     .map(|y| {
                         y.as_ref()
-                            .map(|(a, b)| Ok::<_, oxpetsc_core::Error>((a.cpu()?, b.cpu()?)))
-                            .transpose()
+                            .map(|(a, b)| (a.host_view().to_vec(), b.host_view().to_vec()))
                     })
-                    .collect::<Result<_>>()?;
+                    .collect();
                 let nc = w.len();
                 let dpv: Vec<f64> = dp.to_vec();
-                let sums = param_pass_dual_m(
-                    self,
-                    t,
-                    (Some(part), mode, rate_bc(part)),
-                    &dpv,
-                    (&x2, &s2),
-                    2 * nc,
-                    |r, acc| {
-                        for (c, y) in yl.iter().enumerate() {
-                            if let Some((y, yd)) = y {
-                                for ((&a, &b), ri) in y.iter().zip(yd.iter()).zip(r) {
-                                    let g = ri.derivatives()[0];
-                                    acc[2 * c] += a * g.value();
-                                    acc[2 * c + 1] += b * g.value() + a * g.derivatives()[0];
+                #[cfg(feature = "cuda")]
+                let dev = {
+                    let present: Vec<usize> = (0..nc).filter(|&c| ys[c].is_some()).collect();
+                    let ws: Vec<(&Vector<T>, &Vector<T>)> = present
+                        .iter()
+                        .map(|&c| {
+                            let (y, yd) = ys[c].as_ref().expect("present");
+                            (y, yd)
+                        })
+                        .collect();
+                    let ta = crate::device::TimeArgs {
+                        t,
+                        sel: sel_code(Some(part)),
+                        c0: 0.0,
+                        ra: 1.0,
+                        rb: 0.0,
+                        cbt: f64::from(u8::from(rate_bc(part))),
+                        z: Some(&s),
+                    };
+                    match self.param_second_device(t, ta, (x, dx), Some(&sdot), dp, &ws)? {
+                        Some(small) => {
+                            let np = self.params.len();
+                            let mut full = vec![0.0; 2 * nc * np];
+                            for k in 0..np {
+                                for (i, &c) in present.iter().enumerate() {
+                                    for o in 0..2 {
+                                        full[k * 2 * nc + 2 * c + o] =
+                                            small[k * 2 * present.len() + 2 * i + o];
+                                    }
                                 }
                             }
+                            Some(full)
                         }
-                    },
-                )?;
+                        None => None,
+                    }
+                };
+                #[cfg(not(feature = "cuda"))]
+                let dev: Option<Vec<f64>> = None;
+                let sums = match dev {
+                    Some(v) => v,
+                    None => param_pass_dual_m(
+                        self,
+                        t,
+                        (Some(part), mode, rate_bc(part)),
+                        &dpv,
+                        (&x2, &s2),
+                        2 * nc,
+                        |r, acc| {
+                            for (c, y) in yl.iter().enumerate() {
+                                if let Some((y, yd)) = y {
+                                    for ((&a, &b), ri) in y.iter().zip(yd.iter()).zip(r) {
+                                        let g = ri.derivatives()[0];
+                                        acc[2 * c] += a * g.value();
+                                        acc[2 * c + 1] += b * g.value() + a * g.derivatives()[0];
+                                    }
+                                }
+                            }
+                        },
+                    )?,
+                };
                 for c in 0..nc {
                     for k in 0..self.params.len() {
                         mu[c][k] -= sums[k * 2 * nc + 2 * c];
@@ -1752,7 +2024,7 @@ fn param_pass_dual_m<T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const 
     Ok(sums)
 }
 
-impl<T: RealScalar, M: FeTimeModel<C, D>, I: FeCost<C, D> + ?Sized, const C: usize, const D: usize>
+impl<T: RealScalar, M: FeTimeModel<C, D>, I: FeCost<C, D>, const C: usize, const D: usize>
     TimeCost<T, I> for FeOde<'_, T, M, C, D>
 {
     fn costs(&self, cost: &I) -> usize {
@@ -1772,6 +2044,17 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, I: FeCost<C, D> + ?Sized, const C: usi
         w: f64,
         value: &mut [f64],
     ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(mut d) = self.cost_device(cost, t, x)? {
+            let _e = log_event!("FECostAdd");
+            let mut sums = d.cost_sums(self.space, x, (t, terminal), cost.costs())?;
+            drop(d);
+            x.comm().all_reduce_in_place(&mut sums, ReduceOp::Sum)?;
+            for (o, s) in value.iter_mut().zip(sums) {
+                *o += w * s;
+            }
+            return Ok(());
+        }
         let xl = self.ghost(x)?;
         let p = Params::new(self.params);
         let mut sums: Vec<f64> = self
@@ -1794,6 +2077,25 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, I: FeCost<C, D> + ?Sized, const C: usi
         x: &Vector<T>,
         grads: &mut [Vector<T>],
     ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if grads.iter().all(|g| g.device_ptr().is_some()) {
+            if let Some(mut d) = self.cost_device(cost, t, x)? {
+                let _e = log_event!("FECostGrad");
+                for (j, g) in grads.iter_mut().enumerate() {
+                    let ta = crate::device::TimeArgs {
+                        t,
+                        sel: (2 * j + terminal as usize) as u32,
+                        c0: 0.0,
+                        ra: 0.0,
+                        rb: 0.0,
+                        cbt: 0.0,
+                        z: None,
+                    };
+                    d.residual(self.space, x, g, Some(&ta))?;
+                }
+                return Ok(());
+            }
+        }
         let xl = self.ghost(x)?;
         let p = Params::new(self.params);
         let g = self.cost_grads_any(cost, terminal, t, &xl, &p)?;
@@ -1815,6 +2117,21 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, I: FeCost<C, D> + ?Sized, const C: usi
         let (np, nc) = (self.params.len(), cost.costs());
         if np == 0 || mu.is_empty() {
             return Ok(());
+        }
+        #[cfg(feature = "cuda")]
+        if !self.bc_depends(t, None, true) {
+            if let Some(mut d) = self.cost_device(cost, t, x)? {
+                let _e = log_event!("FECostParam");
+                let mut sums = d.cost_sums_param(self.space, x, (t, terminal), nc)?;
+                drop(d);
+                x.comm().all_reduce_in_place(&mut sums, ReduceOp::Sum)?;
+                for (c, m) in mu.iter_mut().enumerate() {
+                    for (k, v) in m.iter_mut().enumerate() {
+                        *v += w * sums[c * np + k];
+                    }
+                }
+                return Ok(());
+            }
         }
         let xd = duals(&self.ghost(x)?, None);
         let mut sums = vec![0.0; np * nc];
@@ -1843,6 +2160,31 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, I: FeCost<C, D> + ?Sized, const C: usi
         dp: &[f64],
         (grads, gdots): (&mut [Vector<T>], &mut [Vector<T>]),
     ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if grads
+            .iter()
+            .chain(gdots.iter())
+            .all(|g| g.device_ptr().is_some())
+            && dx.device_ptr().is_some()
+            && !self.bc_depends(t, Some(dp), false)
+        {
+            if let Some(mut d) = self.cost_device(cost, t, x)? {
+                let _e = log_event!("FECostGradDual");
+                for (j, (g, gd)) in grads.iter_mut().zip(gdots.iter_mut()).enumerate() {
+                    let ta = crate::device::TimeArgs {
+                        t,
+                        sel: (2 * j + terminal as usize) as u32,
+                        c0: 0.0,
+                        ra: 0.0,
+                        rb: 0.0,
+                        cbt: 0.0,
+                        z: None,
+                    };
+                    d.residual_dual(self.space, (x, dx), (g, gd), &ta, dp)?;
+                }
+                return Ok(());
+            }
+        }
         let xd = duals(&self.ghost(x)?, Some(&self.ghost(dx)?));
         let p = Params::<Dual<T, 1>>::new(self.params).with_tangent(dp);
         let g = self.cost_grads_any(cost, terminal, t, &xd, &p)?;
@@ -1873,6 +2215,23 @@ impl<T: RealScalar, M: FeTimeModel<C, D>, I: FeCost<C, D> + ?Sized, const C: usi
         let (np, nc) = (self.params.len(), cost.costs());
         if np == 0 || mu.0.is_empty() {
             return Ok(());
+        }
+        #[cfg(feature = "cuda")]
+        if dx.device_ptr().is_some() && !self.bc_depends(t, Some(dp), true) {
+            if let Some(mut d) = self.cost_device(cost, t, x)? {
+                let _e = log_event!("FECostParamDual");
+                let mut sums =
+                    d.cost_sums_param_dual(self.space, (x, dx), dp, (t, terminal), nc)?;
+                drop(d);
+                x.comm().all_reduce_in_place(&mut sums, ReduceOp::Sum)?;
+                for c in 0..nc {
+                    for k in 0..np {
+                        mu.0[c][k] += w * sums[(c * np + k) * 2];
+                        mu.1[c][k] += w * sums[(c * np + k) * 2 + 1];
+                    }
+                }
+                return Ok(());
+            }
         }
         let xd = duals(&self.ghost(x)?, Some(&self.ghost(dx)?));
         let x2: Vec<Dual<Dual<T, 1>, 1>> = xd.iter().map(|&v| Dual::constant(v)).collect();

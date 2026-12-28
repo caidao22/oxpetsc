@@ -46,6 +46,7 @@ pub fn point_functions(file: &str, items: &[(&str, usize)]) {
             dof,
             dim: 0,
             time: false,
+            cost: false,
         })
         .collect();
     build(file, &items);
@@ -72,8 +73,49 @@ pub fn ode_models(file: &str, items: &[(&str, usize)]) {
             dof,
             dim: 0,
             time: true,
+            cost: false,
         })
         .collect();
+    build(file, &items);
+}
+
+/// Compiles the models `models` as [`ode_models`] does, and the costs (`Cost`) `costs` of the
+/// same file, each a type name and the values per point of the grid they run on. The cost must
+/// be plain data. `oxpetsc_ts::GridOde` runs the integrands of a registered cost, and their
+/// derivatives, on the device; terminal terms run on the host.
+///
+/// ```no_run
+/// // build.rs
+/// oxpetsc_build::ode_models_with_costs(
+///     "examples/ex5adj/grayscott.rs",
+///     &[("GrayScott", 2)],
+///     &[("Objective", 2)],
+/// );
+/// ```
+///
+/// # Panics
+///
+/// As [`point_functions`].
+pub fn ode_models_with_costs(file: &str, models: &[(&str, usize)], costs: &[(&str, usize)]) {
+    let mut items: Vec<Item> = models
+        .iter()
+        .map(|&(name, dof)| Item {
+            ty: name.to_owned(),
+            symbol: name.to_owned(),
+            dof,
+            dim: 0,
+            time: true,
+            cost: false,
+        })
+        .collect();
+    items.extend(costs.iter().map(|&(name, dof)| Item {
+        ty: name.to_owned(),
+        symbol: format!("{name}_cost"),
+        dof,
+        dim: 0,
+        time: false,
+        cost: true,
+    }));
     build(file, &items);
 }
 
@@ -108,6 +150,45 @@ pub fn fe_time_models(file: &str, items: &[(&str, usize, usize)]) {
     fe(file, items, true);
 }
 
+/// Compiles the time-dependent finite element models `models` of `file` and the costs
+/// (`FeCost`) `costs` of the same file for GPUs, each a type name, its components, and the
+/// dimension, as [`fe_models`] does. A cost must be plain data. `oxpetsc_fe::FeOde` runs the
+/// sums of a registered cost, and their derivatives, on the device; a cost without GPU code runs
+/// on the host. A file takes one call, so one with costs uses this instead of [`fe_time_models`].
+///
+/// ```no_run
+/// // build.rs
+/// oxpetsc_build::fe_time_models_with_costs(
+///     "examples/ex45/heat.rs",
+///     &[("Heat", 1, 2)],
+///     &[("Objective", 1, 2)],
+/// );
+/// ```
+///
+/// # Panics
+///
+/// As [`point_functions`].
+pub fn fe_time_models_with_costs(
+    file: &str,
+    models: &[(&str, usize, usize)],
+    costs: &[(&str, usize, usize)],
+) {
+    let item = |&(name, c, d): &(&str, usize, usize), cost: bool| Item {
+        ty: name.to_owned(),
+        symbol: format!("{name}_{c}_{d}{}", if cost { "_cost" } else { "" }),
+        dof: c,
+        dim: d,
+        time: true,
+        cost,
+    };
+    let items: Vec<Item> = models
+        .iter()
+        .map(|m| item(m, false))
+        .chain(costs.iter().map(|c| item(c, true)))
+        .collect();
+    build(file, &items);
+}
+
 fn fe(file: &str, items: &[(&str, usize, usize)], time: bool) {
     let items: Vec<Item> = items
         .iter()
@@ -117,6 +198,7 @@ fn fe(file: &str, items: &[(&str, usize, usize)], time: bool) {
             dof: c,
             dim: d,
             time,
+            cost: false,
         })
         .collect();
     build(file, &items);
@@ -131,6 +213,7 @@ struct Item {
     dof: usize,
     dim: usize,
     time: bool,
+    cost: bool,
 }
 
 fn build(file: &str, items: &[Item]) {
@@ -166,13 +249,15 @@ fn build(file: &str, items: &[Item]) {
         dof,
         dim,
         time,
+        cost,
     } in items
     {
+        let seeded = *cost || (*dim == 0 && *time);
         writeln!(
             entries,
             "        (::core::any::TypeId::of::<{stem}::{ty}>(), \"{symbol}\", {dof}, {dim}, \
              ::core::mem::size_of::<{stem}::{ty}>(), \
-             ::core::mem::align_of::<{stem}::{ty}>(), {time}),"
+             ::core::mem::align_of::<{stem}::{ty}>(), {time}, {seeded}),"
         )
         .expect("writing to a string");
     }
@@ -222,9 +307,14 @@ fn compile(out: &Path, source: &Path, stem: &str, items: &[Item]) -> Result<Path
         dof,
         dim,
         time,
+        cost,
     } in items
     {
-        let line = if *dim == 0 && *time {
+        let line = if *cost && *dim > 0 {
+            format!("oxpetsc_kernel::export_fe_cost!({stem}::{ty}, {dof}, {dim}, {symbol});")
+        } else if *cost {
+            format!("oxpetsc_kernel::export_cost!({stem}::{ty}, {dof}, {symbol});")
+        } else if *dim == 0 && *time {
             format!("oxpetsc_kernel::export_ode_model!({stem}::{ty}, {dof}, {symbol});")
         } else if *dim == 0 {
             format!("oxpetsc_kernel::export_point_function!({stem}::{ty}, {dof}, {symbol});")

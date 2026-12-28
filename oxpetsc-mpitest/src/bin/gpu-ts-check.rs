@@ -2,33 +2,13 @@
 //! with parameters and integral costs. Run it with any number of processes.
 
 use oxpetsc::{
-    Boundary, Comm, Cost, DaBuilder, Device, Env, GridOde, HessianProduct, MemSpace, Options,
-    Params, Patch, Result, Scalar, Ts, Vector,
+    Boundary, Comm, DaBuilder, Device, Env, GridOde, HessianProduct, MemSpace, Options, Result, Ts,
+    Vector,
 };
 
 #[path = "../kernels/brusselator.rs"]
 mod brusselator;
-use brusselator::{Brusselator, N};
-
-/// `b u_11(T)^2 + ∫ sum of u_i u_{i+1} + a v_i^2 dt`.
-struct Objective;
-
-impl Cost<2> for Objective {
-    fn costs(&self) -> usize {
-        1
-    }
-
-    fn integrand<S: Scalar>(&self, _t: f64, x: &Patch<S, 2>, p: &Params<S>, r: &mut [S]) {
-        let [u, v] = x[0];
-        r[0] = u * x[1][0] + p.global(0) * v * v;
-    }
-
-    fn terminal<S: Scalar>(&self, _t: f64, x: &Patch<S, 2>, p: &Params<S>, phi: &mut [S]) {
-        if x.i() == 11 {
-            phi[0] = p.global(1) * x[0][0] * x[0][0];
-        }
-    }
-}
+use brusselator::{Brusselator, N, Objective};
 
 /// The final state, the gradients of the cost with respect to the initial state and the
 /// parameters, the cost, and the tangent of the final state, in host memory.

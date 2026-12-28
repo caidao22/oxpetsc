@@ -110,6 +110,14 @@ extern "C" __global__ void derivative_##S(u64 n, const T* f, T* y) { \
 extern "C" __global__ void unpair_##S(u64 n, const T* in, T* a, T* b) { \
   LOOP(e, n) { a[e] = in[2 * e]; b[e] = in[2 * e + 1]; } \
 } \
+extern "C" __global__ void lift_##S(u64 n, const T* in, T* out) { \
+  LOOP(e, n) { \
+    out[4 * e] = in[2 * e]; out[4 * e + 1] = in[2 * e + 1]; out[4 * e + 2] = 0; out[4 * e + 3] = 0; \
+  } \
+} \
+extern "C" __global__ void tail_##S(u64 n, const T* in, T* a, T* b) { \
+  LOOP(e, n) { a[e] = in[4 * e + 2]; b[e] = in[4 * e + 3]; } \
+} \
 extern "C" __global__ void zero_##S(u64 n, T* y) { LOOP(e, n) y[e] = 0; }
 VEC_KERNELS(d, double)
 VEC_KERNELS(s, float)
@@ -227,6 +235,131 @@ pub fn zero_device<R: RealScalar>(cuda: &Arc<Cuda>, n: usize, values: u64) -> Re
             &vec_kernel::<R>("zero"),
             n,
             &[KernelArg::U64(n as u64), KernelArg::U64(values)],
+        )
+    }
+}
+
+/// Interleaves the `n` values of `R` at device addresses `x` and `a` into `out` as pairs
+/// `(x[e], a[e])`.
+///
+/// # Safety
+///
+/// `x` and `a` must hold `n` values and `out` `2 n`, in device memory.
+#[doc(hidden)]
+#[track_caller]
+pub unsafe fn pair_device<R: RealScalar>(
+    cuda: &Arc<Cuda>,
+    n: usize,
+    [x, a]: [u64; 2],
+    out: u64,
+) -> Result<()> {
+    // SAFETY: by the caller's contract.
+    unsafe {
+        launch(
+            cuda,
+            MODULE,
+            source(),
+            &vec_kernel::<R>("pair"),
+            n,
+            &[
+                KernelArg::U64(n as u64),
+                KernelArg::U64(x),
+                KernelArg::U64(a),
+                KernelArg::U64(out),
+            ],
+        )
+    }
+}
+
+/// Lifts the `n` pairs `(x, a)` of `R` at device address `pairs` to nested pairs `((x, a), (0, 0))`
+/// in `out`.
+///
+/// # Safety
+///
+/// `pairs` must hold `2 n` values and `out` `4 n`, in device memory.
+#[doc(hidden)]
+#[track_caller]
+pub unsafe fn lift_device<R: RealScalar>(
+    cuda: &Arc<Cuda>,
+    n: usize,
+    pairs: u64,
+    out: u64,
+) -> Result<()> {
+    // SAFETY: by the caller's contract.
+    unsafe {
+        launch(
+            cuda,
+            MODULE,
+            source(),
+            &vec_kernel::<R>("lift"),
+            n,
+            &[
+                KernelArg::U64(n as u64),
+                KernelArg::U64(pairs),
+                KernelArg::U64(out),
+            ],
+        )
+    }
+}
+
+/// Copies the last two values `a` and `b` of the `n` nested pairs at device address `nested`.
+///
+/// # Safety
+///
+/// `nested` must hold `4 n` values and `a` and `b` `n`, in device memory.
+#[doc(hidden)]
+#[track_caller]
+pub unsafe fn tail_device<R: RealScalar>(
+    cuda: &Arc<Cuda>,
+    n: usize,
+    nested: u64,
+    [a, b]: [u64; 2],
+) -> Result<()> {
+    // SAFETY: by the caller's contract.
+    unsafe {
+        launch(
+            cuda,
+            MODULE,
+            source(),
+            &vec_kernel::<R>("tail"),
+            n,
+            &[
+                KernelArg::U64(n as u64),
+                KernelArg::U64(nested),
+                KernelArg::U64(a),
+                KernelArg::U64(b),
+            ],
+        )
+    }
+}
+
+/// Splits the `n` pairs of `R` at device address `pairs` into `a` and `b`.
+///
+/// # Safety
+///
+/// `pairs` must hold `2 n` values and `a` and `b` `n`, in device memory.
+#[doc(hidden)]
+#[track_caller]
+pub unsafe fn unpair_device<R: RealScalar>(
+    cuda: &Arc<Cuda>,
+    n: usize,
+    pairs: u64,
+    [a, b]: [u64; 2],
+) -> Result<()> {
+    // SAFETY: by the caller's contract.
+    unsafe {
+        launch(
+            cuda,
+            MODULE,
+            source(),
+            &vec_kernel::<R>("unpair"),
+            n,
+            &[
+                KernelArg::U64(n as u64),
+                KernelArg::U64(pairs),
+                KernelArg::U64(a),
+                KernelArg::U64(b),
+            ],
         )
     }
 }
@@ -541,6 +674,7 @@ pub(crate) struct DevicePoints<R: RealScalar> {
     flops: f64,
     x: DeviceLocal<R>,
     product: Option<Product<R>>,
+    second: Option<(DeviceArray<R>, DeviceArray<R>)>,
     jacobian: Option<Jacobian<R>>,
 }
 
@@ -628,6 +762,7 @@ impl<R: RealScalar> DevicePoints<R> {
             flops,
             x: DeviceLocal::new(cuda, da)?,
             product: None,
+            second: None,
             jacobian: None,
         })
     }
@@ -870,6 +1005,83 @@ impl<R: RealScalar> DevicePoints<R> {
         Ok(())
     }
 
+    /// `a = dF/dp_k` and `b = d(dF/dp_k)/d eps` at `x` along the tangent `dx`, where the
+    /// function reads its parameters `p + eps dp` with `p_k` seeded. The function must have
+    /// been compiled with the second-order kernel (models and costs). Collective.
+    #[track_caller]
+    pub(crate) fn param_second(
+        &mut self,
+        da: &Da,
+        x: &Vector<R>,
+        dx: &Vector<R>,
+        k: usize,
+        a: &mut Vector<R>,
+        b: &mut Vector<R>,
+    ) -> Result<()> {
+        let cuda = self.cuda.clone();
+        self.dual_local(da, x, dx)?;
+        if self.second.is_none() {
+            let len = self.x.local.len();
+            self.second = Some((
+                DeviceArray::zeros(&cuda, 4 * len)?,
+                DeviceArray::zeros(&cuda, 2 * da.owned().len() * da.dof())?,
+            ));
+        }
+        let (Some(pa), Some(pb)) = (a.device_ptr_mut(), b.device_ptr_mut()) else {
+            oxpetsc_core::bail!(Unsupported, "the vector is not in CUDA memory");
+        };
+        let n = self.x.local.len();
+        let p = self.product.as_ref().expect("made by dual_local");
+        let (nested, out) = self.second.as_ref().expect("made above");
+        // SAFETY: lift reads 2 n values and writes 4 n.
+        unsafe {
+            launch(
+                &cuda,
+                MODULE,
+                source(),
+                &vec_kernel::<R>("lift"),
+                n,
+                &[
+                    KernelArg::U64(n as u64),
+                    KernelArg::U64(p.local.ptr()),
+                    KernelArg::U64(nested.ptr()),
+                ],
+            )?;
+        }
+        // SAFETY: the kernel reads nested duals of every ghosted point and writes a pair per
+        // owned value.
+        unsafe {
+            self.launch(
+                "param_second",
+                self.points,
+                &[
+                    KernelArg::U64(self.fun.ptr()),
+                    KernelArg::U64(self.grid.ptr()),
+                    KernelArg::U64(nested.ptr()),
+                    KernelArg::U64(out.ptr()),
+                    KernelArg::U64(k as u64),
+                ],
+            )?;
+        }
+        let m = out.len() / 2;
+        // SAFETY: unpair reads 2 m values and writes m to each vector.
+        unsafe {
+            launch(
+                &cuda,
+                MODULE,
+                source(),
+                &vec_kernel::<R>("unpair"),
+                m,
+                &[
+                    KernelArg::U64(m as u64),
+                    KernelArg::U64(out.ptr()),
+                    KernelArg::U64(pa),
+                    KernelArg::U64(pb),
+                ],
+            )
+        }
+    }
+
     /// The local vector of duals `x + eps a` in the product's work space, as pairs.
     #[track_caller]
     fn dual_local(&mut self, da: &Da, x: &Vector<R>, a: &Vector<R>) -> Result<()> {
@@ -1041,6 +1253,12 @@ impl DeviceKernels {
             );
             for e in &self.entries {
                 let n = e.name;
+                if e.dim > 0 && e.seeded {
+                    for sfx in ["", "_dual", "_dual2"] {
+                        s += &fe_cost_wrappers(n, sfx);
+                    }
+                    continue;
+                }
                 if e.dim > 0 {
                     for sfx in ["", "_f32"] {
                         s += &if e.time {
@@ -1048,6 +1266,12 @@ impl DeviceKernels {
                         } else {
                             fe_wrappers(n, sfx)
                         };
+                    }
+                    if e.time {
+                        // Pairs of values and tangents, for second-order passes, and nested
+                        // pairs with a seeded parameter.
+                        s += &fe_time_wrappers(n, "_dual");
+                        s += &fe_time_wrappers(n, "_dual2");
                     }
                     continue;
                 }
@@ -1061,6 +1285,17 @@ impl DeviceKernels {
                          const void* local, void* f) {{ FIRST oxp_{n}_{k}{sfx}(fun, grid, local, f, \
                          first, step); }}\n"
                     );
+                }
+                if e.seeded {
+                    for sfx in ["", "_f32"] {
+                        s += &format!(
+                            "extern \"C\" __device__ void oxp_{n}_param_second{sfx}(const void*, \
+                             const void*, const void*, void*, u64, u64, u64);\n\
+                             extern \"C\" __global__ void {n}_param_second{sfx}(const void* fun, \
+                             const void* grid, const void* local, void* out, u64 seed) {{ FIRST \
+                             oxp_{n}_param_second{sfx}(fun, grid, local, out, seed, first, step); }}\n"
+                        );
+                    }
                 }
                 let boxes = LOCAL_BOXES.iter().map(|b| (b.to_string(), ""));
                 let boxes: Vec<_> = boxes.chain([(String::new(), ", void* scratch")]).collect();
@@ -1143,6 +1378,49 @@ fn warp_kernel(n: &str, k: &str, params: &[&str]) -> String {
         params.join(", "),
         names.join(", ")
     )
+}
+
+/// The CUDA C kernels of a finite element cost: the gradient (`tresidual`, as a time model's
+/// residual) for the scalars that have one, and the sums, a thread per cell.
+fn fe_cost_wrappers(n: &str, sfx: &str) -> String {
+    const TIME: [&str; 8] = [
+        "double t",
+        "u64 sel",
+        "double c0",
+        "double ra",
+        "double rb",
+        "double cbt",
+        "const void* params",
+        "u64 np",
+    ];
+    let head = [
+        "const void* model",
+        "const void* space",
+        "const void* x",
+        "const void* xg",
+    ];
+    let mut s = String::new();
+    for b in [10, 27] {
+        if sfx != "_dual2" {
+            let residual: Vec<&str> = [
+                &head[..],
+                &["const void* z", "const void* zg", "void* f"],
+                &TIME,
+                &["const void* cells", "u64 ncells"],
+            ]
+            .concat();
+            s += &warp_kernel(n, &format!("tresidual{b}{sfx}"), &residual);
+        }
+        s += &format!(
+            "extern \"C\" __device__ void oxp_{n}_csum{b}{sfx}(const void*, const void*, \
+             const void*, const void*, void*, double, u64, const void*, u64, u64, u64, u64);\n\
+             extern \"C\" __global__ void {n}_csum{b}{sfx}(const void* model, const void* space, \
+             const void* x, const void* xg, void* out, double t, u64 terminal, \
+             const void* params, u64 np, u64 ncells) {{ FIRST oxp_{n}_csum{b}{sfx}(model, space, \
+             x, xg, out, t, terminal, params, np, ncells, first, step); }}\n"
+        );
+    }
+    s
 }
 
 /// The CUDA C kernels of a time-dependent finite element model, as [`fe_wrappers`].

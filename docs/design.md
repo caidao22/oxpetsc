@@ -1748,14 +1748,33 @@ kernels halved them on any number of processes (chosen 2026-12-17).
   and up when the adjoint reads them, so a long store-all run does not fill GPU memory. Host
   and GPU gradients of ex5adj are equal under store-all, revolve, and cams on 1 and 2
   processes. First-order tangents run on the device too (the product kernel with the
-  parameters' tangent and the `z` tangent as arguments), reading offloaded tapes. Cost
-  integrals and parameter gradients download the state and run the host's AD code, so they are
-  correct but not fast. Hessian products of grid models run on the device: dual vectors cannot
+  parameters' tangent and the `z` tangent as arguments), reading offloaded tapes. Costs
+  register like models (`ode_models_with_costs`; the cost is `CostFn<C>`, with a size-free
+  window of `D` integrands per launch). Integrals and their gradients run on the device as
+  products and Jacobians read through masks; a parameter gradient is the product with the
+  tangent `e_k`. Hessian products of grid models run on the device: dual vectors cannot
   live in CUDA memory, so the kernel `oxp_<name>_jacobian_dual` works on the real pairs
   `[x, dx]` and writes the Jacobian and its derivative along the tangent as two real
-  matrices; the host's dual work space (`Da::on_host`) serves only the cost and parameter
-  passes. Hessian products of `FeOde` refuse a device. `gpu-ts-check` (Brusselator, costs, parameters,
-  checkpoints) and `gpu-fe-ts-check` (ex45's heat equation, P2, adjoint and tangent, 1, 2, and
+  matrices, and `oxp_<name>_param_second` gives `dF/dp_k` and its tangent derivative with
+  `p_k` seeded in the outer dual. Terminal costs still run on the host (`Da::on_host`).
+  Hessian products of `FeOde` take states in CUDA memory; their dual Jacobian transposes run on
+  the device: the time-model kernels are instantiated at `Dual<f64, 1>` pairs (`_dual`
+  suffix, parameters `[p; dp]`), and `[x, dx]` are interleaved and split by `pair_device` and
+  `unpair_device`. They fall back to the host when Dirichlet values depend on the parameters,
+  in lumped mode, or in f32. The second-order parameter passes run on the device too
+  (`_dual2` kernels at `Dual<Dual<f64, 1>, 1>`, `p_k` seeded in the outer number by
+  `Scalar::from_seed`; the sums are dot products on the device). The cost passes run on the
+  device too: `FeCost` lives in the kernel crate, a cost registers with
+  `oxpetsc_build::fe_time_models_with_costs` (its own `DeviceFe`, built with the cost as the
+  model and the model's Dirichlet values), the gradients are the time residual's loop with a
+  `CostForm` (the integrand's `Dual<S, L>` lanes; `sel` picks the term), their derivatives
+  the `_dual` instance, and the sums (one thread per owned cell, atomic adds) and their
+  parameter derivatives the `csum` kernels at `_dual` and `_dual2`. A cost without GPU code,
+  more than 8 terms, or Dirichlet values that depend on the parameters run on the host. On
+  240k nodes (CN, 5 steps, one process) the cost passes take 0.08 s instead of 2.5 s, the
+  adjoint 4.3 s and the Hessian product 8.0 s (host: 8.8 s and 27.5 s). `gpu-ts-check` (Brusselator, costs, parameters,
+  checkpoints) and `gpu-fe-ts-check` (ex45's heat equation, P2, adjoint and tangent; a
+  Brusselator with parameters and a cost, adjoint, tangent, and Hessian product; 1, 2, and
   4 processes) compare the device with the host to 1e-9. On 512x512 CN, 20 forward steps take
   1.70 s against 4.70 s on the host.
 - ex19 runs its residual, AD Jacobian, and AD products on the device, also for rediscretized

@@ -92,6 +92,8 @@ pub(crate) struct DeviceFe<R: RealScalar> {
     components: usize,
     dim: usize,
     model: DeviceArray<u64>,
+    // Whether the loops take rates (a cost's do not).
+    rate: bool,
     host_space: DeviceSpace,
     space: DeviceArray<u64>,
     // Arrays that `space` points into.
@@ -113,6 +115,16 @@ pub(crate) struct DeviceFe<R: RealScalar> {
     colors: Vec<usize>,
     ghosts: [DeviceArray<R>; 3],
     buffers: [SfDeviceBuffers<R>; 3],
+}
+
+/// How the Jacobian loop runs: the bytes of a value, the points a pass takes, whether the rows
+/// of the cell matrix are in global memory, and the most groups.
+#[derive(Clone, Copy)]
+struct JacobianPlan {
+    elem: usize,
+    chunk: usize,
+    global: bool,
+    max_groups: usize,
 }
 
 /// The time arguments of the loops of a time-dependent model: the time, the terms of `F`
@@ -352,6 +364,7 @@ impl<R: RealScalar> DeviceFe<R> {
             components: nc,
             dim: s.mesh().dim(),
             model: DeviceArray::from_bytes_of(cuda, model)?,
+            rate: true,
             space: DeviceArray::from_bytes_of(cuda, &host_space)?,
             host_space,
             _f64: f64s,
@@ -405,21 +418,18 @@ impl<R: RealScalar> DeviceFe<R> {
     ///
     /// As the kernel's loop.
     #[track_caller]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn per_color(
         &self,
         kernel: &str,
+        suffix: &str,
         shared: impl Fn(usize) -> usize,
         wide: bool,
         max_groups: usize,
         args: &[KernelArg],
         tail: &[KernelArg],
     ) -> Result<()> {
-        let name = format!(
-            "{}_{kernel}{}{}",
-            self.name,
-            self.bound,
-            point_suffix::<R>()
-        );
+        let name = format!("{}_{kernel}{}{suffix}", self.name, self.bound);
         // Up to 8 warps a block within the 48 KB that needs no opt-in.
         let block = |width: usize| {
             let warps = (48 * 1024 / (32 / width * shared(width))).clamp(1, 8);
@@ -503,12 +513,14 @@ impl<R: RealScalar> DeviceFe<R> {
         args.push(KernelArg::U64(pf));
         args.extend(targs);
         let (nn, nc, d, t) = (self.nodes, self.components, self.dim, time.is_some());
+        let rate = t && self.rate;
         // SAFETY: the loop reads the tables, x and its ghosts, and adds to the owned values of
         // f; cells of a color share no node.
         unsafe {
             self.per_color(
                 if t { "tresidual" } else { "residual" },
-                |w| residual_shared(w, nn, nc, d, size_of::<R>(), t),
+                point_suffix::<R>(),
+                |w| residual_shared(w, nn, nc, d, size_of::<R>(), rate),
                 false,
                 usize::MAX,
                 &args,
@@ -543,6 +555,7 @@ impl<R: RealScalar> DeviceFe<R> {
         unsafe {
             self.per_color(
                 if t { "tproduct" } else { "product" },
+                point_suffix::<R>(),
                 |w| residual_shared(w, nn, nc, d, 2 * size_of::<R>(), t),
                 false,
                 usize::MAX,
@@ -565,6 +578,481 @@ impl<R: RealScalar> DeviceFe<R> {
         pre: bool,
         time: Option<(&TimeArgs<'_, R>, [f64; 2])>,
     ) -> Result<()> {
+        self.set_ghost_cols(ghost_cols)?;
+        let [px, pg] = self.ghosted(s, x, 0)?;
+        let (z, targs) = self.time_args(s, time.map(|t| t.0))?;
+        let mut args = vec![KernelArg::U64(px), KernelArg::U64(pg)];
+        args.extend(z);
+        args.extend(targs);
+        let t = time.is_some();
+        let plan = self.jacobian_plan(size_of::<R>(), t)?;
+        let coef = match time {
+            Some((_, [au, at])) => vec![KernelArg::F64(au), KernelArg::F64(at)],
+            None => vec![KernelArg::U64(pre as u64)],
+        };
+        j.with_device_values_mut(|diag, offd| {
+            for b in [diag, offd] {
+                zero_device::<R>(&self.cuda, b.nnz, b.values)?;
+            }
+            let blocks = [diag, offd].map(|b| [b.rowptr, b.cols, b.values]);
+            // SAFETY: the loop reads the tables and x, and adds to the entries of the rows of
+            // its cell, which no other warp of the color has.
+            unsafe { self.jacobian_launch(&plan, point_suffix::<R>(), t, &args, blocks, &coef) }
+        })
+    }
+
+    /// As [`DeviceFe::jacobian`] with `time`, for pairs of values and tangents: fills `j` with
+    /// the Jacobian at `x`, and `jd` with its derivative along `dx`, the tangents `dz` of the
+    /// rates' input, and the parameters' tangents `dp`. Collective. The vectors are in `f64`.
+    #[track_caller]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn jacobian_dual(
+        &mut self,
+        s: &Space<'_>,
+        (x, dx): (&Vector<R>, &Vector<R>),
+        dz: Option<&Vector<R>>,
+        (j, jd): (&mut CsrMat<R>, &mut CsrMat<R>),
+        ghost_cols: &[LocalIndex],
+        (ta, coef): (&TimeArgs<'_, R>, [f64; 2]),
+        dp: &[f64],
+    ) -> Result<()> {
+        ensure!(
+            size_of::<R>() == 8,
+            Unsupported,
+            "second-order passes on the GPU take f64"
+        );
+        self.set_ghost_cols(ghost_cols)?;
+        let cuda = self.cuda.clone();
+        let (xp, xg) = self.paired(s, x, Some(dx))?;
+        let mut args = vec![KernelArg::U64(xp.ptr()), KernelArg::U64(xg.ptr())];
+        let zp = match ta.z {
+            Some(z) => Some(self.paired(s, z, dz)?),
+            None => None,
+        };
+        match &zp {
+            Some((a, b)) => args.extend([a.ptr(), b.ptr()].map(KernelArg::U64)),
+            None => args.extend([0, 0].map(KernelArg::U64)),
+        }
+        let Some((params, np)) = &self.params else {
+            bail!(ArgWrong, "the time is not set");
+        };
+        // The parameters, then their tangents.
+        let mut pd = vec![0.0; 2 * np];
+        if *np > 0 {
+            params.copy_to_host(&mut pd[..*np])?;
+            pd[*np..].copy_from_slice(dp);
+        }
+        let pd = DeviceArray::from_host(&cuda, &pd)?;
+        args.extend([
+            KernelArg::F64(ta.t),
+            KernelArg::U64(ta.sel as u64),
+            KernelArg::F64(ta.c0),
+            KernelArg::F64(ta.ra),
+            KernelArg::F64(ta.rb),
+            KernelArg::F64(ta.cbt),
+            KernelArg::U64(pd.ptr()),
+            KernelArg::U64(*np as u64),
+        ]);
+        let plan = self.jacobian_plan(2 * size_of::<R>(), true)?;
+        let coef = [KernelArg::F64(coef[0]), KernelArg::F64(coef[1])];
+        // Pairs of values and derivatives, then split into the two matrices.
+        j.with_device_values_mut(|diag, offd| {
+            jd.with_device_values_mut(|dd, od| {
+                let tmp = [
+                    DeviceArray::<R>::zeros(&cuda, 2 * diag.nnz.max(1))?,
+                    DeviceArray::<R>::zeros(&cuda, 2 * offd.nnz.max(1))?,
+                ];
+                let blocks =
+                    [(diag, &tmp[0]), (offd, &tmp[1])].map(|(b, t)| [b.rowptr, b.cols, t.ptr()]);
+                // SAFETY: as in jacobian, on pairs.
+                unsafe { self.jacobian_launch(&plan, "_dual", true, &args, blocks, &coef)? };
+                for ((b, d), t) in [(diag, dd), (offd, od)].into_iter().zip(&tmp) {
+                    // SAFETY: the pairs hold twice the block's entries.
+                    unsafe {
+                        oxpetsc_dm::unpair_device::<R>(&cuda, b.nnz, t.ptr(), [b.values, d.values])?
+                    };
+                }
+                Ok(())
+            })
+        })?;
+        drop((xp, xg, zp, pd));
+        Ok(())
+    }
+
+    /// For each parameter `k`, calls `each(k, g, gd)` with the derivative `g` of the time
+    /// residual with respect to `p_k` at `x` with rates from `ta`, and `gd` its derivative along
+    /// `dx`, the tangents `dz` of the rates' input, and the parameters' tangents `dp`: owned
+    /// entries on this process. Collective. The vectors are in `f64`.
+    #[track_caller]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn param_second(
+        &mut self,
+        s: &Space<'_>,
+        (x, dx): (&Vector<R>, &Vector<R>),
+        dz: Option<&Vector<R>>,
+        ta: &TimeArgs<'_, R>,
+        dp: &[f64],
+        mut each: impl FnMut(usize, &Vector<R>, &Vector<R>) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            size_of::<R>() == 8,
+            Unsupported,
+            "second-order passes on the GPU take f64"
+        );
+        let cuda = self.cuda.clone();
+        let n = x.layout().local_size();
+        let (xp, xg) = self.paired(s, x, Some(dx))?;
+        let zp = match ta.z {
+            Some(z) => Some(self.paired(s, z, dz)?),
+            None => None,
+        };
+        let ng = self.ghosts[0].len();
+        // Nested pairs ((v, dv), (0, 0)) of the owned values and ghosts.
+        let lift = |p: &DeviceArray<R>, m: usize| -> Result<DeviceArray<R>> {
+            let out = DeviceArray::<R>::zeros(&cuda, 4 * m.max(1))?;
+            // SAFETY: the pairs hold 2 m values, the output 4 m.
+            unsafe { oxpetsc_dm::lift_device::<R>(&cuda, m, p.ptr(), out.ptr())? };
+            Ok(out)
+        };
+        let (xq, xgq) = (lift(&xp, n)?, lift(&xg, ng)?);
+        let zq = match &zp {
+            Some((a, b)) => Some((lift(a, n)?, lift(b, ng)?)),
+            None => None,
+        };
+        let np = self.params.as_ref().map_or(0, |p| p.1);
+        let Some((params, _)) = &self.params else {
+            bail!(ArgWrong, "the time is not set");
+        };
+        let mut pd = vec![0.0; 2 * np + 1];
+        if np > 0 {
+            params.copy_to_host(&mut pd[..np])?;
+            pd[np..2 * np].copy_from_slice(dp);
+        }
+        let (nn, nc, d) = (self.nodes, self.components, self.dim);
+        let (mut g, mut gd) = (x.duplicate(), x.duplicate());
+        let f = DeviceArray::<R>::zeros(&cuda, 4 * n.max(1))?;
+        for k in 0..np {
+            pd[2 * np] = k as f64;
+            let pk = DeviceArray::from_host(&cuda, &pd)?;
+            zero_device::<R>(&cuda, 4 * n, f.ptr())?;
+            let mut args = vec![KernelArg::U64(xq.ptr()), KernelArg::U64(xgq.ptr())];
+            match &zq {
+                Some((a, b)) => args.extend([a.ptr(), b.ptr()].map(KernelArg::U64)),
+                None => args.extend([0, 0].map(KernelArg::U64)),
+            }
+            args.push(KernelArg::U64(f.ptr()));
+            args.extend([
+                KernelArg::F64(ta.t),
+                KernelArg::U64(ta.sel as u64),
+                KernelArg::F64(ta.c0),
+                KernelArg::F64(ta.ra),
+                KernelArg::F64(ta.rb),
+                KernelArg::F64(ta.cbt),
+                KernelArg::U64(pk.ptr()),
+                KernelArg::U64(np as u64),
+            ]);
+            // SAFETY: the loop reads the tables, x and z with their ghosts as nested pairs, and
+            // adds to the owned rows of f; cells of a color share no node.
+            unsafe {
+                self.per_color(
+                    "tresidual",
+                    "_dual2",
+                    |w| residual_shared(w, nn, nc, d, 4 * size_of::<R>(), true),
+                    false,
+                    usize::MAX,
+                    &args,
+                    &[],
+                )?;
+            }
+            let (Some(pg), Some(pgd)) = (g.device_ptr_mut(), gd.device_ptr_mut()) else {
+                bail!(Unsupported, "the vector is not in CUDA memory");
+            };
+            // SAFETY: f holds 4 n values; g and gd n.
+            unsafe { oxpetsc_dm::tail_device::<R>(&cuda, n, f.ptr(), [pg, pgd])? };
+            each(k, &g, &gd)?;
+        }
+        drop((xp, xg, zp, xq, xgq, zq));
+        Ok(())
+    }
+
+    /// Makes this the device of a cost `cost`: its loops take no rates, and `cost` is uploaded.
+    #[track_caller]
+    pub(crate) fn set_cost<I>(&mut self, cost: &I) -> Result<()> {
+        self.rate = false;
+        self.model = DeviceArray::from_bytes_of(&self.cuda, cost)?;
+        Ok(())
+    }
+
+    /// Whether the cost sums can run here: the space has no embedding.
+    pub(crate) fn sums_ok(&self) -> bool {
+        self.host_space.low == 0
+    }
+
+    /// `(g, gd)`: the cost's gradient at `x` (selector `ta.sel`) and its derivative along `dx` and
+    /// the parameters' tangents `dp`. Collective; `f64`.
+    #[track_caller]
+    pub(crate) fn residual_dual(
+        &mut self,
+        s: &Space<'_>,
+        (x, dx): (&Vector<R>, &Vector<R>),
+        (g, gd): (&mut Vector<R>, &mut Vector<R>),
+        ta: &TimeArgs<'_, R>,
+        dp: &[f64],
+    ) -> Result<()> {
+        ensure!(
+            size_of::<R>() == 8,
+            Unsupported,
+            "cost passes on the GPU take f64"
+        );
+        let cuda = self.cuda.clone();
+        let n = x.layout().local_size();
+        let (xp, xg) = self.paired(s, x, Some(dx))?;
+        let Some((params, np)) = &self.params else {
+            bail!(ArgWrong, "the time is not set");
+        };
+        let mut pd = vec![0.0; 2 * np.max(&1)];
+        if *np > 0 {
+            params.copy_to_host(&mut pd[..*np])?;
+            pd[*np..2 * np].copy_from_slice(dp);
+        }
+        let np = *np;
+        let pd = DeviceArray::from_host(&cuda, &pd)?;
+        let f = DeviceArray::<R>::zeros(&cuda, 2 * n.max(1))?;
+        let mut args = vec![
+            KernelArg::U64(xp.ptr()),
+            KernelArg::U64(xg.ptr()),
+            KernelArg::U64(0),
+            KernelArg::U64(0),
+            KernelArg::U64(f.ptr()),
+        ];
+        args.extend([
+            KernelArg::F64(ta.t),
+            KernelArg::U64(ta.sel as u64),
+            KernelArg::F64(0.0),
+            KernelArg::F64(0.0),
+            KernelArg::F64(0.0),
+            KernelArg::F64(0.0),
+            KernelArg::U64(pd.ptr()),
+            KernelArg::U64(np as u64),
+        ]);
+        let (nn, nc, d) = (self.nodes, self.components, self.dim);
+        // SAFETY: the loop reads the tables and x as pairs, and adds to the owned rows of f.
+        unsafe {
+            self.per_color(
+                "tresidual",
+                "_dual",
+                |w| residual_shared(w, nn, nc, d, 2 * size_of::<R>(), false),
+                false,
+                usize::MAX,
+                &args,
+                &[],
+            )?;
+        }
+        let (Some(pg), Some(pgd)) = (g.device_ptr_mut(), gd.device_ptr_mut()) else {
+            bail!(Unsupported, "the vector is not in CUDA memory");
+        };
+        // SAFETY: f holds n pairs; g and gd n values.
+        unsafe { oxpetsc_dm::unpair_device::<R>(&cuda, n, f.ptr(), [pg, pgd])? };
+        drop((xp, xg, pd));
+        Ok(())
+    }
+
+    /// The owned cells' contributions to the `costs` sums of the cost at `x`, `mode` values per
+    /// sum (1 values; 2 pairs; 4 nested pairs), by the kernel with suffix `sfx`, whose
+    /// parameters are `pk`: the sums of this process.
+    #[track_caller]
+    #[allow(clippy::too_many_arguments)]
+    fn cost_sums_launch(
+        &self,
+        sfx: &str,
+        xs: [u64; 2],
+        (t, terminal): (f64, bool),
+        pk: (&DeviceArray<f64>, usize),
+        ncells: usize,
+        mode: usize,
+        costs: usize,
+    ) -> Result<Vec<f64>> {
+        let out = DeviceArray::<R>::zeros(&self.cuda, 8 * mode)?;
+        let name = format!("{}_csum{}{sfx}", self.name, self.bound);
+        let args = [
+            KernelArg::U64(self.model.ptr()),
+            KernelArg::U64(self.space.ptr()),
+            KernelArg::U64(xs[0]),
+            KernelArg::U64(xs[1]),
+            KernelArg::U64(out.ptr()),
+            KernelArg::F64(t),
+            KernelArg::U64(terminal as u64),
+            KernelArg::U64(pk.0.ptr()),
+            KernelArg::U64(pk.1 as u64),
+            KernelArg::U64(ncells as u64),
+        ];
+        let blocks = ncells.div_ceil(64).clamp(1, 4096) as u32;
+        // SAFETY: the kernel reads the tables, x and its ghosts, and adds to out's sums.
+        unsafe {
+            self.kernels
+                .launch_shared(&self.cuda, &name, (blocks, 64, 0), &args)?
+        };
+        let mut h = vec![R::ZERO; 8 * mode];
+        out.copy_to_host(&mut h)?;
+        Ok(h[..costs * mode].iter().map(|v| v.to_f64()).collect())
+    }
+
+    /// The sums of the cost's `costs` terms over the owned cells at `x`. Collective. `f64`.
+    #[track_caller]
+    pub(crate) fn cost_sums(
+        &mut self,
+        s: &Space<'_>,
+        x: &Vector<R>,
+        tt: (f64, bool),
+        costs: usize,
+    ) -> Result<Vec<f64>> {
+        ensure!(
+            size_of::<R>() == 8,
+            Unsupported,
+            "cost passes on the GPU take f64"
+        );
+        let xs = self.ghosted(s, x, 0)?;
+        let Some((params, np)) = &self.params else {
+            bail!(ArgWrong, "the time is not set");
+        };
+        let nown = s.mesh().num_owned_cells();
+        self.cost_sums_launch("", xs, tt, (params, *np), nown, 1, costs)
+    }
+
+    /// The derivatives of the sums with respect to each parameter, at `x`: `[c * np + k]`.
+    #[track_caller]
+    pub(crate) fn cost_sums_param(
+        &mut self,
+        s: &Space<'_>,
+        x: &Vector<R>,
+        tt: (f64, bool),
+        costs: usize,
+    ) -> Result<Vec<f64>> {
+        ensure!(
+            size_of::<R>() == 8,
+            Unsupported,
+            "cost passes on the GPU take f64"
+        );
+        let (xp, xg) = self.paired(s, x, None)?;
+        let Some((params, np)) = &self.params else {
+            bail!(ArgWrong, "the time is not set");
+        };
+        let np = *np;
+        let mut pd = vec![0.0; 2 * np + 1];
+        params.copy_to_host(&mut pd[..np])?;
+        let nown = s.mesh().num_owned_cells();
+        let mut sums = vec![0.0; costs * np];
+        for k in 0..np {
+            pd[2 * np] = k as f64;
+            let pk = DeviceArray::from_host(&self.cuda, &pd)?;
+            let h = self.cost_sums_launch(
+                "_dual",
+                [xp.ptr(), xg.ptr()],
+                tt,
+                (&pk, np),
+                nown,
+                2,
+                costs,
+            )?;
+            for c in 0..costs {
+                sums[c * np + k] = h[2 * c + 1];
+            }
+        }
+        Ok(sums)
+    }
+
+    /// The derivatives along `dx` and `dp` of the sums' derivatives with respect to each
+    /// parameter: `[(c * np + k) * 2]` the derivative and its tangent.
+    #[track_caller]
+    pub(crate) fn cost_sums_param_dual(
+        &mut self,
+        s: &Space<'_>,
+        (x, dx): (&Vector<R>, &Vector<R>),
+        dp: &[f64],
+        tt: (f64, bool),
+        costs: usize,
+    ) -> Result<Vec<f64>> {
+        ensure!(
+            size_of::<R>() == 8,
+            Unsupported,
+            "cost passes on the GPU take f64"
+        );
+        let cuda = self.cuda.clone();
+        let (n, ng) = (x.layout().local_size(), 0);
+        let (xp, xg) = self.paired(s, x, Some(dx))?;
+        let ng = ng.max(self.ghosts[0].len());
+        let lift = |p: &DeviceArray<R>, m: usize| -> Result<DeviceArray<R>> {
+            let out = DeviceArray::<R>::zeros(&cuda, 4 * m.max(1))?;
+            // SAFETY: the pairs hold 2 m values, the output 4 m.
+            unsafe { oxpetsc_dm::lift_device::<R>(&cuda, m, p.ptr(), out.ptr())? };
+            Ok(out)
+        };
+        let (xq, xgq) = (lift(&xp, n)?, lift(&xg, ng)?);
+        let Some((params, np)) = &self.params else {
+            bail!(ArgWrong, "the time is not set");
+        };
+        let np = *np;
+        let mut pd = vec![0.0; 2 * np + 1];
+        if np > 0 {
+            params.copy_to_host(&mut pd[..np])?;
+            pd[np..2 * np].copy_from_slice(dp);
+        }
+        let nown = s.mesh().num_owned_cells();
+        let mut sums = vec![0.0; costs * np * 2];
+        for k in 0..np {
+            pd[2 * np] = k as f64;
+            let pk = DeviceArray::from_host(&cuda, &pd)?;
+            let h = self.cost_sums_launch(
+                "_dual2",
+                [xq.ptr(), xgq.ptr()],
+                tt,
+                (&pk, np),
+                nown,
+                4,
+                costs,
+            )?;
+            for c in 0..costs {
+                sums[(c * np + k) * 2] = h[4 * c + 2];
+                sums[(c * np + k) * 2 + 1] = h[4 * c + 3];
+            }
+        }
+        drop((xp, xg, xq, xgq));
+        Ok(sums)
+    }
+
+    /// The device address of the pairs `(x, dx)` of owned values, and of their ghosts; `dx`
+    /// zero if `None`.
+    #[track_caller]
+    fn paired(
+        &mut self,
+        s: &Space<'_>,
+        x: &Vector<R>,
+        dx: Option<&Vector<R>>,
+    ) -> Result<(DeviceArray<R>, DeviceArray<R>)> {
+        let n = x.layout().local_size();
+        let [px, gx] = self.ghosted(s, x, 0)?;
+        let d = match dx {
+            Some(dx) => Some(self.ghosted(s, dx, 1)?),
+            None => None,
+        };
+        let ng = self.ghosts[0].len();
+        let zeros = DeviceArray::<R>::zeros(&self.cuda, n.max(ng).max(1))?;
+        let [pd, gd] = d.unwrap_or([zeros.ptr(); 2]);
+        let own = DeviceArray::<R>::zeros(&self.cuda, 2 * n.max(1))?;
+        let ghost = DeviceArray::<R>::zeros(&self.cuda, 2 * ng.max(1))?;
+        // SAFETY: the vectors hold n owned values and ng ghosts; the pairs twice that.
+        unsafe {
+            oxpetsc_dm::pair_device::<R>(&self.cuda, n, [px, pd], own.ptr())?;
+            if ng > 0 {
+                oxpetsc_dm::pair_device::<R>(&self.cuda, ng, [gx, gd], ghost.ptr())?;
+            }
+        }
+        Ok((own, ghost))
+    }
+
+    /// Uploads the off-diagonal columns of the Jacobian's pattern on first use.
+    #[track_caller]
+    fn set_ghost_cols(&mut self, ghost_cols: &[LocalIndex]) -> Result<()> {
         if self.ghost_cols.is_none() {
             let g = if ghost_cols.is_empty() {
                 None
@@ -578,31 +1066,33 @@ impl<R: RealScalar> DeviceFe<R> {
             self.space = DeviceArray::from_bytes_of(&self.cuda, &self.host_space)?;
             self.ghost_cols = Some(g.unwrap_or(DeviceArray::zeros(&self.cuda, 1)?));
         }
-        let [px, pg] = self.ghosted(s, x, 0)?;
-        let (z, targs) = self.time_args(s, time.map(|t| t.0))?;
-        let mut args = vec![KernelArg::U64(px), KernelArg::U64(pg)];
-        args.extend(z);
-        args.extend(targs);
-        let (nn, nc, d, t) = (self.nodes, self.components, self.dim, time.is_some());
+        Ok(())
+    }
+
+    /// How the Jacobian loop runs for values of `elem` bytes: the points a pass takes, whether
+    /// the rows of the cell matrix go to global memory, and the most groups.
+    #[track_caller]
+    fn jacobian_plan(&mut self, elem: usize, t: bool) -> Result<JacobianPlan> {
+        let (nn, nc, d) = (self.nodes, self.components, self.dim);
         // The most points a pass within 48 KB a warp of one group (fewer in narrower groups);
         // the rows of the cell matrix go to global memory if they do not fit in the device's
         // shared memory.
-        let fits = |k, g| jacobian_shared(size_of::<R>(), 32, nn, nc, d, k, t, g) <= 48 * 1024;
-        let global =
-            jacobian_shared(size_of::<R>(), 32, nn, nc, d, 1, t, false) > self.cuda.max_shared()?;
+        let fits = |k, g| jacobian_shared(elem, 32, nn, nc, d, k, t, g) <= 48 * 1024;
+        let global = jacobian_shared(elem, 32, nn, nc, d, 1, t, false) > self.cuda.max_shared()?;
         let chunk = [32, 16, 8, 4, 2, 1]
             .into_iter()
             .find(|&k| fits(k, global))
             .unwrap_or(1);
-        let shared = jacobian_shared(size_of::<R>(), 32, nn, nc, d, chunk, t, global);
+        let shared = jacobian_shared(elem, 32, nn, nc, d, chunk, t, global);
         ensure!(
             shared <= self.cuda.max_shared()?,
             Unsupported,
             "the GPU Jacobian needs {shared} bytes of shared memory a warp, more than the device has"
         );
         let max_groups = if global {
-            if self.rows.is_none() {
-                let a = DeviceArray::zeros(&self.cuda, GLOBAL_GROUPS * jacobian_rows(32, nn, nc))?;
+            let need = GLOBAL_GROUPS * jacobian_rows(32, nn, nc) * (elem / size_of::<R>());
+            if self.rows.as_ref().is_none_or(|r| r.len() < need) {
+                let a = DeviceArray::zeros(&self.cuda, need)?;
                 self.host_space.rows = Raw::new(a.ptr(), a.len() as u64);
                 self.space = DeviceArray::from_bytes_of(&self.cuda, &self.host_space)?;
                 self.rows = Some(a);
@@ -611,39 +1101,54 @@ impl<R: RealScalar> DeviceFe<R> {
         } else {
             usize::MAX
         };
-        let coef = match time {
-            Some((_, [au, at])) => vec![KernelArg::F64(au), KernelArg::F64(at)],
-            None => vec![KernelArg::U64(pre as u64)],
-        };
-        j.with_device_values_mut(|diag, offd| {
-            for b in [diag, offd] {
-                zero_device::<R>(&self.cuda, b.nnz, b.values)?;
-            }
-            let mut tail = [
-                diag.rowptr,
-                diag.cols,
-                diag.values,
-                offd.rowptr,
-                offd.cols,
-                offd.values,
-            ]
+        Ok(JacobianPlan {
+            elem,
+            chunk,
+            global,
+            max_groups,
+        })
+    }
+
+    /// Runs the Jacobian loop on the blocks `[rowptr, cols, values]` (diagonal, then
+    /// off-diagonal) with `args` after the space and `coef` before the chunk.
+    ///
+    /// # Safety
+    ///
+    /// As the loop.
+    #[track_caller]
+    unsafe fn jacobian_launch(
+        &self,
+        plan: &JacobianPlan,
+        suffix: &str,
+        t: bool,
+        args: &[KernelArg],
+        [d, o]: [[u64; 3]; 2],
+        coef: &[KernelArg],
+    ) -> Result<()> {
+        let (nn, nc, dim) = (self.nodes, self.components, self.dim);
+        let JacobianPlan {
+            elem,
+            chunk,
+            global,
+            max_groups,
+        } = *plan;
+        let mut tail = [d[0], d[1], d[2], o[0], o[1], o[2]]
             .map(KernelArg::U64)
             .to_vec();
-            tail.extend_from_slice(&coef);
-            tail.push(KernelArg::U64(chunk as u64));
-            // SAFETY: the loop reads the tables and x, and adds to the entries of the rows of
-            // its cell, which no other warp of the color has.
-            unsafe {
-                self.per_color(
-                    if t { "tjacobian" } else { "jacobian" },
-                    |w| jacobian_shared(size_of::<R>(), w, nn, nc, d, chunk.min(w), t, global),
-                    global,
-                    max_groups,
-                    &args,
-                    &tail,
-                )
-            }
-        })
+        tail.extend_from_slice(coef);
+        tail.push(KernelArg::U64(chunk as u64));
+        // SAFETY: by the caller's contract.
+        unsafe {
+            self.per_color(
+                if t { "tjacobian" } else { "jacobian" },
+                suffix,
+                |w| jacobian_shared(elem, w, nn, nc, dim, chunk.min(w), t, global),
+                global,
+                max_groups,
+                args,
+                &tail,
+            )
+        }
     }
 
     /// Sets the Dirichlet values `bc` and their time derivatives `bct` for time `t`, unless they

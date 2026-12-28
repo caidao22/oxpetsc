@@ -2,13 +2,67 @@
 //! the heat equation of ex45 on a mesh, with implicit and explicit steps and checkpoints.
 
 use oxpetsc::{
-    Comm, Device, Env, FeOde, MemSpace, Mesh, Options, Result, SpaceBuilder, Ts, Vector,
+    Comm, Device, Env, FeOde, HessianProduct, MemSpace, Mesh, Options, Result, SpaceBuilder, Ts,
+    Vector,
 };
 
 #[path = "../../../oxpetsc/examples/ex45/heat.rs"]
 #[allow(dead_code)]
 mod heat;
 use heat::{Heat, Solution};
+
+#[path = "../kernels/fe_bruss.rs"]
+#[allow(dead_code)]
+mod fe_bruss;
+use fe_bruss::{FeBruss, FeObjective};
+
+/// Everything the second-order run returns.
+type Second = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+
+/// The Brusselator with parameters and a cost: the gradient, the tangent, and the Hessian product.
+fn run_second(comm: &Comm, options: &Options, mesh_file: &str, on: MemSpace) -> Result<Second> {
+    let mesh = Mesh::read_gmsh(comm, mesh_file)?.distribute()?;
+    let space = SpaceBuilder::new(&mesh)
+        .components(2)
+        .dirichlet_boundary()
+        .build()?;
+    let p = [1.0, 3.0];
+    let mut ode: FeOde<f64, _, 2, 2> = FeOde::new(&space, &FeBruss, &p)?;
+    let mut ts = Ts::<f64>::new(comm);
+    ts.set_from_options(options)?;
+    let mut u = space.global_vector::<f64>();
+    space.interpolate(|x: &[f64]| vec![1.0 + 0.5 * x[0], 3.0 + 0.2 * x[1]], &mut u)?;
+    assert_eq!(u.layout().space(), on);
+    let mut du = space.global_vector::<f64>();
+    for (k, v) in du.host_view_mut().iter_mut().enumerate() {
+        *v = 0.1 * (0.37 * k as f64).cos();
+    }
+    let mut rec = ts.solve_recorded(&mut ode, &mut u)?;
+    let mut lambda = [space.global_vector::<f64>()];
+    let mut mu = vec![vec![0.0; 2]];
+    let mut q = [0.0];
+    rec.adjoint_with_cost(&FeObjective, &mut lambda, &mut mu, &mut q)?;
+    let mut dt: Vector<f64> = space.global_vector();
+    rec.tangent(&du, &[0.3, -0.2], &mut dt)?;
+    let (mut hu, mut hp) = ([space.global_vector::<f64>()], vec![vec![0.0; 2]]);
+    let mut l2 = [space.global_vector::<f64>()];
+    let (mut m2, mut q2) = (vec![vec![0.0; 2]], [0.0]);
+    let hv = HessianProduct {
+        du0: &du,
+        dp: &[0.3, -0.2],
+        hu: &mut hu,
+        hp: &mut hp,
+    };
+    rec.hessian_product_with_cost(&FeObjective, &mut l2, &mut m2, &mut q2, hv)?;
+    Ok((
+        lambda[0].host_view().to_vec(),
+        mu.remove(0),
+        dt.host_view().to_vec(),
+        hu[0].host_view().to_vec(),
+        hp.remove(0),
+        u.host_view().to_vec(),
+    ))
+}
 
 fn run(
     comm: &Comm,
@@ -67,6 +121,7 @@ fn close(what: &str, a: &[f64], b: &[f64]) {
 fn main() -> Result<()> {
     let env = Env::init()?;
     oxpetsc::load_device_kernels(oxpetsc::device_kernels!(heat));
+    oxpetsc::load_device_kernels(oxpetsc::device_kernels!(fe_bruss));
     let world = env.world();
     let gpu = world.with_device(Device::on(world, MemSpace::Cuda)?);
     let mesh = concat!(
@@ -90,6 +145,25 @@ fn main() -> Result<()> {
         close(&format!("{opts} u"), &dev.0, &host.0);
         close(&format!("{opts} lambda"), &dev.1, &host.1);
         close(&format!("{opts} tangent"), &dev.2, &host.2);
+        checked += 1;
+    }
+    for opts in [
+        "-ts_type beuler",
+        "-ts_type cn",
+        "-ts_type rk -ts_rk_type 4",
+    ] {
+        let options = Options::new();
+        options.parse_str(&format!(
+            "-ts_time_step 0.02 -ts_max_time 0.1 -snes_rtol 1e-13 -snes_atol 1e-14 \
+             -ksp_rtol 1e-14 -ksp_type cg -pc_type jacobi {opts}"
+        ));
+        let host = run_second(world, &options, mesh, MemSpace::Host)?;
+        let dev = run_second(&gpu, &options, mesh, MemSpace::Cuda)?;
+        close(&format!("{opts} cost lambda"), &dev.0, &host.0);
+        close(&format!("{opts} cost mu"), &dev.1, &host.1);
+        close(&format!("{opts} cost tangent"), &dev.2, &host.2);
+        close(&format!("{opts} hessian hu"), &dev.3, &host.3);
+        close(&format!("{opts} hessian hp"), &dev.4, &host.4);
         checked += 1;
     }
     if world.rank() == 0 {

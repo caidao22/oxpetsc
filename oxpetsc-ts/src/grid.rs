@@ -8,7 +8,7 @@ use oxpetsc_core::{
 };
 use oxpetsc_dm::DeviceFun;
 use oxpetsc_dm::{AdJacobian, AdProduct, Da, Patch, PointFunction, Region};
-use oxpetsc_kernel::{OdeArgs, OdeFn, OdeKind};
+use oxpetsc_kernel::{CostArgs, CostFn, MAX_DEVICE_COSTS, OdeArgs, OdeFn, OdeKind};
 use oxpetsc_mat::{CsrMat, Transposer};
 use oxpetsc_snes::{NonlinearProblem, Snes, SnesInfo};
 use oxpetsc_vec::{Layout, Vector};
@@ -42,21 +42,39 @@ fn is_device<T: RealScalar>(x: &Vector<T>) -> bool {
 /// The bytes of `OdeFn<M, T>` as 8-byte words: the model, then the arguments, as the kernels
 /// of `export_ode_model!` lay out their function (the model inline, not by reference).
 fn function_words<M, T: RealScalar>(model: &M, args: OdeArgs<T>) -> Vec<u64> {
-    let size = std::mem::size_of::<OdeFn<M, T>>();
-    let at = std::mem::offset_of!(OdeFn<M, T>, args);
+    words_of(
+        model,
+        &args,
+        std::mem::size_of::<OdeFn<M, T>>(),
+        std::mem::offset_of!(OdeFn<M, T>, args),
+    )
+}
+
+/// The bytes of a [`CostFn`] with `cost` and `args`, as 8-byte words.
+fn cost_words<C>(cost: &C, args: CostArgs) -> Vec<u64> {
+    words_of(
+        cost,
+        &args,
+        std::mem::size_of::<CostFn<C>>(),
+        std::mem::offset_of!(CostFn<C>, args),
+    )
+}
+
+/// A `repr(C)` pair of `size` bytes with `first` at its start and `second` at `at`, as words.
+fn words_of<A, B>(first: &A, second: &B, size: usize, at: usize) -> Vec<u64> {
     let mut bytes = vec![0u8; size.div_ceil(8) * 8];
-    // SAFETY: `model` and `args` are plain data of the sizes copied, and both ranges lie in
-    // `bytes` by the layout of the `repr(C)` `OdeFn`.
+    // SAFETY: both are plain data of the sizes copied, and both ranges lie in `bytes` by the
+    // layout of the `repr(C)` pair.
     unsafe {
         std::ptr::copy_nonoverlapping(
-            std::ptr::from_ref(model).cast::<u8>(),
+            std::ptr::from_ref(first).cast::<u8>(),
             bytes.as_mut_ptr(),
-            std::mem::size_of::<M>(),
+            std::mem::size_of::<A>(),
         );
         std::ptr::copy_nonoverlapping(
-            std::ptr::from_ref(&args).cast::<u8>(),
+            std::ptr::from_ref(second).cast::<u8>(),
             bytes.as_mut_ptr().add(at),
-            std::mem::size_of::<OdeArgs<T>>(),
+            std::mem::size_of::<B>(),
         );
     }
     bytes
@@ -237,6 +255,10 @@ pub struct GridOde<'a, T: RealScalar, M, const D: usize> {
     work: Option<Vector<T>>,
     // The model's function in CUDA memory, made at the first evaluation on the device.
     device: Option<DeviceFun<T>>,
+    // The registered costs' functions by type name, `None` where the cost has no GPU code.
+    cost_funs: Vec<(&'static str, Option<DeviceFun<T>>)>,
+    // Vectors that are one at component `k` of each point and zero elsewhere, for sums.
+    masks: Vec<Vector<T>>,
 }
 
 impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M, D> {
@@ -267,6 +289,8 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
             evaluations: 0,
             work: None,
             device: None,
+            cost_funs: Vec::new(),
+            masks: Vec::new(),
         })
     }
 
@@ -401,6 +425,17 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         if self.params.is_empty() {
             return Ok(());
         }
+        if is_device(x) || matches!(kind, Kind::StageDev(..)) {
+            // dF/dp_k is the product with the tangent e_k of the parameters and none of the state.
+            let (zero, mut out) = (x.duplicate(), x.duplicate());
+            for k in 0..self.params.len() {
+                let mut dp = vec![0.0; self.params.len()];
+                dp[k] = 1.0;
+                self.tangent_kind(t, kind, Tangent { dp: &dp, dz: None }, x, &zero, &mut out)?;
+                mu[k] += alpha * w.dot(&out)?.to_f64();
+            }
+            return Ok(());
+        }
         self.da.global_to_local(x, &mut self.local)?;
         let local: Vec<Dual<T, 1>> = self.local.iter().map(|&v| Dual::constant(v)).collect();
         let w = w.host_view();
@@ -428,6 +463,63 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         Ok(())
     }
 
+    /// The device function of `cost` set to the integrands `c0..c0 + D` with the parameter
+    /// tangents `dp`, as an index into `cost_funs`; `None` if the cost has no GPU code or has
+    /// more costs than a kernel holds.
+    fn cost_fun<I: Cost<D>>(
+        &mut self,
+        cost: &I,
+        t: f64,
+        c0: usize,
+        dp: Option<&[f64]>,
+    ) -> Result<Option<usize>> {
+        if cost.costs() > MAX_DEVICE_COSTS {
+            return Ok(None);
+        }
+        let name = std::any::type_name::<I>();
+        let nparams = self.params.len() as u64;
+        let args = |params: u64, dp: u64| CostArgs {
+            t,
+            params: params as *const f64,
+            dp: dp as *const f64,
+            nparams,
+            c0: c0 as u64,
+        };
+        let at = match self.cost_funs.iter().position(|(n, _)| *n == name) {
+            Some(at) => at,
+            None => {
+                let words = cost_words(cost, args(0, 0));
+                let f = DeviceFun::new_cost::<I, D>(self.da, &words, self.params)?;
+                self.cost_funs.push((name, f));
+                self.cost_funs.len() - 1
+            }
+        };
+        let Some(dev) = self.cost_funs[at].1.as_mut() else {
+            return Ok(None);
+        };
+        let dp = match dp {
+            Some(dp) => dev.dp_ptr(dp)?,
+            None => 0,
+        };
+        dev.set_function(&cost_words(cost, args(dev.params_ptr(), dp)))?;
+        Ok(Some(at))
+    }
+
+    /// The vectors that select component `k` of each point, made at first use and taken out
+    /// of the work space; put them back in `self.masks`.
+    fn take_masks(&mut self, x: &Vector<T>) -> Vec<Vector<T>> {
+        let mut masks = std::mem::take(&mut self.masks);
+        while masks.len() < D {
+            let k = masks.len();
+            let mut m = x.duplicate();
+            for (i, v) in m.host_view_mut().iter_mut().enumerate() {
+                *v = if i % D == k { T::one() } else { T::zero() };
+            }
+            masks.push(m);
+        }
+        masks
+    }
+
     /// `out[c] += w * sum over points of r_c(t, x)`. Collective.
     fn integral_add<I: Cost<D>>(
         &mut self,
@@ -437,8 +529,25 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         w: f64,
         out: &mut [f64],
     ) -> Result<()> {
+        let nc = cost.costs();
+        if is_device(x) && self.cost_fun(cost, t, 0, None)?.is_some() {
+            let masks = self.take_masks(x);
+            let mut y = x.duplicate();
+            for c0 in (0..nc).step_by(D) {
+                let at = self.cost_fun(cost, t, c0, None)?.expect("set above");
+                let dev = self.cost_funs[at].1.as_mut().expect("set above");
+                dev.residual(self.da, x, &mut y)?;
+                for (k, m) in masks.iter().enumerate().take(nc - c0) {
+                    if let Some(o) = out.get_mut(c0 + k) {
+                        *o += w * y.dot(m)?.to_f64();
+                    }
+                }
+            }
+            self.masks = masks;
+            return Ok(());
+        }
         self.da.global_to_local(x, &mut self.local)?;
-        let mut sums = vec![T::zero(); cost.costs()];
+        let mut sums = vec![T::zero(); nc];
         let p = Params::new(self.params);
         self.da.visit_points(&self.local, |_, x: &Patch<T, D>| {
             with_buffer(sums.len(), |r| {
@@ -467,16 +576,23 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         x: &Vector<T>,
         grads: &mut [Vector<T>],
     ) -> Result<()> {
+        let on_device = is_device(x) && self.cost_fun(cost, t, 0, None)?.is_some();
         let mut ones = x.duplicate();
         for c0 in (0..grads.len()).step_by(D) {
-            let f = IntegrandFn {
-                cost,
-                t,
-                params: self.params,
-                dp: None,
-                c0,
-            };
-            self.ad.compute(&f, x, &mut self.jac)?;
+            if on_device {
+                let at = self.cost_fun(cost, t, c0, None)?.expect("set above");
+                let dev = self.cost_funs[at].1.as_mut().expect("set above");
+                dev.jacobian::<D>(&self.ad, x, &mut self.jac)?;
+            } else {
+                let f = IntegrandFn {
+                    cost,
+                    t,
+                    params: self.params,
+                    dp: None,
+                    c0,
+                };
+                self.ad.compute(&f, x, &mut self.jac)?;
+            }
             if self.transposer.is_none() {
                 self.transposer = Some(Transposer::new(&self.jac)?);
             }
@@ -507,6 +623,27 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
     ) -> Result<()> {
         let (np, nc) = (self.params.len(), cost.costs());
         if np == 0 || mu.is_empty() {
+            return Ok(());
+        }
+        if is_device(x) && self.cost_fun(cost, t, 0, None)?.is_some() {
+            // d/dp_k is the product with the tangent e_k of the parameters and none of the state.
+            let masks = self.take_masks(x);
+            let (zero, mut y) = (x.duplicate(), x.duplicate());
+            for k in 0..np {
+                let mut dp = vec![0.0; np];
+                dp[k] = 1.0;
+                for c0 in (0..nc).step_by(D) {
+                    let at = self.cost_fun(cost, t, c0, Some(&dp))?.expect("set above");
+                    let dev = self.cost_funs[at].1.as_mut().expect("set above");
+                    dev.product(self.da, x, &zero, &mut y)?;
+                    for (j, m) in masks.iter().enumerate().take(nc - c0) {
+                        if let Some(v) = mu.get_mut(c0 + j).and_then(|m| m.get_mut(k)) {
+                            *v += w * y.dot(m)?.to_f64();
+                        }
+                    }
+                }
+            }
+            self.masks = masks;
             return Ok(());
         }
         self.da.global_to_local(x, &mut self.local)?;
@@ -707,6 +844,25 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         if self.params.is_empty() {
             return Ok(());
         }
+        if is_device(x) || matches!(kind, Kind::StageDev(..)) {
+            let dz = match tan.dz {
+                Some(v) => match device_address(v) {
+                    Some(a) => Some(a),
+                    None => bail!(Unsupported, "dz is not in CUDA memory"),
+                },
+                None => None,
+            };
+            self.prepare_device_tangent(t, kind, Some((tan.dp, dz)))?;
+            let da = self.da;
+            let (mut a, mut b) = (x.duplicate(), x.duplicate());
+            let dev = self.device.as_mut().expect("made by prepare_device");
+            for k in 0..self.params.len() {
+                dev.param_second(da, x, dx, k, &mut a, &mut b)?;
+                mu.0[k] += alpha * w.0.dot(&a)?.to_f64();
+                mu.1[k] += alpha * (w.1.dot(&a)?.to_f64() + w.0.dot(&b)?.to_f64());
+            }
+            return Ok(());
+        }
         let dz = tan.dz.map(|v| v.host_view());
         let f = self.point_tan(t, kind, Tan::of(tan, &dz));
         let (w0, w1) = (w.0.host_view(), w.1.host_view());
@@ -775,6 +931,23 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         dp: &[f64],
         (grads, gdots): (&mut [Vector<T>], &mut [Vector<T>]),
     ) -> Result<()> {
+        if is_device(x) && self.cost_fun(cost, t, 0, Some(dp))?.is_some() {
+            let masks = self.take_masks(x);
+            self.second()?;
+            for c0 in (0..grads.len()).step_by(D) {
+                let at = self.cost_fun(cost, t, c0, Some(dp))?.expect("set above");
+                let dev = self.cost_funs[at].1.as_mut().expect("set above");
+                let w = self.second.as_mut().expect("set up");
+                dev.jacobian_dual::<D>(&self.ad, x, dx, &mut self.jac, &mut w.jdot)?;
+                let (jt, jdt) = self.finish_transposes()?;
+                for (k, m) in masks.iter().enumerate().take(grads.len() - c0) {
+                    jt.mult(m, &mut grads[c0 + k])?;
+                    jdt.mult(m, &mut gdots[c0 + k])?;
+                }
+            }
+            self.masks = masks;
+            return Ok(());
+        }
         let mut ones = x.duplicate();
         for c0 in (0..grads.len()).step_by(D) {
             let f = IntegrandFn {
@@ -811,6 +984,24 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
     ) -> Result<()> {
         let (np, nc) = (self.params.len(), cost.costs());
         if np == 0 || mu.0.is_empty() {
+            return Ok(());
+        }
+        if is_device(x) && self.cost_fun(cost, t, 0, Some(dp))?.is_some() {
+            let masks = self.take_masks(x);
+            let da = self.da;
+            let (mut a, mut b) = (x.duplicate(), x.duplicate());
+            for c0 in (0..nc).step_by(D) {
+                let at = self.cost_fun(cost, t, c0, Some(dp))?.expect("set above");
+                let dev = self.cost_funs[at].1.as_mut().expect("set above");
+                for k in 0..np {
+                    dev.param_second(da, x, dx, k, &mut a, &mut b)?;
+                    for (j, m) in masks.iter().enumerate().take(nc - c0) {
+                        mu.0[c0 + j][k] += w * a.dot(m)?.to_f64();
+                        mu.1[c0 + j][k] += w * b.dot(m)?.to_f64();
+                    }
+                }
+            }
+            self.masks = masks;
             return Ok(());
         }
         // Per parameter: the derivative of each cost and its tangent.
@@ -1074,8 +1265,7 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
         w: &Vector<T>,
         mu: &mut [f64],
     ) -> Result<()> {
-        let z = stage.z.host_view();
-        self.param_kind_add(t, Kind::Stage(stage.part, stage.shift, &z), x, alpha, w, mu)
+        self.param_kind_add(t, stage_kind_any(stage)?, x, alpha, w, mu)
     }
 
     fn stage_param_dual(
@@ -1089,9 +1279,7 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
         w: (&Vector<T>, &Vector<T>),
         mu: (&mut [f64], &mut [f64]),
     ) -> Result<()> {
-        let z = stage.z.host_view();
-        let kind = Kind::Stage(stage.part, stage.shift, &z);
-        self.param_kind_dual(t, kind, tan, x, dx, alpha, w, mu)
+        self.param_kind_dual(t, stage_kind_any(stage)?, tan, x, dx, alpha, w, mu)
     }
 
     fn mass_transposed(

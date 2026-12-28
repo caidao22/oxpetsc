@@ -218,6 +218,10 @@ impl<T: RealScalar, const N: usize> Scalar for Dual<T, N> {
         }
     }
 
+    fn from_seed(value: f64, tangent: f64) -> Self {
+        Self::variable(T::from_tangent(value, tangent), 0)
+    }
+
     fn zero() -> Self {
         Self::default()
     }

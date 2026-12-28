@@ -1,6 +1,8 @@
 //! A [`Model`] at one time as a [`PointFunction`], for the integrators on the host and the GPU.
 
-use crate::{GlobalIndex, Model, Params, Part, Patch, PointFunction, RealScalar, Scalar, Terms};
+use crate::{
+    Cost, Dual, GlobalIndex, Model, Params, Part, Patch, PointFunction, RealScalar, Scalar, Terms,
+};
 
 /// What an [`OdeFn`] computes from the model's terms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,5 +182,135 @@ impl<M: Model<D>, const D: usize> Model<D> for &M {
 
     fn flops(&self) -> f64 {
         (**self).flops()
+    }
+}
+
+/// The most costs of one registered [`Cost`] on the GPU.
+pub const MAX_DEVICE_COSTS: usize = 16;
+
+/// The inputs of a [`CostFn`] besides the cost, as plain data that GPU code reads.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct CostArgs {
+    /// The time.
+    pub t: f64,
+    /// The parameters.
+    pub params: *const f64,
+    /// The tangents of the parameters, or null.
+    pub dp: *const f64,
+    /// The number of parameters.
+    pub nparams: u64,
+    /// The first cost of the window.
+    pub c0: u64,
+}
+
+/// The integrands `c0..c0 + D` of a [`Cost`] at one time, as a point function, zero past the
+/// last cost. On the GPU `C` is the cost itself, plain data that `oxpetsc_build::costs`
+/// compiles.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct CostFn<C> {
+    /// The cost.
+    pub cost: C,
+    /// The inputs of the evaluation.
+    pub args: CostArgs,
+}
+
+impl<C> CostFn<C> {
+    /// The parameters and their tangents as the host set them.
+    #[inline(always)]
+    fn raw(&self) -> (&[f64], &[f64]) {
+        let a = &self.args;
+        // SAFETY: the pointers hold `nparams` values, by the host's contract.
+        unsafe {
+            (
+                core::slice::from_raw_parts(a.params, a.nparams as usize),
+                if a.dp.is_null() {
+                    &[]
+                } else {
+                    core::slice::from_raw_parts(a.dp, a.nparams as usize)
+                },
+            )
+        }
+    }
+
+    /// The values of the window at the point of `x` with parameters `p`.
+    #[inline(always)]
+    fn window<S: Scalar, const D: usize>(&self, x: &Patch<S, D>, p: &Params<S>) -> [S; D]
+    where
+        C: Cost<D>,
+    {
+        let mut r = [S::zero(); MAX_DEVICE_COSTS];
+        let n = self.cost.costs().min(MAX_DEVICE_COSTS);
+        self.cost.integrand(self.args.t, x, p, &mut r[..n]);
+        core::array::from_fn(|k| {
+            r.get(self.args.c0 as usize + k)
+                .copied()
+                .unwrap_or(S::zero())
+        })
+    }
+}
+
+impl<C: Cost<D>, const D: usize> PointFunction<D> for CostFn<C> {
+    #[inline(always)]
+    fn eval<S: Scalar>(&self, x: &Patch<S, D>) -> [S; D] {
+        let (p, dp) = self.raw();
+        let p = Params::new(p);
+        let p = if dp.is_empty() { p } else { p.with_tangent(dp) };
+        self.window(x, &p)
+    }
+}
+
+/// A function of the parameters whose derivative with respect to one parameter, and its
+/// derivative along a tangent, the GPU computes on nested dual numbers.
+pub trait SeededFn<const D: usize> {
+    /// The values at the point of `x` with the parameter `k` seeded in the outer dual number
+    /// and the tangents of the parameters in the inner one.
+    fn seeded<R: RealScalar>(
+        &self,
+        x: &Patch<Dual<Dual<R, 1>, 1>, D>,
+        k: usize,
+    ) -> [Dual<Dual<R, 1>, 1>; D];
+}
+
+/// The parameters `p` with `p[k]` seeded in the outer dual number, and `dp` as tangents.
+#[inline(always)]
+fn seeded_params<'a, R: RealScalar>(
+    p: &'a [f64],
+    dp: &'a [f64],
+    k: usize,
+) -> Params<'a, Dual<Dual<R, 1>, 1>> {
+    let inner = Dual::new(R::from_f64(p[k]), [R::from_f64(dp[k])]);
+    Params::with_seed(p, k, Dual::variable(inner, 0)).with_tangent(dp)
+}
+
+impl<C: Cost<D>, const D: usize> SeededFn<D> for CostFn<C> {
+    #[inline(always)]
+    fn seeded<R: RealScalar>(
+        &self,
+        x: &Patch<Dual<Dual<R, 1>, 1>, D>,
+        k: usize,
+    ) -> [Dual<Dual<R, 1>, 1>; D] {
+        let (p, dp) = self.raw();
+        self.window(x, &seeded_params(p, dp, k))
+    }
+}
+
+impl<M: Model<D>, Z: RealScalar, const D: usize> SeededFn<D> for OdeFn<M, Z> {
+    #[inline(always)]
+    fn seeded<R: RealScalar>(
+        &self,
+        x: &Patch<Dual<Dual<R, 1>, 1>, D>,
+        k: usize,
+    ) -> [Dual<Dual<R, 1>, 1>; D] {
+        let a = &self.args;
+        // SAFETY: by `OdeFn::new`'s contract, `params` and `dp` hold `nparams` values.
+        let (p, dp) = unsafe {
+            (
+                core::slice::from_raw_parts(a.params, a.nparams as usize),
+                core::slice::from_raw_parts(a.dp, a.nparams as usize),
+            )
+        };
+        self.value(x, &seeded_params(p, dp, k))
     }
 }

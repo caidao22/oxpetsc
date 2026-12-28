@@ -6,9 +6,12 @@ use crate::Scalar;
 #[doc(hidden)]
 pub mod cell;
 #[doc(hidden)]
+pub mod cost;
+#[doc(hidden)]
 pub mod device;
 mod time;
 
+pub use cost::FeCost;
 pub use time::{FeTerms, FeTimeModel};
 
 /// The solution at a quadrature point, as a [`FeModel`] sees it.

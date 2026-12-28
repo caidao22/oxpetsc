@@ -1,6 +1,6 @@
 //! The Brusselator of ts-check and gpu-ts-check, which the build script also compiles for GPUs.
 
-use oxpetsc::{Model, Params, Patch, Scalar, Terms};
+use oxpetsc::{Cost, Model, Params, Patch, Scalar, Terms};
 
 /// The number of grid points.
 pub const N: i64 = 16;
@@ -32,6 +32,28 @@ impl Brusselator {
     pub fn new() -> Self {
         Brusselator {
             diffusion: 0.02 * (N * N) as f64,
+        }
+    }
+}
+
+/// `b u_11(T)^2 + ∫ sum of u_i u_{i+1} + a v_i^2 dt`.
+#[repr(C)]
+#[allow(dead_code)] // ts-check includes this file and does not use it
+pub struct Objective;
+
+impl Cost<2> for Objective {
+    fn costs(&self) -> usize {
+        1
+    }
+
+    fn integrand<S: Scalar>(&self, _t: f64, x: &Patch<S, 2>, p: &Params<S>, r: &mut [S]) {
+        let [u, v] = x[0];
+        r[0] = u * x[1][0] + p.global(0) * v * v;
+    }
+
+    fn terminal<S: Scalar>(&self, _t: f64, x: &Patch<S, 2>, p: &Params<S>, phi: &mut [S]) {
+        if x.i() == 11 {
+            phi[0] = p.global(1) * x[0][0] * x[0][0];
         }
     }
 }

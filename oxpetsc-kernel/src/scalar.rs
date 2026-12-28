@@ -69,6 +69,12 @@ pub trait Scalar:
         let _ = tangent;
         Self::from_f64(value)
     }
+    /// `value` seeded as the variable of the outermost dual number, with `tangent` in the
+    /// innermost one; types without dual numbers drop both.
+    fn from_seed(value: f64, tangent: f64) -> Self {
+        let _ = tangent;
+        Self::from_f64(value)
+    }
     /// `g(self)` for a real function `g` that automatic differentiation cannot see through, such
     /// as a library call or a table: `g` returns its value and first and second derivatives at
     /// the real value. Dual numbers get exact derivatives by the chain rule, nested dual numbers

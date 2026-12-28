@@ -42,7 +42,7 @@ pub use vtu::{Location, VtuField};
 #[cfg(feature = "cuda")]
 #[doc(hidden)]
 pub use {
-    cuda::{point_suffix, zero_device},
+    cuda::{lift_device, pair_device, point_suffix, tail_device, unpair_device, zero_device},
     device::{find_fe, find_fe_time},
 };
 

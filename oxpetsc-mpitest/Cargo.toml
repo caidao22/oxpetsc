@@ -43,3 +43,4 @@ workspace = true
 [[bin]]
 name = "gpu-fe-ts-check"
 required-features = ["cuda"]
+

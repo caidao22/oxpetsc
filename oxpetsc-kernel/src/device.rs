@@ -92,6 +92,44 @@ pub unsafe fn residual<F: PointFunction<D>, S: Scalar, const D: usize>(
     }
 }
 
+/// For parameter `seed`, `out = (dF/dp_seed, d/deps dF/dp_seed)` at the owned points `first,
+/// first + step, ...` from the nested constant local vector `local` (a state and its tangent):
+/// `F` on nested dual numbers with the parameter seeded in the outer one and the parameters'
+/// tangents in the inner one.
+///
+/// # Safety
+///
+/// `local` must hold `D` values for each ghosted point of `grid` and `out` for each owned point.
+#[doc(hidden)]
+#[inline(always)]
+pub unsafe fn param_second<F: crate::SeededFn<D>, R: RealScalar, const D: usize>(
+    fun: &F,
+    grid: &DeviceGrid,
+    local: *const Dual<Dual<R, 1>, 1>,
+    out: *mut Dual<R, 1>,
+    seed: u64,
+    first: u64,
+    step: u64,
+) {
+    let g = &grid.ghosted;
+    let len = (g[3] * g[4] * g[5]) as usize * D;
+    // SAFETY: by the caller's contract.
+    let data = unsafe { core::slice::from_raw_parts(local, len) };
+    let strides = grid.strides();
+    let mut n = first;
+    while n < grid.points() {
+        let (p, center) = grid.point(n);
+        // SAFETY: as in `residual`.
+        let x = unsafe { Patch::new(data, center, strides, p, &grid.shape) };
+        let v = fun.seeded::<R>(&x, seed as usize);
+        for (c, v) in v.into_iter().enumerate() {
+            // SAFETY: out holds D values per owned point.
+            unsafe { *out.add(n as usize * D + c) = v.derivatives()[0] };
+        }
+        n += step;
+    }
+}
+
 /// One pass of the AD Jacobian, as `AdJacobian` on the host: for the inputs `start..start + N`
 /// of each owned point's stencil, evaluates `fun` on dual numbers and adds the derivatives to
 /// the point's rows. Every thread has a stencil box of its own in `scratch`.
@@ -503,11 +541,57 @@ macro_rules! export_point_function_as {
 #[macro_export]
 macro_rules! export_ode_model {
     ($m:ty, $d:literal, $name:ident) => {
+        $crate::export_param_second_as!($crate::OdeFn<$m, f64>, $d, $name, f64, "");
+        $crate::export_param_second_as!($crate::OdeFn<$m, f32>, $d, $name, f32, "_f32");
         $crate::export_point_function_as!($crate::OdeFn<$m, f64>, $d, $name, f64, "");
         $crate::export_point_function_as!($crate::OdeFn<$m, f32>, $d, $name, f32, "_f32");
         const _: () = {
             #[unsafe(export_name = concat!("oxp_", stringify!($name), "_size"))]
             static SIZE: u64 = core::mem::size_of::<$crate::OdeFn<$m, f64>>() as u64;
+        };
+    };
+}
+
+/// [`export_point_function`] for [`CostFn<C>`](crate::CostFn) (symbols `oxp_<name>_...`, and
+/// `_f32`), with the global `oxp_<name>_size`.
+#[macro_export]
+macro_rules! export_cost {
+    ($c:ty, $d:literal, $name:ident) => {
+        $crate::export_point_function!($crate::CostFn<$c>, $d, $name);
+        $crate::export_param_second_as!($crate::CostFn<$c>, $d, $name, f64, "");
+        $crate::export_param_second_as!($crate::CostFn<$c>, $d, $name, f32, "_f32");
+    };
+}
+
+/// The symbol `oxp_<name>_param_second` (and `_f32`) of one scalar type for a [`SeededFn`].
+#[doc(hidden)]
+#[macro_export]
+macro_rules! export_param_second_as {
+    ($f:ty, $d:literal, $name:ident, $r:ty, $sfx:literal) => {
+        const _: () = {
+            use $crate::Dual;
+            use $crate::device::DeviceGrid;
+
+            /// # Safety
+            ///
+            /// As `oxpetsc_kernel::device::param_second`.
+            #[unsafe(export_name = concat!("oxp_", stringify!($name), "_param_second", $sfx))]
+            unsafe extern "C" fn param_second(
+                fun: *const $f,
+                grid: *const DeviceGrid,
+                local: *const Dual<Dual<$r, 1>, 1>,
+                out: *mut Dual<$r, 1>,
+                seed: u64,
+                first: u64,
+                step: u64,
+            ) {
+                // SAFETY: by the caller's contract.
+                unsafe {
+                    $crate::device::param_second::<$f, $r, $d>(
+                        &*fun, &*grid, local, out, seed, first, step,
+                    )
+                }
+            }
         };
     };
 }
