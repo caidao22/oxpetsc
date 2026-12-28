@@ -57,6 +57,10 @@ published.
 
 ## Commands
 
+The examples in `oxpetsc/examples` have descriptive names (`ksp-poisson`, `snes-cavity`, ...); the
+compare and bench scripts take PETSc's tutorial names (`ex2`, `ex19`, ...) and map them with
+`RUST` in `scripts/compare_util.py`. `oxpetsc/examples/README.md` lists both.
+
 ```sh
 make check                                                     # fmt, clippy, docs, tests, with and without MPI
 make docs                                                      # tests and builds the manual (mdbook)

@@ -6,7 +6,7 @@ use oxpetsc::{
     SpaceBuilder, Ts, Vector,
 };
 
-#[path = "../../../oxpetsc/examples/ex45/heat.rs"]
+#[path = "../../../oxpetsc/examples/fe-heat/heat.rs"]
 #[allow(dead_code)]
 mod heat;
 use heat::{Heat, Solution};

@@ -12,7 +12,7 @@ code runs on `f64` and on the dual numbers that automatic differentiation uses. 
 derives the exact Jacobian from it; you write no Jacobian.
 
 This solves the Bratu problem `-u'' - lambda e^u = 0` on `(0, 1)` with `u = 0` at both ends. It
-is the 1-D form of `oxpetsc/examples/ex14.rs`.
+is the 1-D form of `oxpetsc/examples/snes-bratu-3d.rs`.
 
 ```rust
 # extern crate oxpetsc;

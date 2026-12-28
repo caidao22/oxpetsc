@@ -2,7 +2,7 @@
 
 fn main() {
     oxpetsc_build::point_functions("src/kernels/coupled.rs", &[("Coupled", 2), ("Bratu3", 1)]);
-    oxpetsc_build::fe_time_models("../oxpetsc/examples/ex45/heat.rs", &[("Heat", 1, 2)]);
+    oxpetsc_build::fe_time_models("../oxpetsc/examples/fe-heat/heat.rs", &[("Heat", 1, 2)]);
     oxpetsc_build::fe_time_models_with_costs(
         "src/kernels/fe_bruss.rs",
         &[("FeBruss", 2, 2), ("FeBrussP", 2, 2)],

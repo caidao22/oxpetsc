@@ -4,7 +4,7 @@
 //! Options: -m and -n set the grid (default 8 by 7), -scalar (f64|f32) the scalar type, and the
 //! solver reads the -ksp_ and -pc_ options. For example:
 //!
-//!   mpiexec -n 2 ex2 -m 32 -n 32 -ksp_type cg -pc_precision single -ksp_monitor
+//!   mpiexec -n 2 ksp-poisson -m 32 -n 32 -ksp_type cg -pc_precision single -ksp_monitor
 
 use oxpetsc::{
     Comm, Env, GlobalIndex, Ksp, Layout, MatBuilder, NormType, Options, RealScalar, Result, Scalar,
@@ -25,7 +25,7 @@ oxpetsc::option_choices!(ScalarType {
 fn main() -> Result<()> {
     let env = Env::init()?;
     let options = env.options();
-    options.section("ex2");
+    options.section("ksp-poisson");
     let m: GlobalIndex = options.read("m", 8, "grid points in x")?;
     let n: GlobalIndex = options.read("n", 7, "grid points in y")?;
     ensure!(m > 0 && n > 0, Options, "-m and -n must be positive");

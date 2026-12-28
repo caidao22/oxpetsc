@@ -89,9 +89,9 @@ def main():
     if os.environ.get("PROCS"):
         procs = [int(p) for p in os.environ["PROCS"].split()]
     mpiexec = os.environ.get("MPIEXEC", "mpiexec")
-    subprocess.run(["cargo", "build", "-q", "--release", "--example", example, "--features",
+    subprocess.run(["cargo", "build", "-q", "--release", "--example", compare_util.RUST[example], "--features",
                     "oxpetsc/cuda"], cwd=root, check=True)
-    ox = root / "target" / "release" / "examples" / example
+    ox = root / "target" / "release" / "examples" / compare_util.RUST[example]
 
     def run(np, options):
         cmd = [mpiexec, "-n", str(np), str(ox)] + options.split()

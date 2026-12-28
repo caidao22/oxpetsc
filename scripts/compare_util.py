@@ -13,6 +13,12 @@ GPU = os.environ.get("GPU") == "1"
 FULL = os.environ.get("FULL") == "1"
 JOBS = int(os.environ.get("JOBS") or (1 if GPU else os.cpu_count()))
 
+# The scripts name each case after PETSc's tutorial; oxpetsc's example has a descriptive name.
+RUST = {"ex2": "ksp-poisson", "ex29": "ksp-multigrid", "ex19": "snes-cavity",
+        "ex14": "snes-bratu-3d", "ex78": "snes-periodic-1d", "ex20adj": "ts-vanderpol",
+        "ex5adj": "ts-grayscott", "ex9adj": "ts-generator", "ex11": "fv-advection",
+        "ex12": "fe-poisson", "ex17": "fe-elasticity", "ex62": "fe-stokes", "ex45": "fe-heat"}
+
 
 def mpi_env():
     """The environment for MPI runs: one BLAS thread, and on the CPU no GPU or network setup in

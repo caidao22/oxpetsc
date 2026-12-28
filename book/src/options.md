@@ -39,7 +39,7 @@ fn grid_size(options: &Options) -> Result<(i64, i64)> {
 # fn main() {}
 ```
 
-Choices (`-scalar f64`) are enums declared with `oxpetsc::option_choices!`; `ex2.rs` shows one.
+Choices (`-scalar f64`) are enums declared with `oxpetsc::option_choices!`; `ksp-poisson.rs` shows one.
 
 ## Prefixes
 

@@ -9,7 +9,7 @@
 //! Options: -par sets lambda (0 < lambda < 6.81), the grid reads the -da_ options (default 4 by 4
 //! by 4), and the solver reads the -snes_, -ksp_, and -pc_ options. For example:
 //!
-//!   mpiexec -n 4 ex14 -da_refine 2 -snes_monitor
+//!   mpiexec -n 4 snes-bratu-3d -da_refine 2 -snes_monitor
 
 use oxpetsc::{
     Da, DaBuilder, Env, GlobalIndex, GridResidual, NormType, Patch, PointFunction, Result, Scalar,
@@ -59,7 +59,7 @@ fn main() -> Result<()> {
     let env = Env::init()?;
     let options = env.options();
     let comm = env.world();
-    options.section("ex14");
+    options.section("snes-bratu-3d");
     let lambda = options.read("par", 6.0, "Bratu parameter lambda, in (0, 6.81)")?;
     ensure!(
         lambda > 0.0 && lambda < 6.81,

@@ -13,8 +13,8 @@
 //! -pc_ options; it ends at time 1 unless -ts_max_time or -ts_max_steps says otherwise. For
 //! example:
 //!
-//!   ex45 -dm_plex_filename square.msh -ts_type beuler -ts_time_step 0.1 -ts_max_steps 5 -dmts_check
-//!   ex45 -dm_plex_filename square.msh -explicit -ts_type euler -ts_time_step 1e-3 -ts_monitor_error
+//!   fe-heat -dm_plex_filename square.msh -ts_type beuler -ts_time_step 0.1 -ts_max_steps 5 -dmts_check
+//!   fe-heat -dm_plex_filename square.msh -explicit -ts_type euler -ts_time_step 1e-3 -ts_monitor_error
 
 use oxpetsc::{
     Env, ExactFinalTime, FeOde, Mesh, NormType, RealScalar, Result, SpaceBuilder, Ts, Vector, bail,
@@ -178,7 +178,7 @@ fn main() -> Result<()> {
     // The model's GPU code, for -device cuda.
     oxpetsc::load_device_kernels(oxpetsc::device_kernels!(heat));
     let options = env.options();
-    options.section("ex45");
+    options.section("fe-heat");
     let file: String = options.read("dm_plex_filename", String::new(), "Gmsh mesh file")?;
     let degree = options.read("temp_petscspace_degree", 1, "polynomial degree (1 or 2)")?;
     let sol: String = options.read(
@@ -205,7 +205,7 @@ fn main() -> Result<()> {
         (ScalarType::F64, 3) => run::<f64, 3>(&env, &mesh, degree, &model, check)?,
         (ScalarType::F32, 2) => run::<f32, 2>(&env, &mesh, degree, &model, no_check)?,
         (ScalarType::F32, 3) => run::<f32, 3>(&env, &mesh, degree, &model, no_check)?,
-        (_, d) => bail!(Unsupported, "ex45 runs on 2-D and 3-D meshes, not {d}-D"),
+        (_, d) => bail!(Unsupported, "fe-heat runs on 2-D and 3-D meshes, not {d}-D"),
     }
     env.finalize()
 }

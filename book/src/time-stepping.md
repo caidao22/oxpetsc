@@ -13,7 +13,7 @@ explicitly, and `stiff`, which IMEX methods treat implicitly. The right-hand sid
 code. Parameters arrive in `Params`.
 
 This is the van der Pol oscillator `y' = z`, `z' = mu ((1 - y^2) z - y)` with `mu` as parameter 0.
-It follows `oxpetsc/examples/ex20adj.rs`.
+It follows `oxpetsc/examples/ts-vanderpol.rs`.
 
 ```rust
 # extern crate oxpetsc;

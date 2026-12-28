@@ -47,8 +47,8 @@ if [[ $HYPRE == 1 ]]; then
   [[ $GPU == 1 ]] && features=(--features oxpetsc/hypre,oxpetsc/cuda)
   target=$root/target/hypre
 fi
-(cd "$root" && CARGO_TARGET_DIR=$target cargo build -q --release --example ex2 "${features[@]}")
-ox=$target/release/examples/ex2
+(cd "$root" && CARGO_TARGET_DIR=$target cargo build -q --release --example ksp-poisson "${features[@]}")
+ox=$target/release/examples/ksp-poisson
 
 configs=(
   ""

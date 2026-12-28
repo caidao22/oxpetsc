@@ -13,7 +13,7 @@
 //! -mu sets the viscosity, and -dmsnes_check checks the discretization at the exact solution
 //! before the solve. The solver reads the -snes_, -ksp_, and -pc_ options. For example:
 //!
-//!   ex62 -dm_plex_filename square.msh -ksp_type fgmres -pc_use_amat -pc_type fieldsplit
+//!   fe-stokes -dm_plex_filename square.msh -ksp_type fgmres -pc_use_amat -pc_type fieldsplit
 //!     -pc_fieldsplit_type schur -pc_fieldsplit_off_diag_use_amat
 //!     -fieldsplit_velocity_pc_type lu -fieldsplit_pressure_ksp_rtol 1e-10
 //!     -fieldsplit_pressure_pc_type jacobi
@@ -115,7 +115,7 @@ fn run<T: RealScalar, const C: usize, const D: usize>(
     if (vel, pres) != (2, 1) {
         bail!(
             Unsupported,
-            "ex62 has Taylor-Hood elements (degrees 2 and 1), not {vel} and {pres}"
+            "fe-stokes has Taylor-Hood elements (degrees 2 and 1), not {vel} and {pres}"
         );
     }
     let space = SpaceBuilder::new(mesh)
@@ -140,7 +140,7 @@ fn main() -> Result<()> {
     let env = Env::init()?;
     oxpetsc::load_device_kernels(oxpetsc::device_kernels!(stokes));
     let options = env.options();
-    options.section("ex62");
+    options.section("fe-stokes");
     let file: String = options.read("dm_plex_filename", String::new(), "Gmsh mesh file")?;
     let sol: String = options.read("sol", "quadratic".to_owned(), "quadratic or trig")?;
     let sol = match sol.as_str() {
@@ -169,7 +169,10 @@ fn main() -> Result<()> {
         (ScalarType::F64, 3) => run::<f64, 4, 3>(&env, &mesh, &model, checks, check)?,
         (ScalarType::F32, 2) => run::<f32, 3, 2>(&env, &mesh, &model, checks, no_check)?,
         (ScalarType::F32, 3) => run::<f32, 4, 3>(&env, &mesh, &model, checks, no_check)?,
-        (_, d) => bail!(Unsupported, "ex62 runs on 2-D and 3-D meshes, not {d}-D"),
+        (_, d) => bail!(
+            Unsupported,
+            "fe-stokes runs on 2-D and 3-D meshes, not {d}-D"
+        ),
     }
     env.finalize()
 }

@@ -12,7 +12,7 @@ MPI is a default feature. Use `default-features = false` for a build without MPI
 ## A first solve
 
 This program assembles the five-point Laplacian on a grid and solves it with the default
-solver. It is `oxpetsc/examples/ex2.rs`, shortened.
+solver. It is `oxpetsc/examples/ksp-poisson.rs`, shortened.
 
 ```rust
 # extern crate oxpetsc;
@@ -60,7 +60,7 @@ env.finalize()
 Run any program under the MPI launcher. The solver reads its options from the command line:
 
 ```sh
-mpiexec -n 4 ./target/release/examples/ex2 -m 200 -n 200 -ksp_type cg -pc_type asm -ksp_monitor
+mpiexec -n 4 ./target/release/examples/ksp-poisson -m 200 -n 200 -ksp_type cg -pc_type asm -ksp_monitor
 ```
 
 Build in release mode (`cargo build --release`) for any measurement. Debug builds are many

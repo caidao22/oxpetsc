@@ -20,7 +20,7 @@
 //! type, the grid reads the -da_ options (default 4 by 4, refine with -da_refine), and the solver
 //! reads the -snes_, -ksp_, and -pc_ options. For example:
 //!
-//!   mpiexec -n 2 ex19 -da_refine 3 -snes_monitor -ksp_type fgmres
+//!   mpiexec -n 2 snes-cavity -da_refine 3 -snes_monitor -ksp_type fgmres
 
 use oxpetsc::{
     Comm, Da, DaBuilder, Env, GridResidual, Options, RealScalar, Result, Scalar, Snes, Stencil,
@@ -53,7 +53,7 @@ fn main() -> Result<()> {
     // The residual's GPU code, for -device cuda.
     oxpetsc::load_device_kernels(oxpetsc::device_kernels!(cavity));
     let options = env.options();
-    options.section("ex19");
+    options.section("snes-cavity");
     match options.read("scalar", ScalarType::F64, "scalar type")? {
         ScalarType::F64 => run::<f64>(env.world(), options)?,
         ScalarType::F32 => run::<f32>(env.world(), options)?,

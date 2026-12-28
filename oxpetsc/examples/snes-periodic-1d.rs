@@ -8,7 +8,7 @@
 //! Options: -n sets the number of points (default 5), the grid reads the -da_ options, and the
 //! solver reads the -snes_, -ksp_, and -pc_ options. For example:
 //!
-//!   mpiexec -n 2 ex78 -da_refine 3 -pc_type jacobi -snes_monitor
+//!   mpiexec -n 2 snes-periodic-1d -da_refine 3 -pc_type jacobi -snes_monitor
 
 use oxpetsc::{
     Boundary, DaBuilder, Env, GlobalIndex, GridResidual, NullSpace, Patch, PointFunction, Result,
@@ -34,7 +34,7 @@ fn main() -> Result<()> {
     let env = Env::init()?;
     let options = env.options();
     let comm = env.world();
-    options.section("ex78");
+    options.section("snes-periodic-1d");
     let n = options.read("n", 5, "number of grid points before refinement")?;
     let da = DaBuilder::new_1d(comm, n)
         .boundary(&[Boundary::Periodic])

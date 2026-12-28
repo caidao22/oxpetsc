@@ -8,7 +8,7 @@
 //!
 //! ```no_run
 //! // build.rs
-//! oxpetsc_build::point_functions("examples/ex19/cavity.rs", &[("Cavity", 4)]);
+//! oxpetsc_build::point_functions("examples/snes-cavity/cavity.rs", &[("Cavity", 4)]);
 //! ```
 //!
 //! Next to `mod cavity;`, the program gets the compiled code with
@@ -58,7 +58,7 @@ pub fn point_functions(file: &str, items: &[(&str, usize)]) {
 ///
 /// ```no_run
 /// // build.rs
-/// oxpetsc_build::ode_models("examples/ex5adj/grayscott.rs", &[("GrayScott", 2)]);
+/// oxpetsc_build::ode_models("examples/ts-grayscott/grayscott.rs", &[("GrayScott", 2)]);
 /// ```
 ///
 /// # Panics
@@ -87,7 +87,7 @@ pub fn ode_models(file: &str, items: &[(&str, usize)]) {
 /// ```no_run
 /// // build.rs
 /// oxpetsc_build::ode_models_with_costs(
-///     "examples/ex5adj/grayscott.rs",
+///     "examples/ts-grayscott/grayscott.rs",
 ///     &[("GrayScott", 2)],
 ///     &[("Objective", 2)],
 /// );
@@ -125,7 +125,7 @@ pub fn ode_models_with_costs(file: &str, models: &[(&str, usize)], costs: &[(&st
 ///
 /// ```no_run
 /// // build.rs
-/// oxpetsc_build::fe_models("examples/ex12/poisson.rs", &[("Poisson", 1, 2), ("Poisson", 1, 3)]);
+/// oxpetsc_build::fe_models("examples/fe-poisson/poisson.rs", &[("Poisson", 1, 2), ("Poisson", 1, 3)]);
 /// ```
 ///
 /// # Panics
@@ -140,7 +140,7 @@ pub fn fe_models(file: &str, items: &[(&str, usize, usize)]) {
 ///
 /// ```no_run
 /// // build.rs
-/// oxpetsc_build::fe_time_models("examples/ex45/heat.rs", &[("Heat", 1, 2), ("Heat", 1, 3)]);
+/// oxpetsc_build::fe_time_models("examples/fe-heat/heat.rs", &[("Heat", 1, 2), ("Heat", 1, 3)]);
 /// ```
 ///
 /// # Panics
@@ -159,7 +159,7 @@ pub fn fe_time_models(file: &str, items: &[(&str, usize, usize)]) {
 /// ```no_run
 /// // build.rs
 /// oxpetsc_build::fe_time_models_with_costs(
-///     "examples/ex45/heat.rs",
+///     "examples/fe-heat/heat.rs",
 ///     &[("Heat", 1, 2)],
 ///     &[("Objective", 1, 2)],
 /// );

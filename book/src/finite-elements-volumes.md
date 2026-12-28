@@ -22,7 +22,7 @@ Mixed spaces use named fields (`SpaceBuilder::field`), such as Taylor-Hood P2-P1
 
 `FeResidual` implements `NonlinearProblem`, so `Snes::solve` takes it as it takes `GridResidual`.
 `FeOde` does the same for time stepping, with adjoints. The examples
-`oxpetsc/examples/ex12`, `ex17` (elasticity), `ex45` (heat equation), and `ex62` (Stokes) are
+`fe-poisson`, `fe-elasticity`, `fe-heat` (heat equation), and `fe-stokes` in `oxpetsc/examples` are
 complete programs.
 
 Useful options:
@@ -38,4 +38,4 @@ Useful options:
 `oxpetsc-fv` has `FvModel`, which gives the fluxes and boundary states over the scalar type (with
 `rusanov` and `hll` Riemann solvers), and `FvOde` for TS: upwind or least-squares reconstruction
 with PETSc's limiters, automatic Jacobians, and adjoints. `-ts_type ssp` selects the strong
-stability preserving methods. `oxpetsc/examples/ex11.rs` solves advection and shallow water.
+stability preserving methods. `oxpetsc/examples/fv-advection.rs` solves advection and shallow water.

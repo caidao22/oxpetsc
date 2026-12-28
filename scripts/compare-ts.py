@@ -256,8 +256,8 @@ def main():
          "-o", str(out / example), f"-L{prefix}/lib", f"-Wl,-rpath,{prefix}/lib", "-lpetsc",
          "-lm"],
         check=True)
-    subprocess.run(["cargo", "build", "-q", "--release", "--example", example], cwd=root, check=True)
-    ox = root / "target" / "release" / "examples" / example
+    subprocess.run(["cargo", "build", "-q", "--release", "--example", compare_util.RUST[example]], cwd=root, check=True)
+    ox = root / "target" / "release" / "examples" / compare_util.RUST[example]
 
     def run(program, np, options):
         cmd = [mpiexec, "-n", str(np), str(program)] + options.split()

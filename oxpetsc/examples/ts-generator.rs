@@ -10,7 +10,7 @@
 //! Options: -Inertia, -D, -Pmax, -Pm, -tf, -tcl, -u (initial state), -du (perturbation of it),
 //! and the -ts_ options. For example:
 //!
-//!   ex9adj -ts_adapt_type none -ts_type cn
+//!   ts-generator -ts_adapt_type none -ts_type cn
 
 use oxpetsc::cfmt::{fmt_g, fmt_g_point};
 use oxpetsc::{
@@ -80,7 +80,7 @@ fn main() -> Result<()> {
     let env = Env::init()?;
     let options = env.options();
     let comm = env.world();
-    options.section("ex9adj");
+    options.section("ts-generator");
     let h = options.read("Inertia", 5.0, "inertia H")?;
     let d = options.read("D", 5.0, "damping D")?;
     let pmax = options.read("Pmax", 1.1378 / 0.545, "maximum electrical power")?;

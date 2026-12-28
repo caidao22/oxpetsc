@@ -7,7 +7,7 @@
 //! and refine with `-da_refine`. With `-mg_coarse_operators rediscretize`, each coarse grid
 //! assembles its own operator. For example:
 //!
-//!   mpiexec -n 2 ex29 -da_refine 5 -pc_type mg -ksp_monitor
+//!   mpiexec -n 2 ksp-multigrid -da_refine 5 -pc_type mg -ksp_monitor
 
 use oxpetsc::mg::CoarseOperators;
 use oxpetsc::{
@@ -30,7 +30,7 @@ oxpetsc::option_choices!(ScalarType {
 fn main() -> Result<()> {
     let env = Env::init()?;
     let options = env.options();
-    options.section("ex29");
+    options.section("ksp-multigrid");
     match options.read("scalar", ScalarType::F64, "scalar type")? {
         ScalarType::F64 => run::<f64>(env.world(), options)?,
         ScalarType::F32 => run::<f32>(env.world(), options)?,

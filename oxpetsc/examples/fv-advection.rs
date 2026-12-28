@@ -9,7 +9,7 @@
 //! functionals to print at each step. The run reads the -fv_ and -ts_ options; it uses SSP and
 //! ends at time 2 unless they say otherwise. For example:
 //!
-//!   ex11 -physics sw -sw_riemann hll -bc_wall 1,2,3,4 -dm_plex_simplex 0 -dm_plex_box_faces 25,25
+//!   fv-advection -physics sw -sw_riemann hll -bc_wall 1,2,3,4 -dm_plex_simplex 0 -dm_plex_box_faces 25,25
 //!     -grid_bounds 0,5,0,5 -fv_type leastsquares -ts_max_steps 5 -monitor height,energy
 
 use oxpetsc::{
@@ -319,7 +319,11 @@ fn mesh(env: &Env) -> Result<Mesh> {
         Mesh::read_gmsh(env.world(), &file)?
     };
     if mesh.dim() != 2 {
-        bail!(Unsupported, "ex11 runs on 2-D meshes, not {}-D", mesh.dim());
+        bail!(
+            Unsupported,
+            "fv-advection runs on 2-D meshes, not {}-D",
+            mesh.dim()
+        );
     }
     mesh.distribute_faces(2)
 }
@@ -445,7 +449,7 @@ fn run<const C: usize, M: Physics<C>>(
 fn main() -> Result<()> {
     let env = Env::init()?;
     let options = env.options();
-    options.section("ex11");
+    options.section("fv-advection");
     let physics: String = options.read("physics", "advect".to_owned(), "advect or sw")?;
     let mesh = mesh(&env)?;
     match physics.as_str() {

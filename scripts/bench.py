@@ -435,7 +435,7 @@ def main():
     features = ["--features", "oxpetsc/cuda"] if GPU else []
     if HYPRE:
         features = ["--features", "oxpetsc/hypre,oxpetsc/cuda" if GPU else "oxpetsc/hypre"]
-    subprocess.run(["cargo", "build", "-q", "--release", "--example", name, *features], cwd=root,
+    subprocess.run(["cargo", "build", "-q", "--release", "--example", compare_util.RUST[name], *features], cwd=root,
                    check=True, env=ENV)
     if GPU and "gpu_configs" not in ex:
         sys.exit(f"{name} has no GPU configurations")
@@ -454,7 +454,7 @@ def main():
     c_gpu = [*ex.get("c_gpu", "-vec_type cuda -mat_type aijcusparse").split(),
              *GPU_TIME] if GPU else []
     ox_gpu = ["-device", "cuda", *GPU_TIME] if GPU else []
-    ox_ex = os.path.join(root, "target/release/examples", name)
+    ox_ex = os.path.join(root, "target/release/examples", compare_util.RUST[name])
 
     def parse_c_ex(out):
         return parse_c(out, events)

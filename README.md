@@ -78,7 +78,7 @@ source transformation, no truncation error, and no extra code, on stable Rust. N
 picks the Jacobian with an option:
 
 ```sh
-cargo run --release --example ex19 -- -da_refine 5 -snes_monitor
+cargo run --release --example snes-cavity -- -da_refine 5 -snes_monitor
 ```
 
 Exact Jacobians are not just more accurate; they are faster than finite differences:
@@ -196,27 +196,27 @@ on refined meshes, oxpetsc may take fewer linear iterations than C. By default i
 tier, which covers each configuration once on some grid and process count, in about 3 minutes;
 `make compare-full` runs all of them.
 
-| Tutorial | Problem | Configurations | What matches |
+| Example (PETSc tutorial) | Problem | Configurations | What matches |
 | --- | --- | ---: | --- |
-| [`ex2`](oxpetsc/examples/ex2.rs) | Poisson, linear solve | 225 on the CPU, 189 on the GPU, 126 with hypre's BoomerAMG, 108 with BoomerAMG on the GPU | iterations; error norms; residual histories to about 1e-11 |
-| [`ex19`](oxpetsc/examples/ex19/main.rs) | driven cavity, Newton | 279 on the CPU, 162 on the GPU | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians, and with multigrid (Galerkin or rediscretized coarse Jacobians) |
-| [`ex14`](oxpetsc/examples/ex14.rs) | Bratu problem in 3-D | 90 | all steps, with exact, finite-difference, AD, and matrix-free Jacobians |
-| [`ex78`](oxpetsc/examples/ex78.rs) | `u'' = f` on a periodic 1-D grid | 30 | all steps; periodic coupling and colorings |
-| [`ex20adj`](oxpetsc/examples/ex20adj.rs) | van der Pol, sensitivities | 29 | time steps, including adaptive RK and ARKIMEX; gradients for the initial state and `mu`, with every checkpoint schedule |
-| [`ex5adj`](oxpetsc/examples/ex5adj.rs) | Gray-Scott on a periodic 2-D grid | 63 | time steps, including adaptive DIRK and BDF and multigrid stage solves; the gradient for the initial state at every grid point |
-| [`ex9adj`](oxpetsc/examples/ex9adj.rs) | generator swing equation with a fault | 14 | an integral cost and its gradients for the initial state and a parameter |
-| [`ex12`](oxpetsc/examples/ex12.rs) | Poisson on unstructured meshes, P1, P2, Q1, and Q2 | 447 | Newton and linear steps, also with multigrid on refined meshes; error and residual at the exact solution |
-| [`ex17`](oxpetsc/examples/ex17.rs) | linear elasticity on unstructured meshes | 332 | linear steps, also with multigrid on refined meshes; error, residual, and Taylor test at the exact solution |
-| [`ex62`](oxpetsc/examples/ex62.rs) | Stokes with Taylor-Hood P2-P1 and Q2-Q1, field split | 255 | Newton and linear steps with additive, multiplicative, and Schur splits, and the velocity by multigrid on refined meshes; each field's error and the residual at the exact solution |
-| [`ex45`](oxpetsc/examples/ex45.rs) | heat equation on unstructured meshes | 344 | time steps with implicit and explicit methods, lumped and consistent mass; errors at each step |
-| [`ex11`](oxpetsc/examples/ex11.rs) | finite volumes: advection and shallow water | 192 | SSP time steps with upwind and limited least-squares reconstruction; the range and integral of each functional at every step |
-| [`ex29`](oxpetsc/examples/ex29.rs) | variable-coefficient Poisson, geometric multigrid | 252 on the CPU and the GPU | iterations; residual histories to 12 digits, V- and W-cycles, Chebyshev and Gauss-Seidel, Galerkin and rediscretized coarse operators, Neumann conditions with a null space |
+| [`ksp-poisson`](oxpetsc/examples/ksp-poisson.rs) (`ex2`) | Poisson, linear solve | 225 on the CPU, 189 on the GPU, 126 with hypre's BoomerAMG, 108 with BoomerAMG on the GPU | iterations; error norms; residual histories to about 1e-11 |
+| [`snes-cavity`](oxpetsc/examples/snes-cavity/main.rs) (`ex19`) | driven cavity, Newton | 279 on the CPU, 162 on the GPU | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians, and with multigrid (Galerkin or rediscretized coarse Jacobians) |
+| [`snes-bratu-3d`](oxpetsc/examples/snes-bratu-3d.rs) (`ex14`) | Bratu problem in 3-D | 90 | all steps, with exact, finite-difference, AD, and matrix-free Jacobians |
+| [`snes-periodic-1d`](oxpetsc/examples/snes-periodic-1d.rs) (`ex78`) | `u'' = f` on a periodic 1-D grid | 30 | all steps; periodic coupling and colorings |
+| [`ts-vanderpol`](oxpetsc/examples/ts-vanderpol.rs) (`ex20adj`) | van der Pol, sensitivities | 29 | time steps, including adaptive RK and ARKIMEX; gradients for the initial state and `mu`, with every checkpoint schedule |
+| [`ts-grayscott`](oxpetsc/examples/ts-grayscott/main.rs) (`ex5adj`) | Gray-Scott on a periodic 2-D grid | 63 | time steps, including adaptive DIRK and BDF and multigrid stage solves; the gradient for the initial state at every grid point |
+| [`ts-generator`](oxpetsc/examples/ts-generator.rs) (`ex9adj`) | generator swing equation with a fault | 14 | an integral cost and its gradients for the initial state and a parameter |
+| [`fe-poisson`](oxpetsc/examples/fe-poisson/main.rs) (`ex12`) | Poisson on unstructured meshes, P1, P2, Q1, and Q2 | 447 | Newton and linear steps, also with multigrid on refined meshes; error and residual at the exact solution |
+| [`fe-elasticity`](oxpetsc/examples/fe-elasticity/main.rs) (`ex17`) | linear elasticity on unstructured meshes | 332 | linear steps, also with multigrid on refined meshes; error, residual, and Taylor test at the exact solution |
+| [`fe-stokes`](oxpetsc/examples/fe-stokes/main.rs) (`ex62`) | Stokes with Taylor-Hood P2-P1 and Q2-Q1, field split | 255 | Newton and linear steps with additive, multiplicative, and Schur splits, and the velocity by multigrid on refined meshes; each field's error and the residual at the exact solution |
+| [`fe-heat`](oxpetsc/examples/fe-heat/main.rs) (`ex45`) | heat equation on unstructured meshes | 344 | time steps with implicit and explicit methods, lumped and consistent mass; errors at each step |
+| [`fv-advection`](oxpetsc/examples/fv-advection.rs) (`ex11`) | finite volumes: advection and shallow water | 192 | SSP time steps with upwind and limited least-squares reconstruction; the range and integral of each functional at every step |
+| [`ksp-multigrid`](oxpetsc/examples/ksp-multigrid.rs) (`ex29`) | variable-coefficient Poisson, geometric multigrid | 252 on the CPU and the GPU | iterations; residual histories to 12 digits, V- and W-cycles, Chebyshev and Gauss-Seidel, Galerkin and rediscretized coarse operators, Neumann conditions with a null space |
 
 ## Quick start
 
 ```sh
 git clone https://github.com/caidao22/oxpetsc && cd oxpetsc
-cargo run --release --no-default-features --example ex2 -- -ksp_type cg -pc_type jacobi -ksp_monitor
+cargo run --release --no-default-features --example ksp-poisson -- -ksp_type cg -pc_type jacobi -ksp_monitor
 ```
 
 `--no-default-features` builds without MPI and needs no system libraries; it also leaves out the
@@ -228,8 +228,8 @@ must be on `LD_LIBRARY_PATH` at run time (BoomerAMG in `f32` needs one built wit
 `MPI_PKG_CONFIG`, and needs `libclang`:
 
 ```sh
-cargo build --release --example ex19
-mpiexec -n 4 target/release/examples/ex19 -da_refine 6 -log_view
+cargo build --release --example snes-cavity
+mpiexec -n 4 target/release/examples/snes-cavity -da_refine 6 -log_view
 ```
 
 To use oxpetsc in your own crate (it is not on crates.io yet):
@@ -264,7 +264,7 @@ read; `-options_left false` turns the warning off.
 
 ### Solving a linear system
 
-[`oxpetsc/examples/ex2.rs`](oxpetsc/examples/ex2.rs) is the complete program. Its core:
+[`oxpetsc/examples/ksp-poisson.rs`](oxpetsc/examples/ksp-poisson.rs) is the complete program. Its core:
 
 ```rust
 let layout = Layout::from_global(comm, m * n)?;
@@ -304,7 +304,7 @@ the CUDA `lib64` directory on `LD_LIBRARY_PATH`.
 - Finite element residuals, AD Jacobians, and AD products run on the device, added
   atomically in one launch (or by cell colors, for sums that repeat), from the model compiled
   to PTX (`oxpetsc_build::fe_models`; see `oxpetsc/build.rs` and
-  [`ex12`](oxpetsc/examples/ex12)), with field split in CUDA memory.
+  [`fe-poisson`](oxpetsc/examples/fe-poisson)), with field split in CUDA memory.
 - Time stepping (`oxpetsc-ts`) runs on the device for grid models (`oxpetsc_build::ode_models`)
   and finite element models (`fe_time_models`, with costs through `fe_time_models_with_costs`):
   implicit stages, adjoints, tangents, Hessian-vector products, parameter gradients, and cost
@@ -314,7 +314,7 @@ the CUDA `lib64` directory on `LD_LIBRARY_PATH`.
 - Pointwise residuals run on the device with their AD Jacobians and products, bit for bit as
   on the CPU. The residual lives in a file of its own, which the program includes as a module
   and the build script also compiles for the GPU (`oxpetsc_build::point_functions`; see
-  `oxpetsc/build.rs` and [`ex19`](oxpetsc/examples/ex19)); this needs `rustup target add
+  `oxpetsc/build.rs` and [`snes-cavity`](oxpetsc/examples/snes-cavity)); this needs `rustup target add
   nvptx64-nvidia-cuda` and `rustup component add llvm-bitcode-linker`.
 - With an MPI that reports CUDA support, ghost exchanges pass device buffers to MPI
   (`-gpu_aware_mpi (auto|on|off)`).

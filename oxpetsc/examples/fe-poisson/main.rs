@@ -10,8 +10,8 @@
 //! test checks the discretization at the exact solution instead of solving. The solver reads the
 //! -snes_, -ksp_, and -pc_ options. The mesh is partitioned over the processes. For example:
 //!
-//!   ex12 -dm_plex_filename square.msh -petscspace_degree 2 -snes_monitor -pc_type lu
-//!   mpiexec -n 4 ex12 -dm_plex_filename cube.msh -ksp_type cg -pc_type jacobi
+//!   fe-poisson -dm_plex_filename square.msh -petscspace_degree 2 -snes_monitor -pc_type lu
+//!   mpiexec -n 4 fe-poisson -dm_plex_filename cube.msh -ksp_type cg -pc_type jacobi
 
 //!
 //! With `-device cuda` (feature `cuda`), the model in `poisson.rs`, which `build.rs` also
@@ -105,7 +105,7 @@ fn main() -> Result<()> {
     oxpetsc::load_device_kernels(oxpetsc::device_kernels!(poisson));
     let options = env.options();
     let comm = env.world();
-    options.section("ex12");
+    options.section("fe-poisson");
     let file: String = options.read("dm_plex_filename", String::new(), "Gmsh mesh file")?;
     let degree = options.read("petscspace_degree", 1, "polynomial degree (1 or 2)")?;
     let run_type: String = options.read("run_type", "full".to_owned(), "full or test")?;
@@ -138,7 +138,10 @@ fn main() -> Result<()> {
         (ScalarType::F64, 3) => run::<f64, 3>(&env, &mesh, degree, &model, test)?,
         (ScalarType::F32, 2) => run::<f32, 2>(&env, &mesh, degree, &model, test)?,
         (ScalarType::F32, 3) => run::<f32, 3>(&env, &mesh, degree, &model, test)?,
-        (_, d) => bail!(Unsupported, "ex12 runs on 2-D and 3-D meshes, not {d}-D"),
+        (_, d) => bail!(
+            Unsupported,
+            "fe-poisson runs on 2-D and 3-D meshes, not {d}-D"
+        ),
     }
     env.finalize()
 }

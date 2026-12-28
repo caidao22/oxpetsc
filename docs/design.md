@@ -258,7 +258,7 @@ G1 and G2 come before M3.
   method with the `bt` and `basic` line searches and PETSc's convergence test. `oxpetsc-mat`
   gains `FdColoring` (MatFDColoring, with the `wp` and `ds` step rules) and `oxpetsc-ksp` gains
   FGMRES.
-- `oxpetsc/examples/ex19` ports SNES ex19, the driven cavity. Over 108 configurations (three
+- `oxpetsc/examples/snes-cavity` ports SNES ex19, the driven cavity. Over 108 configurations (three
   grids; ILU(0), Jacobi, and block Jacobi; GMRES and FGMRES; both line searches and quadratic and
   cubic backtracking; both step rules; matrix-free; Grashof numbers up to 1e5; 1, 2, and 4
   processes), the convergence reasons, Newton and linear iteration counts, and line search steps
@@ -269,9 +269,9 @@ G1 and G2 come before M3.
   `-snes_mf_operator` builds the preconditioner from the Jacobian matrix, and a problem without
   a matrix gets the first. Both PETSc step rules (`-mat_mffd_type
   wp|ds`) are implemented. In 27 ex19 configurations all steps equal C's.
-- `ex14.rs` ports SNES ex14, the Bratu problem in 3-D, with its exact Jacobian, finite
+- `snes-bratu-3d.rs` ports SNES ex14, the Bratu problem in 3-D, with its exact Jacobian, finite
   differences with coloring, AD, and matrix-free. Over 90 configurations (three grids, 1, 2, and 4
-  processes) all steps equal C's. `ex78.rs` ports SNES ex78, `u'' = f` on a periodic 1-D grid, in
+  processes) all steps equal C's. `snes-periodic-1d.rs` ports SNES ex78, `u'' = f` on a periodic 1-D grid, in
   30 configurations. Its source is an eigenvector of the operator, so one Krylov step solves each
   system; the comparison checks the periodic coupling and colorings rather than the solvers. C
   attaches a constant null space; oxpetsc did not have one until M5, and the results agreed
@@ -461,7 +461,7 @@ G1 and G2 come before M3.
   `Dual<T, 1>`; a greedy coloring of the pattern serves `-snes_jacobian fd`. Tests check the AD
   Jacobian and products against central differences for 1 to 3 coupled components, P1 and P2,
   in 2-D and 3-D, and convergence rates 2 and 3 for P1 and P2.
-- `ex12.rs` ports SNES ex12 with Dirichlet conditions on the whole boundary, the default,
+- `fe-poisson` ports SNES ex12 with Dirichlet conditions on the whole boundary, the default,
   analytic, 4-Laplacian, and ball problems, and `-run_type test`. On Gmsh meshes of the square
   and cube, coarse and fine, it matches C in 68 configurations on one process: SNES and KSP
   norms, and the L2 error and residuals at the exact solution, to 1e-6 or better. Solvers are
@@ -493,7 +493,7 @@ G1 and G2 come before M3.
   and `J^{-T}` serve, and AD differentiates the facet terms with the cell's. Tests check the
   derivatives of nonlinear facet terms with `f0` and `f1`, and the plane strain uniaxial state
   under a traction to 1e-11 for P1 and P2; `fe-check` repeats them on 1 to 4 processes.
-- `ex17.rs` ports SNES ex17: vector Laplacian and elasticity with quadratic and
+- `fe-elasticity` ports SNES ex17: vector Laplacian and elasticity with quadratic and
   trigonometric solutions, uniform strain, a mass problem, and the axial problem, with
   `-dmsnes_check` (error, residual, and Taylor test at the exact solution). It matches C in 144
   configurations: LU on one process, coarse and fine meshes, and CG with Jacobi on 1, 2, and 4
@@ -513,7 +513,7 @@ G1 and G2 come before M3.
   CN, RK, ARKIMEX, and BDF, consistent and lumped, in the unit tests and in `fe-check` on 1 to
   4 processes. `Ts::solve_monitored` calls a monitor with the problem at each step, and
   `-ts_type euler` is forward Euler.
-- `ex45.rs` ports TS ex45 (heat equation) with its four solutions, `-dmts_check`,
+- `fe-heat` ports TS ex45 (heat equation) with its four solutions, `-dmts_check`,
   `-ts_monitor_error`, and `-explicit` with the lumped or consistent mass. It matches C in 172
   configurations: BE and CN with LU on one process on coarse and fine meshes, CG with Jacobi
   on 1, 2, and 4 processes, and forward Euler and RK4 with the lumped mass. C's explicit
@@ -689,7 +689,7 @@ G1 and G2 come before M3.
   function norm at the default `-snes_rtol 1e-8`; the finite element benchmarks now pass
   `-snes_rtol 1e-6`, sum the iterations over the solves, stop Jacobi solves at 300 iterations
   as ex2's large grid does (ex12 and ex17), and run rows over 30 seconds once.
-- Finite volumes (decision 22; section 16, choices 19 and 20): `ex11.rs` ports TS ex11's
+- Finite volumes (decision 22; section 16, choices 19 and 20): `fv-advection.rs` ports TS ex11's
   advection and shallow water (Rusanov and HLL fluxes) with `-ts_type ssp` (PETSc's `rks2`,
   `rks3`, and `rk104`, with adjoints, which C's TSSSP lacks). It matches C on the triangle
   and quadrilateral Gmsh squares, an annulus of triangles (`annulus.msh`), and C's own box, in
@@ -708,7 +708,7 @@ G1 and G2 come before M3.
   on all sides; upwind, minmod least squares with Rusanov and with HLL): whole runs take 0.13
   to 0.28 of C's time on 1, 2, and 4 processes, steps 0.07 to 0.26, and residuals (C's
   `TSFunctionEval`, our `FVResidual`) 0.06 to 0.26.
-- Field split (decision 23; section 16, choice 21): `ex62.rs` ports SNES ex62 (Stokes) with
+- Field split (decision 23; section 16, choice 21): `fe-stokes` ports SNES ex62 (Stokes) with
   Taylor-Hood P2-P1 and Q2-Q1 on the Gmsh squares and cubes. It matches C in 215
   configurations on 1, 2, and 4 processes: additive and multiplicative splits, Schur
   factorizations `diag` (scaled either way), `lower`, `upper`, and `full`, preconditioners

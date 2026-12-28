@@ -361,9 +361,9 @@ def main():
         check=True)
     target = root / "target" / ("gpu" if gpu else "")
     features = ["--features", "oxpetsc/cuda"] if gpu else []
-    subprocess.run(["cargo", "build", "-q", "--release", "--example", example, "--target-dir",
+    subprocess.run(["cargo", "build", "-q", "--release", "--example", compare_util.RUST[example], "--target-dir",
                     str(target), *features], cwd=root, check=True)
-    ox = target / "release" / "examples" / example
+    ox = target / "release" / "examples" / compare_util.RUST[example]
     c_gpu, ox_gpu = ("-dm_vec_type cuda -dm_mat_type aijcusparse", "-device cuda") if gpu else ("", "")
 
     def run(program, np, options):

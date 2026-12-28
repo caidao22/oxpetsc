@@ -28,7 +28,7 @@ preconditioners listed below run there. Data moves to the host only when the pro
 A residual written as a `PointFunction` or `FeModel` is stable Rust. The build script
 (`oxpetsc-build`) compiles the file that holds it to PTX, and the program loads it with
 `load_device_kernels(device_kernels!(file))`. The same source runs on the host. See
-`oxpetsc/examples/ex19` for a complete program.
+`oxpetsc/examples/snes-cavity` for a complete program.
 
 ## Options
 

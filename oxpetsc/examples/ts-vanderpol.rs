@@ -9,7 +9,7 @@
 //! Options: -mu (default 1000), -implicitform (default true: Crank-Nicolson; false: RK),
 //! -imexform (ARKIMEX), and the -ts_, -snes_, -ksp_, and -pc_ options. For example:
 //!
-//!   ex20adj -ts_type cn -ts_time_step 0.001 -mu 100000 -ts_max_steps 15
+//!   ts-vanderpol -ts_type cn -ts_time_step 0.001 -mu 100000 -ts_max_steps 15
 
 use oxpetsc::cfmt::fmt_g_point;
 use oxpetsc::{Env, GridOde, Model, Params, Patch, Result, Scalar, Terms, Ts, TsType, bail};
@@ -36,7 +36,7 @@ fn main() -> Result<()> {
     let env = Env::init()?;
     let options = env.options();
     let comm = env.world();
-    options.section("ex20adj");
+    options.section("ts-vanderpol");
     let mu = options.read("mu", 1.0e3, "stiffness parameter")?;
     let implicit = options.read("implicitform", true, "Crank-Nicolson, or RK if false")?;
     let imex = options.read("imexform", false, "ARKIMEX")?;

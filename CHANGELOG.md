@@ -4,6 +4,10 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ## Unreleased
 
+### Changed
+
+- The examples have descriptive names, grouped by prefix (`ksp-`, `snes-`, `ts-`, `fe-`, `fv-`), with an index in `oxpetsc/examples/README.md`. Each doc comment names the PETSc tutorial it ports; the compare and benchmark scripts still take PETSc's names (`ex2`, `ex19`, ...).
+
 ### Added
 
 - `-ts_cost_device auto|require` for finite element costs: a cost without GPU code warns once (`auto`) or is an error (`require`). Terminal costs of grid models run on the GPU, and the transposes of the adjoint stay in CUDA memory on one process.

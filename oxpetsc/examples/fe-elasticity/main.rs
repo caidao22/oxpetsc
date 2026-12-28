@@ -15,8 +15,8 @@
 //! strain uniaxial state; C's ex17 states it with the other sign of `u_x` and is not compared.
 //! The other problems have the exact solution on the whole boundary. For example:
 //!
-//!   ex17 -dm_plex_filename square.msh -sol_type elas_quad -displacement_petscspace_degree 2
-//!   ex17 -dm_plex_filename box.msh -sol_type elas_axial_disp -pc_type lu -dmsnes_check
+//!   fe-elasticity -dm_plex_filename square.msh -sol_type elas_quad -displacement_petscspace_degree 2
+//!   fe-elasticity -dm_plex_filename box.msh -sol_type elas_axial_disp -pc_type lu -dmsnes_check
 //!
 //! With `-device cuda` (feature `cuda`), the model in `elasticity.rs`, which `build.rs` also
 //! compiles for GPUs, assembles residuals, Jacobians, and products on the device.
@@ -155,7 +155,7 @@ fn main() -> Result<()> {
     // The model's GPU code, for -device cuda.
     oxpetsc::load_device_kernels(oxpetsc::device_kernels!(elasticity));
     let options = env.options();
-    options.section("ex17");
+    options.section("fe-elasticity");
     let file: String = options.read("dm_plex_filename", String::new(), "Gmsh mesh file")?;
     let degree = options.read(
         "displacement_petscspace_degree",
@@ -201,7 +201,7 @@ fn main() -> Result<()> {
         }
         (_, d) => bail!(
             Unsupported,
-            "ex17 runs this problem on 2-D meshes, not {d}-D"
+            "fe-elasticity runs this problem on 2-D meshes, not {d}-D"
         ),
     }
     env.finalize()

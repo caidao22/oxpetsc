@@ -12,8 +12,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 mpiexec=${MPIEXEC:-mpiexec}
 features=oxpetsc/cuda
 [[ -n ${HYPRE_DIR:-} ]] && features+=,oxpetsc/hypre
-(cd "$root" && cargo build -q --release --example ex2 --features "$features")
-ox=$root/target/release/examples/ex2
+(cd "$root" && cargo build -q --release --example ksp-poisson --features "$features")
+ox=$root/target/release/examples/ksp-poisson
 configs=(
   "-pc_type jacobi" "-pc_type none" "-ksp_type cg -pc_type jacobi" "-ksp_type cg -pc_type none"
   "-pc_type bjacobi -sub_pc_type jacobi" "-ksp_gmres_restart 5 -pc_type none"

@@ -11,7 +11,7 @@
 //! -ts_adjoint_view_solution (print the gradient), the -da_ options, and the -ts_, -snes_,
 //! -ksp_, and -pc_ options. For example:
 //!
-//!   mpiexec -n 2 ex5adj -ts_max_steps 10 -ts_monitor -ts_adjoint_monitor -da_grid_x 20 -da_grid_y 20
+//!   mpiexec -n 2 ts-grayscott -ts_max_steps 10 -ts_monitor -ts_adjoint_monitor -da_grid_x 20 -da_grid_y 20
 
 use oxpetsc::cfmt::fmt_g_point;
 use oxpetsc::{
@@ -89,7 +89,7 @@ fn main() -> Result<()> {
     oxpetsc::load_device_kernels(oxpetsc::device_kernels!(grayscott));
     let options = env.options();
     let comm = env.world();
-    options.section("ex5adj");
+    options.section("ts-grayscott");
     let forward_only = options.read("forwardonly", false, "no adjoint")?;
     let implicit = options.read("implicitform", true, "Crank-Nicolson, or RK if false")?;
     let view_gradient = options.read("ts_adjoint_view_solution", false, "print the gradient")?;
