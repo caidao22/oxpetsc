@@ -24,6 +24,8 @@ pub(crate) enum Kind<'v, T> {
     Stage(Part, f64, &'v [T]),
     /// The mass.
     Mass,
+    /// `Stage` with `z` in CUDA memory at this address.
+    StageDev(Part, f64, u64),
 }
 
 /// Whether `x` is in CUDA memory.
@@ -111,6 +113,7 @@ impl<'a, 'v, M, T: RealScalar> PointFn<'a, 'v, M, T> {
                 a
             }
             Kind::Mass => OdeArgs::new(t, 0.0, OdeKind::Mass, o),
+            Kind::StageDev(..) => unreachable!("stages in CUDA memory run on the device"),
         };
         args.params = params.as_ptr();
         args.nparams = params.len() as u64;
@@ -282,7 +285,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
     ) -> Result<()> {
         self.evaluations += 1;
         let _e = log_event!("TSFunctionEval");
-        if is_device(x) {
+        if is_device(x) || matches!(kind, Kind::StageDev(..)) {
             return self.eval_device(t, kind, x, out);
         }
         let f = self.point(t, kind);
@@ -298,16 +301,13 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         x: &Vector<T>,
         out: &mut Vector<T>,
     ) -> Result<()> {
-        let okind = match kind {
-            Kind::Slope(p) => OdeKind::Slope(p),
-            Kind::Mass => OdeKind::Mass,
-            Kind::Stage(..) => {
-                bail!(
-                    Unsupported,
-                    "implicit methods on the GPU are not available yet"
-                )
-            }
-        };
+        self.prepare_device(t, kind)?;
+        let dev = self.device.as_mut().expect("made by prepare_device");
+        dev.residual(self.da, x, out)
+    }
+
+    /// The device function, made if need be, with the bytes of `kind` at time `t` set.
+    fn prepare_device(&mut self, t: f64, kind: Kind<'_, T>) -> Result<()> {
         let o = &self.owned;
         let owned = [
             o.xs,
@@ -317,7 +317,16 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
             o.ym() as GlobalIndex,
             o.zm() as GlobalIndex,
         ];
-        let mut args = OdeArgs::<T>::new(t, 0.0, okind, owned);
+        let mut args = match kind {
+            Kind::Slope(p) => OdeArgs::<T>::new(t, 0.0, OdeKind::Slope(p), owned),
+            Kind::Mass => OdeArgs::new(t, 0.0, OdeKind::Mass, owned),
+            Kind::StageDev(p, shift, z) => {
+                let mut a = OdeArgs::new(t, shift, OdeKind::Stage(p), owned);
+                a.z = z as *const T;
+                a
+            }
+            Kind::Stage(..) => bail!(Unsupported, "the stage's vector is not in CUDA memory"),
+        };
         args.nparams = self.params.len() as u64;
         if self.device.is_none() {
             let words = function_words(self.model, args);
@@ -331,8 +340,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
             )
         };
         args.params = dev.params_ptr() as *const f64;
-        dev.set_function(&function_words(self.model, args))?;
-        dev.residual(self.da, x, out)
+        dev.set_function(&function_words(self.model, args))
     }
 
     /// The transposed Jacobian of the kind at `x`, formed explicitly (design decision 10).
@@ -765,6 +773,21 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         x: &mut Vector<T>,
     ) -> Result<SnesInfo> {
         let evaluations = Cell::new(self.evaluations);
+        if matches!(kind, Kind::StageDev(..)) {
+            let da = self.da;
+            self.prepare_device(t, kind)?;
+            let dev = self.device.as_mut().expect("made by prepare_device");
+            let mut stage = DeviceStage::<T, D> {
+                da,
+                dev: RefCell::new(dev),
+                evaluations: &evaluations,
+                ad: &mut self.ad,
+                jac: &mut self.jac,
+            };
+            let info = snes.solve(&mut stage, x);
+            self.evaluations = evaluations.get();
+            return info;
+        }
         let mut stage = StageFn::<_, _, D> {
             da: self.da,
             f: self.point(t, kind),
@@ -826,6 +849,66 @@ impl<M: Model<D>, T: RealScalar, const D: usize> NonlinearProblem<T>
     }
 }
 
+/// An implicit stage in CUDA memory as a nonlinear problem: `StageFn` over the device
+/// function, whose bytes were set for the stage.
+struct DeviceStage<'p, 'a, T: RealScalar, const D: usize> {
+    da: &'a Da,
+    dev: RefCell<&'p mut DeviceFun<T>>,
+    evaluations: &'p Cell<usize>,
+    ad: &'p mut AdJacobian<T>,
+    jac: &'p mut CsrMat<T>,
+}
+
+impl<T: RealScalar, const D: usize> NonlinearProblem<T> for DeviceStage<'_, '_, T, D> {
+    fn layout(&self) -> &Arc<Layout> {
+        self.da.layout()
+    }
+
+    fn residual(&self, x: &Vector<T>, out: &mut Vector<T>) -> Result<()> {
+        self.evaluations.set(self.evaluations.get() + 1);
+        self.dev.borrow_mut().residual(self.da, x, out)
+    }
+
+    fn matrix(&self) -> Option<&CsrMat<T>> {
+        Some(self.jac)
+    }
+
+    fn jacobian(&mut self, x: &Vector<T>) -> Result<()> {
+        self.dev.borrow_mut().jacobian::<D>(self.ad, x, self.jac)
+    }
+
+    fn coloring(&self) -> Option<Vec<u32>> {
+        Some(self.da.coloring())
+    }
+
+    fn product(&self, x: &Vector<T>, a: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        self.dev.borrow_mut().product(self.da, x, a, y)
+    }
+
+    fn hierarchy(&self) -> Option<Arc<dyn oxpetsc_ksp::Hierarchy<T>>> {
+        Some(Arc::new(self.da.clone()))
+    }
+}
+
+/// The kind of a stage, on the device if its vector is there.
+fn stage_kind_any<T: RealScalar>(s: Stage<'_, T>) -> Result<Kind<'_, T>> {
+    match device_address(s.z) {
+        Some(z) => Ok(Kind::StageDev(s.part, s.shift, z)),
+        None => stage_kind(s),
+    }
+}
+
+/// The device address of `x`'s entries, `None` in host memory.
+fn device_address<T: RealScalar>(x: &Vector<T>) -> Option<u64> {
+    #[cfg(feature = "cuda")]
+    return x.device_ptr();
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = x;
+        None
+    }
+}
+
 fn stage_kind<T: RealScalar>(s: Stage<'_, T>) -> Result<Kind<'_, T>> {
     Ok(Kind::Stage(s.part, s.shift, s.z.cpu()?))
 }
@@ -849,13 +932,17 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
     fn has_algebraic(&mut self, t: f64, u: &Vector<T>) -> Result<bool> {
         let mut m = u.duplicate();
         self.eval_kind(t, Kind::Mass, u, &mut m)?;
-        let mut zeros = [m.cpu()?.iter().filter(|&&v| v == T::zero()).count() as f64];
+        let mut zeros = [m.host_view().iter().filter(|&&v| v == T::zero()).count() as f64];
         u.comm().all_reduce_in_place(&mut zeros, ReduceOp::Sum)?;
         Ok(zeros[0] > 0.0)
     }
 
     fn eval(&mut self, t: f64, f: Fun<'_, T>, x: &Vector<T>, out: &mut Vector<T>) -> Result<()> {
-        self.eval_kind(t, fun_kind(f)?, x, out)
+        let kind = match f {
+            Fun::Stage(s) => stage_kind_any(s)?,
+            f => fun_kind(f)?,
+        };
+        self.eval_kind(t, kind, x, out)
     }
 
     fn tangent_eval(
@@ -877,7 +964,7 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
         stage: Stage<'_, T>,
         x: &mut Vector<T>,
     ) -> Result<SnesInfo> {
-        self.solve_kind(snes, t, stage_kind(stage)?, x)
+        self.solve_kind(snes, t, stage_kind_any(stage)?, x)
     }
 
     fn jacobian(&mut self, t: f64, stage: Stage<'_, T>, x: &Vector<T>) -> Result<&CsrMat<T>> {

@@ -123,6 +123,48 @@ impl<R: RealScalar> DeviceFun<R> {
     }
 }
 
+impl<R: RealScalar> DeviceFun<R> {
+    /// `y = J(x) a` for the function as set, as `AdProduct::apply`. Collective.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if the vectors are not in CUDA memory.
+    #[track_caller]
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    pub fn product(
+        &mut self,
+        da: &Da,
+        x: &Vector<R>,
+        a: &Vector<R>,
+        y: &mut Vector<R>,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        return self.inner.points.product(da, x, a, y);
+        #[cfg(not(feature = "cuda"))]
+        bail!(Unsupported, "oxpetsc was built without the cuda feature")
+    }
+
+    /// Fills `mat` with the Jacobian of the function as set at `x`, as `AdJacobian::compute`.
+    /// Collective.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` if the vectors are not in CUDA memory.
+    #[track_caller]
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    pub fn jacobian<const D: usize>(
+        &mut self,
+        ad: &crate::AdJacobian<R>,
+        x: &Vector<R>,
+        mat: &mut oxpetsc_mat::CsrMat<R>,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        return self.inner.points.jacobian::<D>(ad, x, mat);
+        #[cfg(not(feature = "cuda"))]
+        bail!(Unsupported, "oxpetsc was built without the cuda feature")
+    }
+}
+
 /// `values`, or one zero if there are none: device arrays are not empty.
 #[cfg(feature = "cuda")]
 fn pad(values: &[f64]) -> Vec<f64> {
