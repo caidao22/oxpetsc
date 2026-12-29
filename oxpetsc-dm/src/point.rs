@@ -89,7 +89,7 @@ impl Da {
             "the vector does not belong to this grid"
         );
         self.global_to_local(x, local)?;
-        let out = f.cpu_mut()?;
+        let mut out = f.host_view_mut();
         let walk = Walk::new(self);
         let strides = walk.ghosted_strides();
         let (o, g) = (walk.owned, walk.ghosted);

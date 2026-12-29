@@ -866,15 +866,10 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
         let d = match d {
             Ok(d) => d,
             Err(e) if e.kind() == oxpetsc_core::ErrorKind::Unsupported => {
-                static WARNED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if x.comm().rank() == 0 && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
-                    eprintln!(
-                        "oxpetsc: cost {ty} has no GPU code (register it with \
-                         fe_time_models_with_costs); its passes run on the host"
-                    );
-                }
+                oxpetsc_core::note_host_fallback(
+                    x.comm(),
+                    &format!("the cost {ty} has no GPU code"),
+                );
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -892,6 +887,19 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
     /// them with its own seed (with `seeds`).
     #[cfg(feature = "cuda")]
     fn bc_depends(&self, t: f64, dp: Option<&[f64]>, seeds: bool) -> bool {
+        let depends = self.bc_depends_on(t, dp, seeds);
+        if depends {
+            let comm = self.space.layout().comm();
+            oxpetsc_core::note_host_fallback(
+                comm,
+                "the cost passes with Dirichlet values that depend on the parameters",
+            );
+        }
+        depends
+    }
+
+    #[cfg(feature = "cuda")]
+    fn bc_depends_on(&self, t: f64, dp: Option<&[f64]>, seeds: bool) -> bool {
         let depends = |bc: &[Dual<T, 1>], bct: &[Dual<T, 1>]| {
             bc.iter()
                 .chain(bct)

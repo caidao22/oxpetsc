@@ -260,3 +260,24 @@ impl std::fmt::Debug for Device {
         d.finish()
     }
 }
+
+/// Tells (in debug builds only) that `what` runs on the host although the program uses a
+/// device: once per `what`, from rank 0 of `comm`. Release builds say nothing; the copies
+/// show in `-log_view`. The build never changes what the program computes (design section 15).
+pub fn note_host_fallback(comm: &crate::Comm, what: &str) {
+    #[cfg(debug_assertions)]
+    {
+        static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        if comm.rank() == 0 {
+            let mut seen = SEEN
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !seen.iter().any(|w| w == what) {
+                eprintln!("oxpetsc: {what}; it runs on the host");
+                seen.push(what.to_owned());
+            }
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (comm, what);
+}

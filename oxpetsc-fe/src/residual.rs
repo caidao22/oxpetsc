@@ -277,7 +277,7 @@ impl<'a, T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize>
     /// preconditioner's term if `pre`.
     fn fill_jacobian(&self, u: &Vector<T>, j: &mut CsrMat<T>, pre: bool) -> Result<()> {
         let mut local = self.local.borrow_mut();
-        self.space.ghosted(u.cpu()?, &mut local.0)?;
+        self.space.ghosted(&u.host_view(), &mut local.0)?;
         let u = &local.0;
         match (C * (1 + D)).next_multiple_of(4) {
             4 => self.assemble_jacobian::<4>(u, j, pre),
@@ -352,9 +352,9 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
             return d.residual(self.space, u, f, None);
         }
         let mut local = self.local.borrow_mut();
-        self.space.ghosted(u.cpu()?, &mut local.0)?;
+        self.space.ghosted(&u.host_view(), &mut local.0)?;
         let u = &local.0;
-        let f = f.cpu_mut()?;
+        let mut f = f.host_view_mut();
         f.fill(T::zero());
         self.assemble_residual(|i| u[i], |b| b, |i, v| f[i] += v);
         Ok(())
@@ -435,10 +435,10 @@ impl<T: RealScalar, M: FeModel<C, D>, const C: usize, const D: usize> NonlinearP
         }
         let mut local = self.local.borrow_mut();
         let (u_local, a_local) = &mut *local;
-        self.space.ghosted(u.cpu()?, u_local)?;
-        self.space.ghosted(a.cpu()?, a_local)?;
+        self.space.ghosted(&u.host_view(), u_local)?;
+        self.space.ghosted(&a.host_view(), a_local)?;
         let (u, a) = (&*u_local, &*a_local);
-        let y = y.cpu_mut()?;
+        let mut y = y.host_view_mut();
         y.fill(T::zero());
         self.assemble_residual(
             |i| Dual::<T, 1>::new(u[i], [a[i]]),

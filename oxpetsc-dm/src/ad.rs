@@ -384,13 +384,19 @@ pub struct AdProduct<T: RealScalar> {
 }
 
 impl<T: RealScalar> AdProduct<T> {
-    /// Prepares products of functions on `da`.
+    /// Prepares products of functions on `da`. The dual values live in host memory, so the
+    /// vectors of a product may be in CUDA memory (copied in and out).
     pub fn new(da: &Da) -> Self {
+        let da = if da.layout().space() == oxpetsc_core::MemSpace::Host {
+            da.clone()
+        } else {
+            da.on_host().expect("a host grid of the same shape")
+        };
         AdProduct {
-            da: da.clone(),
             xa: da.global_vector(),
             f: da.global_vector(),
             local: da.local_vec(),
+            da,
         }
     }
 
@@ -410,19 +416,20 @@ impl<T: RealScalar> AdProduct<T> {
         a: &Vector<T>,
         y: &mut Vector<T>,
     ) -> Result<()> {
-        let layout = self.da.layout();
+        let n = self.da.layout().local_size();
         ensure!(
-            [x, a, &*y].iter().all(|v| v.layout().same(layout)),
+            [x, a, &*y].iter().all(|v| v.layout().local_size() == n),
             Incompatible,
             "the vectors do not belong to this grid"
         );
         let _e = log_event!("MatMultAD");
-        for ((d, &v), &w) in self.xa.cpu_mut()?.iter_mut().zip(x.cpu()?).zip(a.cpu()?) {
+        let (x, a) = (x.host_view(), a.host_view());
+        for ((d, &v), &w) in self.xa.cpu_mut()?.iter_mut().zip(&*x).zip(&*a) {
             *d = Dual::new(v, [w]);
         }
         self.da
             .eval_points(fun, &self.xa, &mut self.f, &mut self.local)?;
-        for (v, d) in y.cpu_mut()?.iter_mut().zip(self.f.cpu()?) {
+        for (v, d) in y.host_view_mut().iter_mut().zip(self.f.cpu()?) {
             *v = d.derivatives()[0];
         }
         Ok(())

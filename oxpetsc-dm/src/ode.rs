@@ -59,6 +59,26 @@ impl<R: RealScalar> DeviceFun<R> {
         Ok(None)
     }
 
+    /// Whether the program has a device but model `M` has no GPU code, so that the model runs
+    /// on the host (with a debug note).
+    #[must_use]
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    pub fn runs_on_host<M: 'static, const D: usize>(da: &Da) -> bool {
+        #[cfg(feature = "cuda")]
+        if da.comm().device().cuda().is_some() {
+            match crate::device::find_in::<M, D>(true) {
+                Ok(Some(_)) => return false,
+                Ok(None) => oxpetsc_core::note_host_fallback(
+                    da.comm(),
+                    &format!("the model {} has no GPU code", std::any::type_name::<M>()),
+                ),
+                Err(why) => oxpetsc_core::note_host_fallback(da.comm(), &why),
+            }
+            return true;
+        }
+        false
+    }
+
     /// As [`new`](Self::new) for the cost `C` (`oxpetsc_build::ode_models_with_costs`), with
     /// `words` the bytes of its `CostFn`; `None` also if `C` has no GPU code, where the host
     /// evaluates it.
@@ -80,7 +100,13 @@ impl<R: RealScalar> DeviceFun<R> {
             };
             match crate::device::find_in::<C, D>(false) {
                 Ok(Some(found)) => Self::bind(cuda, da, words, params, 0.0, found).map(Some),
-                Ok(None) => Ok(None),
+                Ok(None) => {
+                    oxpetsc_core::note_host_fallback(
+                        da.comm(),
+                        &format!("the cost {} has no GPU code", std::any::type_name::<C>()),
+                    );
+                    Ok(None)
+                }
                 Err(why) => bail!(Unsupported, "{why}"),
             }
         }

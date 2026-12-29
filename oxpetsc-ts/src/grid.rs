@@ -279,6 +279,9 @@ pub struct GridOde<'a, T: RealScalar, M, const D: usize> {
     terminal: bool,
     // Vectors that are one at component `k` of each point and zero elsewhere, for sums.
     masks: Vec<Vector<T>>,
+    // Whether the model has no GPU code although vectors are in CUDA memory: everything runs on
+    // host copies (design decision 36).
+    host_only: bool,
 }
 
 impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M, D> {
@@ -295,7 +298,9 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
             "the model has {D} values per point; the grid has {}",
             da.dof()
         );
+        let host_only = DeviceFun::<T>::runs_on_host::<M, D>(da);
         Ok(GridOde {
+            host_only,
             da,
             model,
             params,
@@ -312,6 +317,36 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
             cost_funs: Vec::new(),
             terminal: false,
             masks: Vec::new(),
+        })
+    }
+
+    /// Whether the kind at `x` runs on the device.
+    fn on_device(&self, x: &Vector<T>, kind: &Kind<'_, T>) -> bool {
+        !self.host_only && (is_device(x) || matches!(kind, Kind::StageDev(..)))
+    }
+
+    /// The kind of a stage: on the device if its vector is there and the model runs there, else
+    /// with `z` in host memory (`hold` keeps a copy).
+    fn stage_kind_any<'v>(
+        &self,
+        s: Stage<'v, T>,
+        hold: &'v mut Option<oxpetsc_vec::HostView<'v, T>>,
+    ) -> Result<Kind<'v, T>> {
+        if self.host_only {
+            let z = hold.insert(s.z.host_view());
+            return Ok(Kind::Stage(s.part, s.shift, &z[..]));
+        }
+        stage_kind_any(s)
+    }
+
+    fn fun_kind<'v>(
+        &self,
+        f: Fun<'v, T>,
+        hold: &'v mut Option<oxpetsc_vec::HostView<'v, T>>,
+    ) -> Result<Kind<'v, T>> {
+        Ok(match f {
+            Fun::Slope(part) => Kind::Slope(part),
+            Fun::Stage(s) => self.stage_kind_any(s, hold)?,
         })
     }
 
@@ -333,7 +368,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
     ) -> Result<()> {
         self.evaluations += 1;
         let _e = log_event!("TSFunctionEval");
-        if is_device(x) || matches!(kind, Kind::StageDev(..)) {
+        if self.on_device(x, &kind) {
             return self.eval_device(t, kind, x, out);
         }
         let f = self.point(t, kind);
@@ -412,7 +447,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
 
     /// Fills the matrix with the Jacobian of the kind at `x`, on the device if `x` is there.
     fn fill_jacobian(&mut self, t: f64, kind: Kind<'_, T>, x: &Vector<T>) -> Result<()> {
-        if is_device(x) || matches!(kind, Kind::StageDev(..)) {
+        if self.on_device(x, &kind) {
             self.prepare_device(t, kind)?;
             let dev = self.device.as_mut().expect("made by prepare_device");
             return dev.jacobian::<D>(&self.ad, x, &mut self.jac);
@@ -446,7 +481,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         if self.params.is_empty() {
             return Ok(());
         }
-        if is_device(x) || matches!(kind, Kind::StageDev(..)) {
+        if self.on_device(x, &kind) {
             // dF/dp_k is the product with the tangent e_k of the parameters and none of the state.
             let (zero, mut out) = (x.duplicate(), x.duplicate());
             for k in 0..self.params.len() {
@@ -743,7 +778,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         out: &mut Vector<T>,
     ) -> Result<()> {
         self.evaluations += 1;
-        if is_device(x) || matches!(kind, Kind::StageDev(..)) {
+        if self.on_device(x, &kind) {
             let dz = match tan.dz {
                 Some(v) => match device_address(v) {
                     Some(a) => Some(a),
@@ -827,7 +862,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         x: &Vector<T>,
         dx: &Vector<T>,
     ) -> Result<(&CsrMat<T>, &CsrMat<T>)> {
-        if is_device(x) || matches!(kind, Kind::StageDev(..)) {
+        if self.on_device(x, &kind) {
             let dz = match tan.dz {
                 Some(v) => match device_address(v) {
                     Some(a) => Some(a),
@@ -870,7 +905,7 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
         if self.params.is_empty() {
             return Ok(());
         }
-        if is_device(x) || matches!(kind, Kind::StageDev(..)) {
+        if self.on_device(x, &kind) {
             let dz = match tan.dz {
                 Some(v) => match device_address(v) {
                     Some(a) => Some(a),
@@ -1202,13 +1237,6 @@ fn stage_kind<T: RealScalar>(s: Stage<'_, T>) -> Result<Kind<'_, T>> {
     Ok(Kind::Stage(s.part, s.shift, s.z.cpu()?))
 }
 
-fn fun_kind<T: RealScalar>(f: Fun<'_, T>) -> Result<Kind<'_, T>> {
-    Ok(match f {
-        Fun::Slope(part) => Kind::Slope(part),
-        Fun::Stage(s) => stage_kind_any(s)?,
-    })
-}
-
 impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for GridOde<'_, T, M, D> {
     fn layout(&self) -> &Arc<Layout> {
         self.da.layout()
@@ -1219,7 +1247,7 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
     }
 
     fn second_order_on_device(&self) -> bool {
-        true
+        !self.host_only
     }
 
     fn has_algebraic(&mut self, t: f64, u: &Vector<T>) -> Result<bool> {
@@ -1231,10 +1259,8 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
     }
 
     fn eval(&mut self, t: f64, f: Fun<'_, T>, x: &Vector<T>, out: &mut Vector<T>) -> Result<()> {
-        let kind = match f {
-            Fun::Stage(s) => stage_kind_any(s)?,
-            f => fun_kind(f)?,
-        };
+        let mut hold = None;
+        let kind = self.fun_kind(f, &mut hold)?;
         self.eval_kind(t, kind, x, out)
     }
 
@@ -1247,7 +1273,9 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
         dx: &Vector<T>,
         out: &mut Vector<T>,
     ) -> Result<()> {
-        self.tangent_kind(t, fun_kind(f)?, tan, x, dx, out)
+        let mut hold = None;
+        let kind = self.fun_kind(f, &mut hold)?;
+        self.tangent_kind(t, kind, tan, x, dx, out)
     }
 
     fn solve_stage(
@@ -1257,11 +1285,15 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
         stage: Stage<'_, T>,
         x: &mut Vector<T>,
     ) -> Result<SnesInfo> {
-        self.solve_kind(snes, t, stage_kind_any(stage)?, x)
+        let mut hold = None;
+        let kind = self.stage_kind_any(stage, &mut hold)?;
+        self.solve_kind(snes, t, kind, x)
     }
 
     fn jacobian(&mut self, t: f64, stage: Stage<'_, T>, x: &Vector<T>) -> Result<&CsrMat<T>> {
-        self.jacobian_kind(t, stage_kind_any(stage)?, x)
+        let mut hold = None;
+        let kind = self.stage_kind_any(stage, &mut hold)?;
+        self.jacobian_kind(t, kind, x)
     }
 
     fn transposed_jacobian(
@@ -1270,7 +1302,9 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
         stage: Stage<'_, T>,
         x: &Vector<T>,
     ) -> Result<&CsrMat<T>> {
-        self.transposed_kind(t, stage_kind_any(stage)?, x)
+        let mut hold = None;
+        let kind = self.stage_kind_any(stage, &mut hold)?;
+        self.transposed_kind(t, kind, x)
     }
 
     fn dual_transposed_jacobians(
@@ -1281,7 +1315,9 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
         x: &Vector<T>,
         dx: &Vector<T>,
     ) -> Result<(&CsrMat<T>, &CsrMat<T>)> {
-        self.dual_transposed_kind(t, stage_kind_any(stage)?, tan, x, dx)
+        let mut hold = None;
+        let kind = self.stage_kind_any(stage, &mut hold)?;
+        self.dual_transposed_kind(t, kind, tan, x, dx)
     }
 
     fn stage_param_add(
@@ -1293,7 +1329,9 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
         w: &Vector<T>,
         mu: &mut [f64],
     ) -> Result<()> {
-        self.param_kind_add(t, stage_kind_any(stage)?, x, alpha, w, mu)
+        let mut hold = None;
+        let kind = self.stage_kind_any(stage, &mut hold)?;
+        self.param_kind_add(t, kind, x, alpha, w, mu)
     }
 
     fn stage_param_dual(
@@ -1307,7 +1345,9 @@ impl<T: RealScalar, M: Model<D> + 'static, const D: usize> TimeProblem<T> for Gr
         w: (&Vector<T>, &Vector<T>),
         mu: (&mut [f64], &mut [f64]),
     ) -> Result<()> {
-        self.param_kind_dual(t, stage_kind_any(stage)?, tan, x, dx, alpha, w, mu)
+        let mut hold = None;
+        let kind = self.stage_kind_any(stage, &mut hold)?;
+        self.param_kind_dual(t, kind, tan, x, dx, alpha, w, mu)
     }
 
     fn mass_transposed(

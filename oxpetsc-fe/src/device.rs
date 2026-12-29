@@ -65,7 +65,8 @@ impl<R: RealScalar> OnDevice<R> {
             };
         }
         if let OnDevice::Unavailable(why) = &*st {
-            bail!(Unsupported, "{why}");
+            oxpetsc_core::note_host_fallback(space.mesh().comm(), why);
+            return Ok(None);
         }
         Ok(RefMut::filter_map(st, |s| match s {
             OnDevice::Yes(p) => Some(&mut **p),

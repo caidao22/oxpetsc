@@ -29,7 +29,7 @@ pub use oxpetsc_kernel::scalar;
 pub use mpi_sys;
 
 pub use comm::{Comm, CommData, DataKind, Exchange, RawExchange, ReduceOp};
-pub use device::{Device, GpuAwareMpi, MatMultKernel, MemSpace};
+pub use device::{Device, GpuAwareMpi, MatMultKernel, MemSpace, note_host_fallback};
 pub use env::{Env, EnvBuilder, ThreadLevel};
 pub use error::{Error, ErrorKind, Result, ResultExt};
 pub use options::{FromOption, Options, Prefixed};

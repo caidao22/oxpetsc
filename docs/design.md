@@ -1331,6 +1331,36 @@ G1 and G2 come before M3.
     the solves: at 300x300, faer's relaxed Cholesky solves in 0.95 of our time, and relaxing
     ours helps there but slows 1000x1000 by 18 percent.
 
+36. **Decided: a callback without GPU code runs on the host; debug builds say so** (2026-12-28).
+    One rule for every component: when the program has a device and a user's callback (a SNES
+    residual or Jacobian, a cost, or a model's Dirichlet values in a cost pass) has no GPU code, the library copies
+    the state to the host, calls it, and copies the result back. The solver stays on the device.
+    - Release builds say nothing. The copies show in `-log_view` as host-device copies per event.
+      Debug builds print one line per callback on rank 0 (`oxpetsc_core::note_host_fallback`),
+      so a fallback you did not mean to make is easy to find. The two builds compute the same
+      result; only the message differs. There is no run-time option and no error mode: an error would
+      make a program work in release and fail in debug.
+    - Tried and works: `GridResidual` and `FeResidual` with no GPU code under `-device cuda`
+      (snes-bratu-3d as it is; fe-poisson with its kernel load removed; 1 and 2 processes). The
+      residual, and the AD Jacobian on the host, run on host copies; the matrix and the
+      Krylov solver stay on the device. The iteration counts equal the host's, norms agree to
+      about 8 digits.
+    - Also works: grid TS models with no GPU code (`GridOde`, ts-grayscott with its kernel load
+      removed: forward and adjoint, Crank-Nicolson and RK, 1 and 2 processes; the output is
+      identical to the host's) and FE models (fe-heat, backward Euler).
+      `GridOde` finds out once, at construction, that the model has no GPU code and then takes
+      its host branches, with the stage's `z` copied to the host. `AdProduct` keeps its dual
+      values on a host grid. The FE adjoint, tangents, Hessian products, and cost passes with
+      no GPU code run too (gpu-fe-ts-check with its kernel loads removed: 8 runs on 1 and 2
+      processes, a debug build notes each model and cost).
+    - An error stays for what cannot run: a vector not in CUDA memory, a precondition that is
+      not set up for the device, or a precision the kernels do not take. These are `Unsupported` or `ArgWrong`.
+    - The alternatives were `-device_fallback host|warn|error`, which every component would
+      read (the test could then ask for `error`), and a counter for tests. A test no longer
+      proves that a registered cost stays on the device; `-log_view` shows its copies.
+    - New fallbacks go through `note_host_fallback`, and nothing else adds an option, a warning,
+      or a public function for GPU behavior without an entry here.
+
 34. **Decided: FE assembly in CUDA memory, by atomic adds** (2026-12-23). With `-device
     cuda`, `FeResidual` evaluates the residual, the AD product, and the AD Jacobian on the
     device from the model compiled to PTX, as grids do (decision 20).

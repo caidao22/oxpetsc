@@ -138,7 +138,8 @@ impl<'a, T: RealScalar, F: PointFunction<D>, const D: usize> GridResidual<'a, T,
             };
         }
         if let OnDevice::Unavailable(why) = &*state {
-            oxpetsc_core::bail!(Unsupported, "{why}");
+            oxpetsc_core::note_host_fallback(self.da.comm(), why);
+            return Ok(None);
         }
         Ok(std::cell::RefMut::filter_map(state, |s| match s {
             OnDevice::Yes(p) => Some(&mut **p),

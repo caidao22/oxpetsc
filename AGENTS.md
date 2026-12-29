@@ -24,6 +24,10 @@ Read before working:
   command that uses C PETSc. Never infer or change the architecture.
 - Keep the M1 results and status in `docs/design.md` and `README.md` current when measurements
   or features change.
+- GPU work follows design decision 36: a callback without GPU code runs on the host (debug
+  builds print one line through `note_host_fallback`, release builds are silent); an error is for
+  what cannot run. Do not add an option, warning, or public function for GPU behavior without
+  an entry in section 15 first.
 - Do not run benchmarks at the same time as other heavy jobs, since they disturb the timing.
 
 ## Local setup
