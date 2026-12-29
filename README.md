@@ -310,7 +310,7 @@ the CUDA `lib64` directory on `LD_LIBRARY_PATH`.
   implicit stages, adjoints, tangents, Hessian-vector products, parameter gradients, and cost
   integrals. On a 240,000-node finite element model (1 process), the adjoint takes 4.3 s and a
   Hessian product 8.0 s, against 8.8 s and 27.5 s on the host. A model or cost without GPU code
-  runs on the host, with a warning for a cost.
+  runs on the host; a debug build prints one line.
 - Pointwise residuals run on the device with their AD Jacobians and products, bit for bit as
   on the CPU. The residual lives in a file of its own, which the program includes as a module
   and the build script also compiles for the GPU (`oxpetsc_build::point_functions`; see

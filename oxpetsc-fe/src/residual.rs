@@ -591,8 +591,8 @@ mod tests {
         fn eval<S: Scalar>(&self, p: &QuadPoint<S, 2, 2>, r: &mut Integrands<S, 2, 2>) {
             let (mu, lambda, g) = (S::from_f64(self.mu), S::from_f64(self.lambda), &p.grad);
             r.f1 = std::array::from_fn(|c| std::array::from_fn(|d| mu * (g[c][d] + g[d][c])));
-            for c in 0..2 {
-                r.f1[c][c] += lambda * (g[0][0] + g[1][1]);
+            for (c, row) in r.f1.iter_mut().enumerate() {
+                row[c] += lambda * (g[0][0] + g[1][1]);
             }
         }
         fn boundary<S: Scalar>(

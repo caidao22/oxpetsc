@@ -69,8 +69,8 @@ impl Stokes {
 impl<const C: usize, const D: usize> FeModel<C, D> for Stokes {
     fn eval<S: Scalar>(&self, p: &QuadPoint<S, C, D>, r: &mut Integrands<S, C, D>) {
         self.viscous(p, r);
-        for c in 0..D {
-            r.f1[c][c] -= p.u[D];
+        for (c, row) in r.f1.iter_mut().enumerate().take(D) {
+            row[c] -= p.u[D];
         }
         let mu = S::from_f64(self.mu);
         let dm1 = S::from_f64((D - 1) as f64);
@@ -78,8 +78,8 @@ impl<const C: usize, const D: usize> FeModel<C, D> for Stokes {
             Solution::Quadratic => {
                 let four = S::from_f64(4.0);
                 r.f0[0] = dm1 * four * mu - S::one();
-                for c in 1..D {
-                    r.f0[c] = four * mu - S::one();
+                for v in r.f0.iter_mut().take(D).skip(1) {
+                    *v = four * mu - S::one();
                 }
             }
             Solution::Trig => {
@@ -95,8 +95,8 @@ impl<const C: usize, const D: usize> FeModel<C, D> for Stokes {
             }
         }
         r.f0[D] = S::zero();
-        for d in 0..D {
-            r.f0[D] -= p.grad[d][d];
+        for (d, g) in p.grad.iter().enumerate().take(D) {
+            r.f0[D] -= g[d];
         }
     }
 

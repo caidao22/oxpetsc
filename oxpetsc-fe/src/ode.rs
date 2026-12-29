@@ -454,9 +454,9 @@ impl<'a, T: RealScalar, M: FeTimeModel<C, D>, const C: usize, const D: usize>
             if mode == Mode::Lumped {
                 // The basis sums to one, so the row sums are the integrals of the basis.
                 for (n, &phi) in pt.phi.iter().enumerate() {
-                    for k in 0..C {
+                    for (k, &m) in eq.mass.iter().enumerate().take(C) {
                         let j = n * C + k;
-                        re[j] += S::from_f64(pt.w * phi) * eq.mass[k] * ve[j];
+                        re[j] += S::from_f64(pt.w * phi) * m * ve[j];
                     }
                 }
             }
