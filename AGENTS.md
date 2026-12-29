@@ -168,8 +168,7 @@ selects the launcher.
   takes 1.7 s; `CUDA_CACHE_MAXSIZE` raises the 256 MB default). Terminal
   costs of grid models run on the device too (a flag in `CostArgs`), and `Transposer` moves
   values in CUDA memory when no entry goes to another process (`MatCopyToHost` in the FE
-  adjoint 5 times less, `MatTranspose` 1.8 times). `-ts_cost_device require` makes a cost
-  without GPU code an error.
+  adjoint 5 times less, `MatTranspose` 1.8 times).
 - FE on the GPU is done (decision 34): residuals, AD Jacobians, and AD products by atomic adds
   in one launch (`-fe_device_assembly colors` for repeatable sums), `FeOde`, mixed spaces,
   and field split in CUDA memory; sparse product patterns by our own
