@@ -6,6 +6,8 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ### Changed
 
+- Vector reductions (dot, norm, multiple dots) dispatch to AVX2 at run time on x86-64, with a fixed lane count, so results do not depend on the CPU.
+- GPU kernels compile for Volta (`sm_70`) and later; Pascal is no longer supported, since current Rust's NVPTX backend dropped `sm_60`.
 - The examples have descriptive names, grouped by prefix (`ksp-`, `snes-`, `ts-`, `fe-`, `fv-`), with an index in `oxpetsc/examples/README.md`. Each doc comment names the PETSc tutorial it ports; the compare and benchmark scripts still take PETSc's names (`ex2`, `ex19`, ...).
 
 ### Added

@@ -132,19 +132,61 @@ fn dev<U: Scalar>(v: &Vector<U>) -> &DevVec {
 }
 
 /// Partial sums per SIMD lane, so the compiler can vectorize reductions without reordering
-/// floating-point additions itself.
-const LANES: usize = 8;
+/// floating-point additions itself. The sums of one or two vectors take 128 bytes of lanes
+/// (16 doubles): AVX2 adds have a latency of 4 cycles and issue 2 per cycle, so 4 or more
+/// accumulators keep them busy. More vectors take 64 bytes each, to stay within 16 registers.
+/// The lane count, not the instruction set, fixes the order of the sums, so every CPU gets
+/// the same result.
+fn lane_bytes(vectors: usize) -> usize {
+    if vectors <= 2 { 128 } else { 64 }
+}
+
+/// Calls `$f::<..., L>($args)` with `L` lanes of `$bytes` bytes of the entry size `$size`.
+macro_rules! with_lanes {
+    ($bytes:expr, $size:expr, $f:ident::<$($g:ty),*>($($a:expr),*)) => {
+        match $bytes / $size {
+            32 => $f::<$($g,)* 32>($($a),*),
+            16 => $f::<$($g,)* 16>($($a),*),
+            4 => $f::<$($g,)* 4>($($a),*),
+            _ => $f::<$($g,)* 8>($($a),*),
+        }
+    };
+}
 
 /// The products `sum_i x[i] conj(y[i])` for `N` vectors in one pass over `x`.
 pub(crate) fn dots<T: Scalar, const N: usize>(x: &[T], ys: [&[T]; N]) -> [T; N] {
     assert!(ys.iter().all(|y| y.len() == x.len()));
-    let mut acc = [[T::zero(); LANES]; N];
-    let body = x.len() - x.len() % LANES;
-    for i in (0..body).step_by(LANES) {
-        let c = &x[i..i + LANES];
+    with_lanes!(
+        lane_bytes(N),
+        std::mem::size_of::<T>(),
+        dots_dispatch::<T, N>(x, ys)
+    )
+}
+
+fn dots_dispatch<T: Scalar, const N: usize, const L: usize>(x: &[T], ys: [&[T]; N]) -> [T; N] {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { dots_avx2::<T, N, L>(x, ys) };
+    }
+    dots_kernel::<T, N, L>(x, ys)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dots_avx2<T: Scalar, const N: usize, const L: usize>(x: &[T], ys: [&[T]; N]) -> [T; N] {
+    dots_kernel::<T, N, L>(x, ys)
+}
+
+#[inline(always)]
+fn dots_kernel<T: Scalar, const N: usize, const L: usize>(x: &[T], ys: [&[T]; N]) -> [T; N] {
+    let mut acc = [[T::zero(); L]; N];
+    let body = x.len() - x.len() % L;
+    for i in (0..body).step_by(L) {
+        let c = &x[i..i + L];
         for (a, y) in acc.iter_mut().zip(&ys) {
-            let y = &y[i..i + LANES];
-            for l in 0..LANES {
+            let y = &y[i..i + L];
+            for l in 0..L {
                 a[l] += c[l] * y[l].conj();
             }
         }
@@ -161,11 +203,35 @@ pub(crate) fn dots<T: Scalar, const N: usize>(x: &[T], ys: [&[T]; N]) -> [T; N] 
 
 /// `sum_i |x[i]|^2`, with partial sums per lane as [`dots`].
 pub(crate) fn sum_sqr<T: Scalar>(x: &[T]) -> T::Real {
-    let mut acc = [<T::Real as Scalar>::zero(); LANES];
-    let chunks = x.chunks_exact(LANES);
+    with_lanes!(
+        lane_bytes(1),
+        std::mem::size_of::<T::Real>(),
+        sum_sqr_dispatch::<T>(x)
+    )
+}
+
+fn sum_sqr_dispatch<T: Scalar, const L: usize>(x: &[T]) -> T::Real {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { sum_sqr_avx2::<T, L>(x) };
+    }
+    sum_sqr_kernel::<T, L>(x)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sum_sqr_avx2<T: Scalar, const L: usize>(x: &[T]) -> T::Real {
+    sum_sqr_kernel::<T, L>(x)
+}
+
+#[inline(always)]
+fn sum_sqr_kernel<T: Scalar, const L: usize>(x: &[T]) -> T::Real {
+    let mut acc = [<T::Real as Scalar>::zero(); L];
+    let chunks = x.chunks_exact(L);
     let rest = chunks.remainder();
     for c in chunks {
-        for l in 0..LANES {
+        for l in 0..L {
             acc[l] += c[l].abs_sqr();
         }
     }
@@ -190,9 +256,10 @@ pub(crate) fn max_abs<T: Scalar>(x: &[T]) -> T::Real {
 }
 
 /// Pairwise sum of the lanes.
-fn lanes_sum<T: Scalar>(a: &[T; LANES]) -> T {
+#[inline(always)]
+fn lanes_sum<T: Scalar, const L: usize>(a: &[T; L]) -> T {
     let mut v = *a;
-    let mut w = LANES;
+    let mut w = L;
     while w > 1 {
         w /= 2;
         for l in 0..w {

@@ -122,8 +122,8 @@ selects the launcher.
   (`Da::create_matrix`, and the AD Jacobian's positions). ex19 matches C's CUDA build in 126
   configurations; totals 0.22 to 0.47 of C's, SNESSolve 0.23 to 0.37, Jacobian 0.02 to 0.07.
   CUDA Graphs are not done: fused smoother steps cut the launches instead (design section 15).
-- Known gaps: VecNorm and VecMDot are up to 1.3 times slower than OpenBLAS (memory access, not
-  vector width). The ex2 matrix product is up to 7 percent slower on 2 and 4 processes. In ex19,
+- Known gaps: VecMDot takes up to 1.12 of C's time at sizes beyond the cache (C uses BLAS gemv);
+  reductions dispatch to AVX2 at run time (16 lanes, plain adds) and match OpenBLAS in cache. The ex2 matrix product is up to 7 percent slower on 2 and 4 processes. In ex19,
   the function evaluation is 1.4 to 1.8 times slower, under 1 percent of the time.
 - M3 is done: `oxpetsc-ts` with models (decision 11), RK, DIRK, and ARKIMEX tableaux, BDF,
   PETSc's `basic` controller, and discrete adjoints from a per-step tape (decision 10), with
