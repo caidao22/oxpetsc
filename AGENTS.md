@@ -102,7 +102,7 @@ selects the launcher.
   Jacobi in CUDA memory (`-device cuda`, `cuda` feature). ex2 runs its Krylov solvers on the GPU
   with the host's iteration counts and matches C PETSc's CUDA build in 108 configurations.
   KSPSolve takes 0.82 to 0.94 of C's time. Products use cuSPARSE, or the CPU's order with
-  `-device_mat_mult cpu_order`. VecMDot (1.09 to 1.32) is slower than C's. NCCL reductions
+  `-device_mat_mult cpu_order`. VecMDot (1.07 to 1.15 on one process) is slower than C's. NCCL reductions
   are left for a machine with several GPUs.
 - G3 is done (decision 19): multigrid in CUDA memory and GPU-aware MPI. Setup and
   cycle run on the device: Galerkin products (SpGEMM pattern, values in the host's order, bit
@@ -123,7 +123,7 @@ selects the launcher.
   configurations; totals 0.22 to 0.47 of C's, SNESSolve 0.23 to 0.37, Jacobian 0.02 to 0.07.
   CUDA Graphs are not done: fused smoother steps cut the launches instead (design section 15).
 - Known gaps: VecMDot takes up to 1.12 of C's time at sizes beyond the cache (C uses BLAS gemv);
-  reductions dispatch to AVX2 at run time (16 lanes, plain adds) and match OpenBLAS in cache. The ex2 matrix product is up to 7 percent slower on 2 and 4 processes. In ex19,
+  reductions dispatch to AVX2 at run time (16 lanes, plain adds) and match OpenBLAS in cache. The ex2 matrix product is up to 4 percent slower on 2 and 4 processes. In ex19,
   the function evaluation is 1.4 to 1.8 times slower, under 1 percent of the time.
 - M3 is done: `oxpetsc-ts` with models (decision 11), RK, DIRK, and ARKIMEX tableaux, BDF,
   PETSc's `basic` controller, and discrete adjoints from a per-step tape (decision 10), with

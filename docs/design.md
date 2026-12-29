@@ -226,10 +226,13 @@ G1 and G2 come before M3.
   the oxpetsc solve takes 0.94 to 1.05 of the C time. With PETSc's own loops in VecMDot
   (`-vec_mdot_use_gemv 0`) the range is 0.82 to 1.03.
 - oxpetsc is faster in the ILU(0) solves (0.84 to 0.92 of the C time) and in VecMDot against
-  PETSc's own loops (0.67 to 0.99). It is slower than OpenBLAS in VecNorm (1.17 to 1.32 at
-  1000x1000) and in VecMDot through gemv (1.05 to 1.14). The matrix product is up to 9 percent
-  slower on 2 and 4 processes. More partial-sum lanes or AVX-512 code do not close the gap to
-  OpenBLAS. The gap remains on 32 MB vectors, which both read from memory.
+  PETSc's own loops (0.67 to 0.99). Reductions dispatch to AVX2 at run time (16 lanes
+  for one or two vectors, 8 for more, plain adds, so results do not depend on the CPU); with that
+  VecNorm takes 0.79 to 0.99 of C's time and VecMDot through gemv 0.95 to 1.12 (the
+  microbenchmark against `ddot` was 0.64 to 0.98 in cache and 0.93 to 0.97 on 4 to 64 million
+  entries). Before it, the baseline SSE2 kernel was 1.17 to 1.32 slower at 1000x1000: the gap
+  was vector width and accumulators, not memory access. The matrix product takes up to 1.04
+  of C's time on 2 and 4 processes (one run each; it was 9 percent in earlier measurements).
 - Assembly buckets entries by row and sorts each row, and skips the bucket copy when entries come
   in row order. It sizes the CSR arrays exactly. On 1000x1000 it takes 0.06 s instead of 0.30 s,
   and the total time of ex2 is 0.98 to 1.02 of the C time on 1, 2, and 4 processes.
@@ -1688,7 +1691,7 @@ this one has one. GPU-aware MPI came in G3.
 - Timing on one RTX 3090 (`GPU=1 scripts/bench.py ex2`), 300 iterations on 1000x1000 and
   2000x2000 grids: totals 1.00 to 1.09 of C, KSPSolve 0.82 to 0.89 with CG and 0.90 to 0.94
   with GMRES. With `-log_view_gpu_time` on both, VecMAXPY takes 0.87 to 0.89 of C's time and
-  Jacobi and VecNorm less; VecMDot takes 1.09 to 1.32. MatMult takes 1.14 to 1.40, of which
+  Jacobi and VecNorm less; VecMDot takes 1.07 to 1.15 (one process; reduction grids sized to what the device holds at once (the occupancy of each kernel) fill whole waves, which took dots8 from 95 to 86 microseconds on 1000x1000, 760 to 837 GB/s, and norms 20 percent less). MatMult takes 1.14 to 1.40, of which
   the first product, which starts cuSPARSE and copies the matrix, is most: without it, MatMult
   takes 1.05 of C's time on the 1000x1000 grid. C starts cuSPARSE with the device, outside
   MatMult. The CPU-order kernel took 1.26 to 1.37, since each thread reads its row's values with

@@ -18,8 +18,6 @@ use std::sync::{Arc, OnceLock};
 const MODULE: &str = "oxpetsc_vec";
 /// Threads per block.
 const NT: u32 = 256;
-/// Most blocks in a reduction, so its order depends only on the length.
-const MAX_REDUCE_BLOCKS: u64 = 1024;
 /// Vectors in one pass of `dots` and of `maxpy`, as `DOTS` and `MAXPY` in the kernels.
 const DOTS: usize = 8;
 const MAXPY: usize = 32;
@@ -119,7 +117,9 @@ template <int K, class T> __device__ __forceinline__ void dots_k(const T* x, int
   __shared__ T sh[K][NT];
   T a[K];
   for (int j = 0; j < K; j++) a[j] = mk<T>(0, 0);
-  LOOP(i, n) {
+  const u64 st = (u64)blockDim.x * gridDim.x;
+  u64 i = blockIdx.x * (u64)blockDim.x + threadIdx.x;
+  for (; i < n; i += st) {
     T xi = x[i];
 #pragma unroll
     for (int j = 0; j < K; j++) if (j < k) a[j] = a[j] + xi * conjv(((const T*)p.y[j])[i]);
@@ -1001,25 +1001,29 @@ impl DevVec {
         }
     }
 
-    /// The number of blocks of a reduction, which depends only on the length.
-    fn reduce_blocks(&self) -> u32 {
-        (self.len as u64)
-            .div_ceil(u64::from(NT))
-            .clamp(1, MAX_REDUCE_BLOCKS) as u32
+    /// The number of blocks of a reduction with the kernel `f`: no more than the device holds at
+    /// once, so that no last wave is left part empty, and no more than the length needs.
+    fn reduce_blocks(&self, f: &CudaFunction) -> u32 {
+        let per = f
+            .occupancy_max_active_blocks_per_multiprocessor(NT, 0, None)
+            .map_or(4, |b| u64::from(b.max(1)));
+        let most = self.cuda.multiprocessors().unwrap_or(64) as u64 * per;
+        (self.len as u64).div_ceil(u64::from(NT)).clamp(1, most) as u32
     }
 
     /// Runs `first`, which writes `k` rows of partials of type `S` at the address it gets, one
-    /// per block of [`DevVec::reduce_blocks`], reduces each row with `second` into one value, and
+    /// per block of [`DevVec::reduce_blocks`] for the kernel `f`, reduces each row with `second` into one value, and
     /// copies the values to the host.
     fn reduce<S: Copy + Default>(
         &self,
+        f: &CudaFunction,
         first: impl FnOnce(u64, u32) -> std::result::Result<(), DriverError>,
         second: &str,
         second_args: impl FnOnce(Arg, i32, Arg) -> Vec<Arg>,
         k: usize,
         to_host: impl FnOnce(&CudaSlice<u8>) -> std::result::Result<Vec<S>, DriverError>,
     ) -> Result<Vec<S>> {
-        let g = self.reduce_blocks();
+        let g = self.reduce_blocks(f);
         let stream = self.cuda.stream();
         let size = std::mem::size_of::<S>();
         // SAFETY: the kernels write the partials and the results before anything reads them.
@@ -1055,11 +1059,13 @@ impl DevVec {
     /// The local sums of the partials that `first` writes, `k` of them.
     fn sums<T: Scalar>(
         &self,
+        f: &CudaFunction,
         first: impl FnOnce(u64, u32) -> std::result::Result<(), DriverError>,
         k: usize,
     ) -> Result<Vec<T>> {
         let second = format!("rsum_{}", self.kind.suffix());
         self.reduce(
+            f,
             first,
             &second,
             |p, g, o| vec![p, Arg::I32(g), o],
@@ -1075,7 +1081,11 @@ impl DevVec {
             return Ok(Vec::new());
         }
         let size = std::mem::size_of::<T>() as u64;
+        // The grid is that of the widest kernel for any number of vectors, so that a product
+        // gives the same value alone or in a group.
+        let widest = self.kernel(&format!("dots{DOTS}"));
         self.sums(
+            &widest,
             |part, g| {
                 for (c, group) in ys.chunks(DOTS).enumerate() {
                     let mut p = DotArgs { y: [0; DOTS] };
@@ -1112,7 +1122,7 @@ impl DevVec {
             a.push(Arg::U64(part));
             self.run(&f, g, &a)
         };
-        Ok(self.sums::<T>(first, 1)?[0])
+        Ok(self.sums::<T>(&f, first, 1)?[0])
     }
 
     /// The sum over the entries of `(|y - x| / (atol + rtol max(|x|, |y|)))^2`.
@@ -1133,7 +1143,7 @@ impl DevVec {
             )
         };
         let rargs = |p, g, o| vec![p, Arg::I32(1), Arg::I32(g), o];
-        let v = self.reduce::<T::Real>(first, &second, rargs, 1, |out| {
+        let v = self.reduce::<T::Real>(&f, first, &second, rargs, 1, |out| {
             self.values::<T::Real>(out, 1)
         })?;
         Ok(v[0])
@@ -1158,7 +1168,7 @@ impl DevVec {
             )
         };
         let rargs = |p, g, o| vec![p, Arg::I32(code), Arg::I32(g), o];
-        let v = self.reduce::<T::Real>(first, &second, rargs, 1, |out| {
+        let v = self.reduce::<T::Real>(&f, first, &second, rargs, 1, |out| {
             self.values::<T::Real>(out, 1)
         })?;
         Ok(v[0])

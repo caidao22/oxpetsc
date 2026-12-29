@@ -6,6 +6,7 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ### Changed
 
+- GPU reductions (dots, norms) launch as many blocks as the device holds at once (from the occupancy of each kernel), so the last wave is not left part empty: VecMDot kernels take 0.9 of the time, norms 0.8. The order of the sums now depends on the GPU model, so results can differ in the last digits between models; on one GPU they are repeatable.
 - Vector reductions (dot, norm, multiple dots) dispatch to AVX2 at run time on x86-64, with a fixed lane count, so results do not depend on the CPU.
 - GPU kernels compile for Volta (`sm_70`) and later; Pascal is no longer supported, since current Rust's NVPTX backend dropped `sm_60`.
 - The examples have descriptive names, grouped by prefix (`ksp-`, `snes-`, `ts-`, `fe-`, `fv-`), with an index in `oxpetsc/examples/README.md`. Each doc comment names the PETSc tutorial it ports; the compare and benchmark scripts still take PETSc's names (`ex2`, `ex19`, ...).
