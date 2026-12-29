@@ -79,6 +79,35 @@ a.mult(&x, &mut y)?;
 Matrices that come from a grid (`Da`) or a mesh are created for you, with their patterns known.
 A matrix keeps its pattern across assemblies, so later setups of a solver recompute values only.
 
+## Dense matrices
+
+`DenseMat` holds a matrix that is dense: each process stores its rows in every column. It suits
+small and medium sizes, such as a Schur complement, a reduced model, or a coarse operator.
+Products gather the whole vector. `lu` factors the matrix by partial pivoting, and the factors
+solve for any number of right-hand sides. With `-device cuda` the products and the factorization
+run on the GPU (cuSOLVER), and the matrix is copied there on first use.
+
+```rust
+# extern crate oxpetsc;
+use oxpetsc::{DenseMat, Env, Layout, Operator, Result, Vector};
+
+# fn main() -> Result<()> {
+let env = Env::init()?;
+let layout = Layout::from_global(env.world(), 4)?;
+// The entry (i, j) is given by a function of the global indices.
+let a = DenseMat::<f64>::from_fn(&layout, &layout, |i, j| {
+    if i == j { 4.0 } else { 1.0 / (1.0 + i.abs_diff(j) as f64) }
+})?;
+let mut b = Vector::new(&layout);
+b.set(1.0);
+let mut x = Vector::new(&layout);
+a.lu()?.solve(&b, &mut x)?;
+let mut r = Vector::new(&layout);
+a.apply(&x, &mut r)?;
+# env.finalize()
+# }
+```
+
 ## Precision
 
 Vectors and matrices are generic in the scalar, so a program runs in single precision by

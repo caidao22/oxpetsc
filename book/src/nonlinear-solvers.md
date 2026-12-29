@@ -71,9 +71,20 @@ residual can treat the boundary itself, as above.
 | `-snes_monitor` | print the residual norm at each Newton step |
 | `-snes_rtol`, `-snes_atol`, `-snes_max_it` | convergence tests |
 | `-snes_jacobian ad\|fd` | exact Jacobian by automatic differentiation (default) or finite differences |
+| `-snes_ksp_ew` | Eisenstat-Walker forcing terms (see below) |
 | `-pc_type mg` | geometric multigrid on the grid's own hierarchy |
 
 The complete list is in the [options index](options-index.md).
+
+## Forcing terms
+
+By default every Newton step solves its linear system to the `Ksp`'s `rtol`. Early steps do not
+need that accuracy: the Newton direction is poor anyway. `-snes_ksp_ew` chooses the tolerance of
+each step by Eisenstat and Walker's formula, loose at first and tighter as the residual falls,
+which saves Krylov iterations on hard problems. `-snes_ksp_ew_version 1|2|3|4` picks the
+formula (the default is PETSc's), and `-snes_ksp_ew_rtol0`, `-snes_ksp_ew_rtolmax`, and
+`-snes_ksp_ew_gamma` set its constants. In code, `Snes::set_eisenstat_walker(Some(EisenstatWalker::default()))`
+does the same. The `Ksp`'s `rtol` is restored when the solve ends.
 
 ## What else the problem provides
 
