@@ -350,11 +350,11 @@ fn compile(out: &Path, source: &Path, stem: &str, items: &[Item]) -> Result<Path
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        // PTX for Pascal and later, which the driver compiles for the device at run time; ISA
-        // 6.0 for the jump tables of matches.
+        // PTX for Volta and later, which the driver compiles for the device at run time; ISA
+        // 7.0 for the jump tables of matches.
         .env(
             "CARGO_ENCODED_RUSTFLAGS",
-            "-Ctarget-cpu=sm_60\x1f-Ctarget-feature=+ptx60",
+            "-Ctarget-cpu=sm_70\x1f-Ctarget-feature=+ptx70\x1f-Cunsafe-allow-abi-mismatch=target-cpu",
         )
         .output()
         .map_err(|e| format!("cannot run cargo: {e}"))?;
