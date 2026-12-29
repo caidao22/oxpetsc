@@ -36,9 +36,7 @@ impl<T: Scalar> CsrMat<T> {
     /// `flags`, whether each row does.
     fn same_rows(&self, flags: bool) -> (usize, Vec<bool>) {
         #[cfg(feature = "cuda")]
-        if !self.on_host()
-            && let Some(cuda) = self.comm().device().cuda()
-        {
+        if let Some(cuda) = self.comm().device().cuda().filter(|_| !self.on_host()) {
             let (copy, parts) = self.device_parts();
             let (count, f) = copy
                 .same_rows(cuda, &parts, flags)
@@ -91,8 +89,8 @@ impl<T: Scalar> NodeBlocks<T> {
             entries += (w[1] - w[0]) * (w[1] - w[0]);
         }
         #[cfg(feature = "cuda")]
-        if let Some(cuda) = a.comm().device().cuda()
-            && matches!(oxpetsc_vec::cuda::suffix::<T>(), Some('s' | 'd'))
+        if let Some(cuda) = (a.comm().device().cuda())
+            .filter(|_| matches!(oxpetsc_vec::cuda::suffix::<T>(), Some('s' | 'd')))
         {
             let (copy, parts) = a.device_parts();
             let device = copy

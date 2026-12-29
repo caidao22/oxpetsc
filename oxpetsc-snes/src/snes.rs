@@ -642,7 +642,7 @@ impl<T: Scalar> Snes<T> {
                 let rediscretize = self.ksp.mg().is_some_and(|mg| {
                     mg.config().coarse_operators == CoarseOperators::Rediscretize
                 });
-                if rediscretize && let Some(mg) = self.ksp.mg_mut() {
+                if let Some(mg) = self.ksp.mg_mut().filter(|_| rediscretize) {
                     let method = match &*mode {
                         Mode::Coloring(fd) => {
                             let (error_rel, umin) = fd.parameters();

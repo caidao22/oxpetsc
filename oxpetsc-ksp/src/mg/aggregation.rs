@@ -597,12 +597,13 @@ fn aggregate(
     for i in 0..nl {
         if state[i] == ROOT as u64 {
             agg[i] = gid(i) as u64;
-        } else if state[i] == REMOVED as u64
-            && let Some(&r) = adj[ptr[i]..ptr[i + 1]]
+        } else if state[i] == REMOVED as u64 {
+            if let Some(&r) = adj[ptr[i]..ptr[i + 1]]
                 .iter()
                 .find(|&&j| state[j] == ROOT as u64)
-        {
-            agg[i] = gid(r) as u64;
+            {
+                agg[i] = gid(r) as u64;
+            }
         }
     }
     exchange(&mut agg)?;

@@ -81,8 +81,8 @@ impl<T: Scalar> Sum<T> {
             return Ok(());
         }
         #[cfg(feature = "cuda")]
-        if let Some(cuda) = x.comm().device().cuda()
-            && oxpetsc_vec::cuda::suffix::<T>().is_some()
+        if let Some(cuda) =
+            (x.comm().device().cuda()).filter(|_| oxpetsc_vec::cuda::suffix::<T>().is_some())
         {
             return self.update_device(&cuda.clone(), x, a, y);
         }

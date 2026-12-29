@@ -1100,8 +1100,8 @@ impl<T: Scalar> CsrMat<T> {
     #[track_caller]
     pub fn weak_diagonal(&self, ratio: f64) -> Result<bool> {
         #[cfg(feature = "cuda")]
-        if let Some(cuda) = self.comm().device().cuda()
-            && oxpetsc_vec::cuda::suffix::<T>().is_some()
+        if let Some(cuda) =
+            (self.comm().device().cuda()).filter(|_| oxpetsc_vec::cuda::suffix::<T>().is_some())
         {
             let (copy, parts) = self.device_parts();
             return copy.weak_diagonal(cuda, &parts, ratio);
@@ -1113,8 +1113,8 @@ impl<T: Scalar> CsrMat<T> {
     fn diagonal_or_inverse(&self, invert: bool) -> Result<Vector<T>> {
         self.check_square()?;
         #[cfg(feature = "cuda")]
-        if let Some(cuda) = self.comm().device().cuda()
-            && oxpetsc_vec::cuda::suffix::<T>().is_some()
+        if let Some(cuda) =
+            (self.comm().device().cuda()).filter(|_| oxpetsc_vec::cuda::suffix::<T>().is_some())
         {
             let mut d = Vector::new(&self.rows);
             let (copy, parts) = self.device_parts();
@@ -1279,9 +1279,7 @@ impl<T: Scalar> CsrMat<T> {
             "the scaling needs the row layout of the matrix"
         );
         #[cfg(feature = "cuda")]
-        if let Some(s) = left.device_ptr()
-            && let Some(cuda) = self.comm().device().cuda().cloned()
-        {
+        if let (Some(s), Some(cuda)) = (left.device_ptr(), self.comm().device().cuda().cloned()) {
             return self.with_device_values_mut(|d, o| {
                 use oxpetsc_vec::cuda::KernelArg;
                 for b in [d, o] {

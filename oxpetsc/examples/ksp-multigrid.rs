@@ -62,8 +62,9 @@ fn run<T: Scalar>(comm: &Comm, options: &Options) -> Result<()> {
     }
     ksp.set_hierarchy(da.clone())?;
     ksp.set_from_options(options)?;
-    if let Some(mg) = ksp.mg_mut()
-        && mg.config().coarse_operators == CoarseOperators::Rediscretize
+    if let Some(mg) = ksp
+        .mg_mut()
+        .filter(|mg| mg.config().coarse_operators == CoarseOperators::Rediscretize)
     {
         let mut grids: Vec<Da> = Vec::new();
         for _ in 1..mg.levels() {
