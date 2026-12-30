@@ -228,7 +228,7 @@ G1 and G2 come before M3.
 - oxpetsc is faster in the ILU(0) solves (0.84 to 0.92 of the C time) and in VecMDot against
   PETSc's own loops (0.67 to 0.99). Reductions dispatch to AVX2 at run time (16 lanes
   for one or two vectors, 8 for more, plain adds, so results do not depend on the CPU); with that
-  VecNorm takes 0.79 to 0.99 of C's time and VecMDot through gemv 0.95 to 1.12 (the
+  VecNorm takes 0.79 to 0.99 of C's time and VecMDot through gemv 0.91 to 1.01, after blocking `x` in 8 KiB pieces so that every group of four vectors passes over it in L1 (before: 0.95 to 1.12; the
   microbenchmark against `ddot` was 0.64 to 0.98 in cache and 0.93 to 0.97 on 4 to 64 million
   entries). Before it, the baseline SSE2 kernel was 1.17 to 1.32 slower at 1000x1000: the gap
   was vector width and accumulators, not memory access. The matrix product takes up to 1.04

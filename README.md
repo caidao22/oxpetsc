@@ -186,7 +186,7 @@ this figure from its logs.
   takes 0.34 to 0.64 of the time of C's with GAMG.
 - Known gaps: on the GPU, VecMDot takes 0.98 to 1.22 times C's time and MatMult 1.13 to 1.34
   (ex2, kernel times), and ex45's short solves in 3-D up to 1.13. Multicolor Gauss-Seidel can
-  take an iteration more than C's sequential SOR. On the CPU, VecNorm matches OpenBLAS and VecMDot takes up to 1.12 of C's time beyond the cache (AVX2 dispatch at run time).
+  take an iteration more than C's sequential SOR. On the CPU, VecNorm matches OpenBLAS and VecMDot takes 0.91 to 1.01 of C's time (AVX2 dispatch at run time, `x` in cache blocks).
 
 ## Tested against PETSc
 

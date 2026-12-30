@@ -153,6 +153,14 @@ macro_rules! with_lanes {
     };
 }
 
+/// Bytes of `x` per block in [`Vector::mdot`].
+const MDOT_BLOCK_BYTES: usize = 8192;
+
+/// `out += d`.
+fn add<T: Scalar, const N: usize>(out: &mut [T], d: [T; N]) {
+    out.iter_mut().zip(d).for_each(|(o, d)| *o += d);
+}
+
 /// The products `sum_i x[i] conj(y[i])` for `N` vectors in one pass over `x`.
 pub(crate) fn dots<T: Scalar, const N: usize>(x: &[T], ys: [&[T]; N]) -> [T; N] {
     assert!(ys.iter().all(|y| y.len() == x.len()));
@@ -820,14 +828,24 @@ impl<T: Scalar> Vector<T> {
             self.comm().all_reduce_in_place(&mut local, ReduceOp::Sum)?;
             return Ok(local);
         }
-        for group in ys.chunks(4) {
-            let x = &self.data;
-            match group {
-                [a] => local.extend(dots(x, [&a.data])),
-                [a, b] => local.extend(dots(x, [&a.data, &b.data])),
-                [a, b, c] => local.extend(dots(x, [&a.data, &b.data, &c.data])),
-                [a, b, c, d] => local.extend(dots(x, [&a.data, &b.data, &c.data, &d.data])),
-                _ => unreachable!("chunks hold one to four vectors"),
+        // Blocks of x stay in cache while every group of vectors passes over them, so x is read
+        // from memory once.
+        local.resize(ys.len(), T::zero());
+        let n = self.data.len();
+        let block = (MDOT_BLOCK_BYTES / std::mem::size_of::<T>()).max(1);
+        let data: Vec<&[T]> = ys.iter().map(|y| &y.data[..]).collect();
+        for start in (0..n).step_by(block) {
+            let end = (start + block).min(n);
+            let x = &self.data[start..end];
+            let r = |k: usize| &data[k][start..end];
+            for (g, out) in local.chunks_mut(4).enumerate() {
+                let k = 4 * g;
+                match out.len() {
+                    1 => out[0] += dots(x, [r(k)])[0],
+                    2 => add(out, dots(x, [r(k), r(k + 1)])),
+                    3 => add(out, dots(x, [r(k), r(k + 1), r(k + 2)])),
+                    _ => add(out, dots(x, [r(k), r(k + 1), r(k + 2), r(k + 3)])),
+                }
             }
         }
         self.comm().all_reduce_in_place(&mut local, ReduceOp::Sum)?;
