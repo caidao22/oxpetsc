@@ -84,5 +84,6 @@ compare-cuda-hypre:
 docs: MPI_LIB ?= $(abspath $(dir $(shell command -v mpiexec))/../lib)
 docs:
 	CARGO_PROFILE_DEV_PANIC=unwind cargo build -p oxpetsc --target-dir target/book
-	MPIR_CVAR_ENABLE_GPU=0 UCX_MODULES='^cuda,ib,rdmacm' mdbook test book -L target/book/debug/deps,$(MPI_LIB)
+	libs=$$(find target/book/debug -type d \( -name deps -o -name out \) | paste -sd,); \
+	MPIR_CVAR_ENABLE_GPU=0 UCX_MODULES='^cuda,ib,rdmacm' mdbook test book -L $$libs,$(MPI_LIB)
 	mdbook build book
