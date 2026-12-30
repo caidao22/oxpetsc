@@ -235,7 +235,7 @@ impl<T: Scalar> Snes<T> {
             mffd: MffdParams {
                 step: FdStep::Wp,
                 error_rel: <T::Real as RealScalar>::EPSILON.to_f64().sqrt(),
-                umin: 1e-6,
+                utypical: 1.0,
             },
             jacobian: JacobianSource::Ad,
             fd: None,
@@ -417,8 +417,8 @@ impl<T: Scalar> Snes<T> {
             "relative error in the function, for the matrix-free step",
         )?;
         self.mffd.error_rel = err.unwrap_or(self.mffd.error_rel);
-        let umin = "smallest |u . a| relative to ||a||_1 for the ds step";
-        self.mffd.umin = o.read("mat_mffd_umin", self.mffd.umin, umin)?;
+        let utypical = "smallest |u . a| relative to ||a||_1 for the ds step";
+        self.mffd.utypical = o.read("mat_mffd_utypical", self.mffd.utypical, utypical)?;
         self.line_search.set_from_options(&o)?;
         let fd = FdColoring::<T>::read_options(&o)?;
         if fd.0.is_some() {

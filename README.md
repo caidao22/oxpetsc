@@ -199,7 +199,7 @@ tier, which covers each configuration once on some grid and process count, in ab
 | Example (PETSc tutorial) | Problem | Configurations | What matches |
 | --- | --- | ---: | --- |
 | [`ksp-poisson`](oxpetsc/examples/ksp-poisson.rs) (`ex2`) | Poisson, linear solve | 225 on the CPU, 189 on the GPU, 126 with hypre's BoomerAMG, 108 with BoomerAMG on the GPU | iterations; error norms; residual histories to about 1e-11 |
-| [`snes-cavity`](oxpetsc/examples/snes-cavity/main.rs) (`ex19`) | driven cavity, Newton | 279 on the CPU, 162 on the GPU | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians, and with multigrid (Galerkin or rediscretized coarse Jacobians) |
+| [`snes-cavity`](oxpetsc/examples/snes-cavity/main.rs) (`ex19`) | driven cavity, Newton | 324 on the CPU, 162 on the GPU | Newton, linear, and line search steps, with finite-difference, AD, and matrix-free Jacobians, and with multigrid (Galerkin or rediscretized coarse Jacobians) |
 | [`snes-bratu-3d`](oxpetsc/examples/snes-bratu-3d.rs) (`ex14`) | Bratu problem in 3-D | 90 | all steps, with exact, finite-difference, AD, and matrix-free Jacobians |
 | [`snes-periodic-1d`](oxpetsc/examples/snes-periodic-1d.rs) (`ex78`) | `u'' = f` on a periodic 1-D grid | 30 | all steps; periodic coupling and colorings |
 | [`ts-vanderpol`](oxpetsc/examples/ts-vanderpol.rs) (`ex20adj`) | van der Pol, sensitivities | 29 | time steps, including adaptive RK and ARKIMEX; gradients for the initial state and `mu`, with every checkpoint schedule |

@@ -70,7 +70,7 @@ make check                                                     # fmt, clippy, do
 make docs                                                      # tests and builds the manual (mdbook)
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH; CUDSS_DIR adds cuDSS
 make compare PETSC_DIR=... PETSC_ARCH=...                      # quick tier: each configuration once, about 3 minutes
-make compare-full PETSC_DIR=... PETSC_ARCH=...                 # every configuration, in parallel (JOBS, default the cores): ex2 (225), ex19 (279), ex14 (90), ex78 (30), ex12 (447), ex17 (332), ex62 (255), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
+make compare-full PETSC_DIR=... PETSC_ARCH=...                 # every configuration, in parallel (JOBS, default the cores): ex2 (225), ex19 (324), ex14 (90), ex78 (30), ex12 (447), ex17 (332), ex62 (255), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
 python3 scripts/compare-single.py ex29                         # f32 and mixed precision on the GPU against our f64 (GPU=1; ex29|ex19|ex12|ex17|ex45|ex62; ex2: compare-single.sh)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (189), ex29 (252), and ex19 (162) on the GPU against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH

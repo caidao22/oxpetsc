@@ -22,12 +22,12 @@ impl<'f, T: Scalar> Residual<'f, T> {
     }
 }
 
-/// The step rule and its parameters: `-mat_mffd_type`, `-mat_mffd_err`, and `-mat_mffd_umin`.
+/// The step rule and its parameters: `-mat_mffd_type`, `-mat_mffd_err`, and `-mat_mffd_utypical`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MffdParams {
     pub step: FdStep,
     pub error_rel: f64,
-    pub umin: f64,
+    pub utypical: f64,
 }
 
 /// `y = (F(u + h a) - F(u)) / h`, which approximates `J(u) a`, with `u` and `F(u)` fixed when the
@@ -81,8 +81,8 @@ impl<'a, 'f, T: Scalar> Mffd<'a, 'f, T> {
                 let sum = a.norm(NormType::One)?.to_f64();
                 let nrm = a.norm(NormType::Two)?.to_f64();
                 (nrm != 0.0).then(|| {
-                    // Keep |dot| at least umin * ||a||_1, with its sign.
-                    let floor = p.umin * sum;
+                    // Keep |dot| at least utypical * ||a||_1, with its sign.
+                    let floor = p.utypical * sum;
                     let dot = if dot.abs().to_f64() >= floor {
                         dot
                     } else if dot.re().to_f64() >= 0.0 {

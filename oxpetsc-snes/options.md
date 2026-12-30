@@ -21,7 +21,7 @@ Nonlinear solver (SNES):
 | `-snes_jacobian` | `(ad\|fd\|ad_product)` | `ad` | which derivatives of the problem Newton's method uses |
 | `-mat_mffd_type` | `(wp\|ds)` | `wp` | step rule of the matrix-free products |
 | `-mat_mffd_err` | `real` | `square root of the machine epsilon` | relative error in the function, for the matrix-free step |
-| `-mat_mffd_umin` | `real` | `1e-06` | smallest \|u . a\| relative to \|\|a\|\|_1 for the ds step |
+| `-mat_mffd_utypical` | `real` | `1` | smallest \|u . a\| relative to \|\|a\|\|_1 for the ds step |
 
 Line search (SNESLineSearch):
 
