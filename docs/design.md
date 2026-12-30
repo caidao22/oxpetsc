@@ -945,7 +945,9 @@ G1 and G2 come before M3.
     `coarse_jacobians`, moving the stage's `z` to the coarse grids by the same injections as
     the state and taking the AD Jacobian of the stage function there (ex5adj matches C's
     `-pc_mg_galerkin none` in 6 more configurations). Stages in CUDA memory (`DeviceStage`)
-    do not yet.
+    do it on the device: each coarse grid has the model's function bound by
+    `DeviceFun::on_grid`, with its own bytes (owned box, injected `z`), and assembles the
+    Jacobian there.
 18. **Decided: point-block smoothing by default** (2026-12-16). Multigrid's Jacobi (inside
     Chebyshev) and Gauss-Seidel invert each node's diagonal block, nodes found from the matrix
     as smoothed aggregation finds them (consecutive rows with the same columns), so coupled

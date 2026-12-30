@@ -221,7 +221,7 @@ selects the launcher.
   `GridResidual`, finite differences with `-snes_jacobian fd`); linear solves use
   `Mg::set_operators`. Without AD: `Scalar::with_derivatives` (known derivatives),
   `CsrMat::set_block` (hand Jacobians in place). TS stage solves rediscretize
-  too (the stage's `z` is injected with the state, on the host; stages in CUDA memory do not yet). Smoothers work on node blocks by default (decision 18, `-mg_point_blocks`).
+  too (the stage's `z` is injected with the state, on the host or the device). Smoothers work on node blocks by default (decision 18, `-mg_point_blocks`).
 - Null spaces are done (decision 16): `NullSpace`, `Ksp::set_null_space` and
   `set_transpose_null_space` (PETSc's removal rules), `NonlinearProblem::null_space`, and
   `Pc::set_null_space`, with which multigrid borders its coarse LU. ex29 with `-bc_type neumann`

@@ -786,6 +786,11 @@ impl<R: RealScalar> DevicePoints<R> {
         )
     }
 
+    /// The code and flops of the function, to bind it to another grid.
+    pub(crate) fn binding(&self) -> (Arc<DeviceKernels>, usize, f64) {
+        (self.kernels.clone(), self.at, self.flops)
+    }
+
     /// Launches kernel `kernel` of the function with one thread per entry for `len` entries.
     ///
     /// # Safety

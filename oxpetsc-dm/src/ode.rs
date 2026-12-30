@@ -134,6 +134,27 @@ impl<R: RealScalar> DeviceFun<R> {
         })
     }
 
+    /// The same model on another grid, such as a coarse grid of multigrid, with `words` its
+    /// bytes there.
+    ///
+    /// # Errors
+    ///
+    /// `Device` if an allocation or copy fails; `Unsupported` without the `cuda` feature.
+    #[track_caller]
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    pub fn on_grid(&self, da: &Da, words: &[u64], params: &[f64]) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        {
+            let Some(cuda) = da.comm().device().cuda() else {
+                bail!(Unsupported, "the communicator has no device");
+            };
+            let (kernels, at, flops) = self.inner.points.binding();
+            Self::bind(cuda, da, words, params, flops, (kernels, at))
+        }
+        #[cfg(not(feature = "cuda"))]
+        bail!(Unsupported, "oxpetsc was built without the cuda feature")
+    }
+
     /// The device address of the parameters.
     pub fn params_ptr(&self) -> u64 {
         #[cfg(feature = "cuda")]

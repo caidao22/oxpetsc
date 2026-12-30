@@ -1106,12 +1106,24 @@ impl<'a, T: RealScalar, M: Model<D> + 'static, const D: usize> GridOde<'a, T, M,
             let da = self.da;
             self.prepare_device(t, kind)?;
             let dev = self.device.as_mut().expect("made by prepare_device");
-            let mut stage = DeviceStage::<T, D> {
+            let (Kind::StageDev(part, shift, _) | Kind::Stage(part, shift, _)) = kind else {
+                unreachable!("checked above");
+            };
+            let mut stage = DeviceStage::<M, T, D> {
                 da,
                 dev: RefCell::new(dev),
                 evaluations: &evaluations,
                 ad: &mut self.ad,
                 jac: &mut self.jac,
+                spec: StageSpec {
+                    model: self.model,
+                    params: self.params,
+                    t,
+                    part,
+                    shift,
+                    z,
+                },
+                coarse: &mut self.coarse,
             };
             let info = snes.solve(&mut stage, x);
             self.evaluations = evaluations.get();
@@ -1151,6 +1163,8 @@ struct CoarseStage<T: RealScalar> {
     // Injects the next finer grid's vector to this grid.
     inject: CsrMat<T>,
     z: Vector<T>,
+    // The model on this grid in CUDA memory, made at the first stage solved there.
+    dev: Option<DeviceFun<T>>,
 }
 
 /// What a stage's rediscretized coarse Jacobians need beyond the point function.
@@ -1217,63 +1231,7 @@ impl<M: Model<D>, T: RealScalar, const D: usize> NonlinearProblem<T>
         _method: JacobianMethod,
         jacobians: &mut Vec<CsrMat<T>>,
     ) -> Result<()> {
-        let n = states.len();
-        let fits = self.coarse.len() == n
-            && self
-                .coarse
-                .iter()
-                .zip(states)
-                .all(|(c, s)| c.z.layout().same(s.layout()));
-        if !fits {
-            let Some(injections) = Hierarchy::<T>::injections(self.da, n + 1)? else {
-                bail!(Unsupported, "the grid has no injections");
-            };
-            ensure!(
-                injections.len() == n,
-                Incompatible,
-                "wrong number of injections"
-            );
-            let mut grids = Vec::with_capacity(n);
-            for _ in 0..n {
-                grids.push(grids.last().unwrap_or(self.da).coarsen()?);
-            }
-            grids.reverse();
-            *self.coarse = grids
-                .iter()
-                .zip(injections)
-                .map(|(g, inject)| CoarseStage {
-                    ad: AdJacobian::new(g),
-                    owned: g.owned(),
-                    z: Vector::new(inject.rows()),
-                    inject,
-                })
-                .collect();
-            ensure!(
-                self.coarse
-                    .iter()
-                    .zip(states)
-                    .all(|(c, s)| c.z.layout().same(s.layout())),
-                Incompatible,
-                "the states do not have the layouts of the coarsened grids"
-            );
-        }
-        for k in (0..n).rev() {
-            let (coarse, finer) = self.coarse.split_at_mut(k + 1);
-            let fine = finer.first().map_or(self.spec.z, |c| &c.z);
-            let c = &mut coarse[k];
-            c.inject.mult(fine, &mut c.z)?;
-        }
-        if jacobians.len() != n
-            || jacobians
-                .iter()
-                .zip(states)
-                .any(|(j, s)| !j.rows().same(s.layout()))
-        {
-            jacobians.clear();
-            for c in self.coarse.iter() {
-                jacobians.push(c.ad.da().create_matrix()?);
-            }
-        }
+        coarse_setup(self.da, self.coarse, self.spec.z, states, jacobians)?;
         let sp = &self.spec;
         for ((c, s), j) in self.coarse.iter_mut().zip(states).zip(jacobians) {
             let kind = Kind::Stage(sp.part, sp.shift, c.z.cpu()?);
@@ -1284,17 +1242,88 @@ impl<M: Model<D>, T: RealScalar, const D: usize> NonlinearProblem<T>
     }
 }
 
+/// Makes the coarse grids of a stage's multigrid for `states` (coarsest first) if they are not
+/// there, injects `z` down them, and sizes `jacobians` to them.
+fn coarse_setup<T: RealScalar>(
+    da: &Da,
+    coarse: &mut Vec<CoarseStage<T>>,
+    z: &Vector<T>,
+    states: &[Vector<T>],
+    jacobians: &mut Vec<CsrMat<T>>,
+) -> Result<()> {
+    let n = states.len();
+    let fits = |c: &[CoarseStage<T>]| {
+        c.len() == n
+            && c.iter()
+                .zip(states)
+                .all(|(c, s)| c.z.layout().same(s.layout()))
+    };
+    if !fits(coarse) {
+        let Some(injections) = Hierarchy::<T>::injections(da, n + 1)? else {
+            bail!(Unsupported, "the grid has no injections");
+        };
+        ensure!(
+            injections.len() == n,
+            Incompatible,
+            "wrong number of injections"
+        );
+        let mut grids = Vec::with_capacity(n);
+        for _ in 0..n {
+            grids.push(grids.last().unwrap_or(da).coarsen()?);
+        }
+        grids.reverse();
+        *coarse = grids
+            .iter()
+            .zip(injections)
+            .map(|(g, inject)| CoarseStage {
+                ad: AdJacobian::new(g),
+                owned: g.owned(),
+                z: Vector::new(inject.rows()),
+                inject,
+                dev: None,
+            })
+            .collect();
+        ensure!(
+            fits(coarse),
+            Incompatible,
+            "the states do not have the layouts of the coarsened grids"
+        );
+    }
+    for k in (0..n).rev() {
+        let (coarse, finer) = coarse.split_at_mut(k + 1);
+        let fine = finer.first().map_or(z, |c| &c.z);
+        let c = &mut coarse[k];
+        c.inject.mult(fine, &mut c.z)?;
+    }
+    if jacobians.len() != n
+        || jacobians
+            .iter()
+            .zip(states)
+            .any(|(j, s)| !j.rows().same(s.layout()))
+    {
+        jacobians.clear();
+        for c in coarse.iter() {
+            jacobians.push(c.ad.da().create_matrix()?);
+        }
+    }
+    Ok(())
+}
+
 /// An implicit stage in CUDA memory as a nonlinear problem: `StageFn` over the device
 /// function, whose bytes were set for the stage.
-struct DeviceStage<'p, 'a, T: RealScalar, const D: usize> {
+struct DeviceStage<'p, 'a, M, T: RealScalar, const D: usize> {
     da: &'a Da,
     dev: RefCell<&'p mut DeviceFun<T>>,
     evaluations: &'p Cell<usize>,
     ad: &'p mut AdJacobian<T>,
     jac: &'p mut CsrMat<T>,
+    spec: StageSpec<'p, 'a, M, T>,
+    coarse: &'p mut Vec<CoarseStage<T>>,
 }
 
-impl<T: RealScalar, const D: usize> NonlinearProblem<T> for DeviceStage<'_, '_, T, D> {
+impl<M: Model<D>, T: RealScalar, const D: usize> NonlinearProblem<T>
+    for DeviceStage<'_, '_, M, T, D>
+{
     fn layout(&self) -> &Arc<Layout> {
         self.da.layout()
     }
@@ -1322,6 +1351,47 @@ impl<T: RealScalar, const D: usize> NonlinearProblem<T> for DeviceStage<'_, '_, 
 
     fn hierarchy(&self) -> Option<Arc<dyn oxpetsc_ksp::Hierarchy<T>>> {
         Some(Arc::new(self.da.clone()))
+    }
+
+    /// As the host's, on the device: each coarse grid has the model's function with its own
+    /// bytes (its owned box, its `z`).
+    fn coarse_jacobians(
+        &mut self,
+        states: &[Vector<T>],
+        _method: JacobianMethod,
+        jacobians: &mut Vec<CsrMat<T>>,
+    ) -> Result<()> {
+        coarse_setup(self.da, self.coarse, self.spec.z, states, jacobians)?;
+        let sp = &self.spec;
+        let fine = self.dev.get_mut();
+        for ((c, s), j) in self.coarse.iter_mut().zip(states).zip(jacobians) {
+            let Some(z) = device_address(&c.z) else {
+                bail!(Unsupported, "the stage's grids are not in CUDA memory");
+            };
+            let words = |params: u64| {
+                let o = &c.owned;
+                let owned = [
+                    o.xs,
+                    o.ys,
+                    o.zs,
+                    o.xm() as GlobalIndex,
+                    o.ym() as GlobalIndex,
+                    o.zm() as GlobalIndex,
+                ];
+                let mut a = OdeArgs::<T>::new(sp.t, sp.shift, OdeKind::Stage(sp.part), owned);
+                a.z = z as *const T;
+                a.nparams = sp.params.len() as u64;
+                a.params = params as *const f64;
+                function_words(sp.model, a)
+            };
+            if c.dev.is_none() {
+                c.dev = Some(fine.on_grid(c.ad.da(), &words(0), sp.params)?);
+            }
+            let dev = c.dev.as_mut().expect("made above");
+            dev.set_function(&words(dev.params_ptr()))?;
+            dev.jacobian::<D>(&c.ad, s, j)?;
+        }
+        Ok(())
     }
 }
 
