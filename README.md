@@ -203,7 +203,7 @@ tier, which covers each configuration once on some grid and process count, in ab
 | [`snes-bratu-3d`](oxpetsc/examples/snes-bratu-3d.rs) (`ex14`) | Bratu problem in 3-D | 90 | all steps, with exact, finite-difference, AD, and matrix-free Jacobians |
 | [`snes-periodic-1d`](oxpetsc/examples/snes-periodic-1d.rs) (`ex78`) | `u'' = f` on a periodic 1-D grid | 30 | all steps; periodic coupling and colorings |
 | [`ts-vanderpol`](oxpetsc/examples/ts-vanderpol.rs) (`ex20adj`) | van der Pol, sensitivities | 29 | time steps, including adaptive RK and ARKIMEX; gradients for the initial state and `mu`, with every checkpoint schedule |
-| [`ts-grayscott`](oxpetsc/examples/ts-grayscott/main.rs) (`ex5adj`) | Gray-Scott on a periodic 2-D grid | 63 | time steps, including adaptive DIRK and BDF and multigrid stage solves; the gradient for the initial state at every grid point |
+| [`ts-grayscott`](oxpetsc/examples/ts-grayscott/main.rs) (`ex5adj`) | Gray-Scott on a periodic 2-D grid | 69 | time steps, including adaptive DIRK and BDF and multigrid stage solves; the gradient for the initial state at every grid point |
 | [`ts-generator`](oxpetsc/examples/ts-generator.rs) (`ex9adj`) | generator swing equation with a fault | 14 | an integral cost and its gradients for the initial state and a parameter |
 | [`fe-poisson`](oxpetsc/examples/fe-poisson/main.rs) (`ex12`) | Poisson on unstructured meshes, P1, P2, Q1, and Q2 | 447 | Newton and linear steps, also with multigrid on refined meshes; error and residual at the exact solution |
 | [`fe-elasticity`](oxpetsc/examples/fe-elasticity/main.rs) (`ex17`) | linear elasticity on unstructured meshes | 332 | linear steps, also with multigrid on refined meshes; error, residual, and Taylor test at the exact solution |

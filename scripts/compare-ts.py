@@ -88,6 +88,13 @@ EX5ADJ = [
     f"-ts_max_steps 10 -pc_type mg -ksp_rtol 1e-10 {G20} | -mg_levels 3 | -pc_mg_levels 3 {MG_C}",
     f"-forwardonly -ts_max_steps 15 -ts_type bdf -pc_type mg {G20} | -mg_levels 3 -mg_cycle w "
     f"| -pc_mg_levels 3 -pc_mg_cycle_type w {MG_C}",
+    # Coarse operators rediscretized at each stage's state.
+    f"-ts_max_steps 10 -pc_type mg -ksp_rtol 1e-10 {G20} | -mg_levels 3 "
+    f"-mg_coarse_operators rediscretize | -pc_mg_levels 3 -pc_mg_galerkin none "
+    f"-mg_levels_pc_type pbjacobi",
+    f"-forwardonly -ts_max_steps 15 -ts_type bdf -pc_type mg {G20} | -mg_levels 3 "
+    f"-mg_coarse_operators rediscretize | -pc_mg_levels 3 -pc_mg_galerkin none "
+    f"-mg_levels_pc_type pbjacobi",
 ]
 # Integral costs.
 EX9ADJ = [

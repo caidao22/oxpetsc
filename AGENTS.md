@@ -70,7 +70,7 @@ make check                                                     # fmt, clippy, do
 make docs                                                      # tests and builds the manual (mdbook)
 make check-cuda                                                # GPU tests; needs the CUDA lib64 on LD_LIBRARY_PATH; CUDSS_DIR adds cuDSS
 make compare PETSC_DIR=... PETSC_ARCH=...                      # quick tier: each configuration once, about 3 minutes
-make compare-full PETSC_DIR=... PETSC_ARCH=...                 # every configuration, in parallel (JOBS, default the cores): ex2 (225), ex19 (324), ex14 (90), ex78 (30), ex12 (447), ex17 (332), ex62 (255), ex20adj (29), ex5adj (63), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
+make compare-full PETSC_DIR=... PETSC_ARCH=...                 # every configuration, in parallel (JOBS, default the cores): ex2 (225), ex19 (324), ex14 (90), ex78 (30), ex12 (447), ex17 (332), ex62 (255), ex20adj (29), ex5adj (69), ex9adj (14), ex45 (344), ex11 (192), ex29 (252)
 python3 scripts/compare-single.py ex29                         # f32 and mixed precision on the GPU against our f64 (GPU=1; ex29|ex19|ex12|ex17|ex45|ex62; ex2: compare-single.sh)
 make compare-cuda PETSC_DIR=... PETSC_ARCH=...                 # ex2 (189), ex29 (252), and ex19 (162) on the GPU against C PETSc's CUDA build
 make check-hypre HYPRE_DIR=...                                 # hypre feature; $HYPRE_DIR/lib on LD_LIBRARY_PATH
@@ -128,7 +128,7 @@ selects the launcher.
 - M3 is done: `oxpetsc-ts` with models (decision 11), RK, DIRK, and ARKIMEX tableaux, BDF,
   PETSc's `basic` controller, and discrete adjoints from a per-step tape (decision 10), with
   store-all, revolve, and cams checkpoints. ex20adj matches C PETSc's gradients in 29
-  configurations, ex5adj in 63 (1, 2, and 4 processes; DIRK and BDF forward only, since C's
+  configurations, ex5adj in 69 (1, 2, and 4 processes; DIRK and BDF forward only, since C's
   DIRK adjoint fails and C's BDF has none), and ex9adj (integral costs) in 14. Hessian-vector products (forward over
   reverse) match central differences; C has no comparable example. SNES takes models too
   (`GridResidual`, `-snes_jacobian`). ex5adj (forward and adjoint) takes 0.67 to 0.97 of
@@ -220,8 +220,8 @@ selects the launcher.
   grids and the problem gives their Jacobians (`NonlinearProblem::coarse_jacobians`, AD in
   `GridResidual`, finite differences with `-snes_jacobian fd`); linear solves use
   `Mg::set_operators`. Without AD: `Scalar::with_derivatives` (known derivatives),
-  `CsrMat::set_block` (hand Jacobians in place). TS stage solves do not rediscretize
-  yet. Smoothers work on node blocks by default (decision 18, `-mg_point_blocks`).
+  `CsrMat::set_block` (hand Jacobians in place). TS stage solves rediscretize
+  too (the stage's `z` is injected with the state, on the host; stages in CUDA memory do not yet). Smoothers work on node blocks by default (decision 18, `-mg_point_blocks`).
 - Null spaces are done (decision 16): `NullSpace`, `Ksp::set_null_space` and
   `set_transpose_null_space` (PETSc's removal rules), `NonlinearProblem::null_space`, and
   `Pc::set_null_space`, with which multigrid borders its coarse LU. ex29 with `-bc_type neumann`

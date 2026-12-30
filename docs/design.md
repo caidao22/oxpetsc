@@ -941,8 +941,11 @@ G1 and G2 come before M3.
     size from the patch. Linear solves give `Mg::set_operators` through `Ksp::mg_mut`. Galerkin
     stays the default: it needs no discretization and suits variable coefficients. The
     alternative was coarse operators from the `Hierarchy`, which has no state and so works
-    only for linear problems. TS stage solves do not rediscretize yet, since the stage's
-    shifted vector must move to the coarse grids too.
+    only for linear problems. TS stage solves rediscretize too (2026-12-30): `StageFn` implements
+    `coarse_jacobians`, moving the stage's `z` to the coarse grids by the same injections as
+    the state and taking the AD Jacobian of the stage function there (ex5adj matches C's
+    `-pc_mg_galerkin none` in 6 more configurations). Stages in CUDA memory (`DeviceStage`)
+    do not yet.
 18. **Decided: point-block smoothing by default** (2026-12-16). Multigrid's Jacobi (inside
     Chebyshev) and Gauss-Seidel invert each node's diagonal block, nodes found from the matrix
     as smoothed aggregation finds them (consecutive rows with the same columns), so coupled
