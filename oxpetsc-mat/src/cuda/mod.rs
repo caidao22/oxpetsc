@@ -399,7 +399,7 @@ DENSE(z, cx<double>)
 
 // C = A B for A of m rows and k columns and B of k rows and p columns, all by columns: a block
 // of 16 by 16 threads takes a 64 by 64 tile of C (a 4 by 4 patch per thread) and walks k in
-// steps of 16 through shared memory; each entry sums in order of k.
+// steps of 16 through shared memory, and adds the product to C; each entry sums in order of k.
 #define GEMM(S, T) \
 extern "C" __global__ void gemm_##S(u64 m, u64 k, u64 p, const T* a, const T* b, T* c) { \
   __shared__ T sa[16][65]; \
@@ -427,7 +427,7 @@ extern "C" __global__ void gemm_##S(u64 m, u64 k, u64 p, const T* a, const T* b,
     } \
     for (int r = 0; r < 4; r++) for (int s = 0; s < 4; s++) \
       if (i0 + tx + 16 * r < m && j0 + ty + 16 * s < p) \
-        c[(j0 + ty + 16 * s) * m + i0 + tx + 16 * r] = acc[r][s]; \
+        c[(j0 + ty + 16 * s) * m + i0 + tx + 16 * r] = c[(j0 + ty + 16 * s) * m + i0 + tx + 16 * r] + acc[r][s]; \
   } }
 GEMM(s, float)
 GEMM(d, double)
@@ -1691,16 +1691,17 @@ impl<T: Scalar> DeviceDense<T> {
         self.apply_device(cuda, m, db, y)
     }
 
-    /// `M B` for the `nrows` by `k` matrix `m` and the `k` by `p` matrix `b`, both by columns,
-    /// computed in CUDA memory: the product's entries, and its device copy to keep. `m` is
-    /// uploaded on first use.
-    pub(crate) fn gemm(
+    /// Adds `M[:, first..first + k] B` to the `nrows` by `p` matrix `dc` in CUDA memory, for the
+    /// `k` by `p` matrix `b`, both by columns; `m` is the whole matrix, uploaded on first use.
+    pub(crate) fn gemm_into(
         &self,
         cuda: &Arc<Cuda>,
         m: &[T],
+        first: usize,
         (nrows, k, p): (usize, usize, usize),
         b: &[T],
-    ) -> Result<(Vec<T>, DeviceDense<T>)> {
+        dc: &DeviceArray<T>,
+    ) -> Result<()> {
         let s = kernels_for::<T>()?;
         let dm = match self.m.get() {
             Some(d) => d,
@@ -1710,9 +1711,9 @@ impl<T: Scalar> DeviceDense<T> {
             }
         };
         let db = DeviceArray::from_host(cuda, b)?;
-        let dc = DeviceArray::<T>::zeros(cuda, nrows * p)?;
         let tiles = nrows.div_ceil(64) * p.div_ceil(64);
-        // SAFETY: gemm_S reads m[0..nrows * k] and b[0..k * p] and writes c[0..nrows * p]; a
+        let a = dm.ptr() + (first * nrows * size_of::<T>()) as u64;
+        // SAFETY: gemm_S reads a[0..nrows * k] and b[0..k * p] and adds to c[0..nrows * p]; a
         // block of NT = 256 threads takes a tile.
         unsafe {
             launch(
@@ -1725,13 +1726,22 @@ impl<T: Scalar> DeviceDense<T> {
                     KernelArg::U64(nrows as u64),
                     KernelArg::U64(k as u64),
                     KernelArg::U64(p as u64),
-                    KernelArg::U64(dm.ptr()),
+                    KernelArg::U64(a),
                     KernelArg::U64(db.ptr()),
                     KernelArg::U64(dc.ptr()),
                 ],
-            )?;
+            )
         }
-        let mut values = vec![T::zero(); nrows * p];
+    }
+
+    /// The entries of the product `dc` of [`DeviceDense::gemm_into`], and `dc` as the device
+    /// copy of the matrix they make.
+    pub(crate) fn finish_gemm(
+        &self,
+        dc: DeviceArray<T>,
+        len: usize,
+    ) -> Result<(Vec<T>, DeviceDense<T>)> {
+        let mut values = vec![T::zero(); len];
         dc.copy_to_host(&mut values)?;
         let device = DeviceDense {
             m: OnceLock::from(dc),
@@ -2062,6 +2072,67 @@ impl<T: Scalar> DevLu<T> {
         y: &mut Vector<T>,
     ) -> Result<()> {
         self.solve_with(cuda, b.len(), |rhs| rhs.copy_from_device(b), offset, y)
+    }
+
+    /// Solves with the `n` by `nrhs` right-hand sides `b`, by columns, in one call; the
+    /// solutions are by columns too.
+    pub(crate) fn solve_many(&self, cuda: &Arc<Cuda>, b: &[T], nrhs: usize) -> Result<Vec<T>> {
+        use cudarc::cusolver::sys as cs;
+        ensure!(
+            b.len() == self.n * nrhs,
+            Incompatible,
+            "{} values for {nrhs} right-hand sides of size {}",
+            b.len(),
+            self.n
+        );
+        let k = i32::try_from(nrhs).map_err(|_| {
+            Error::new(
+                ErrorKind::OutOfRange,
+                format!("{nrhs} columns are too many"),
+            )
+        })?;
+        if nrhs == 0 {
+            return Ok(Vec::new());
+        }
+        let rhs = DeviceArray::from_host(cuda, b)?;
+        let m = self.m;
+        let op = cs::cublasOperation_t::CUBLAS_OP_N;
+        cuda.with_cusolver(|h| {
+            // SAFETY: the factors and pivots of new() and the n * nrhs values of rhs, of the
+            // type the constructor checked; the solve overwrites rhs.
+            unsafe {
+                if suffix::<T>() == Some('d') {
+                    cusolver_check(cs::cusolverDnDgetrs(
+                        h,
+                        op,
+                        m,
+                        k,
+                        self.lu.ptr() as *const f64,
+                        m,
+                        self.pivots.ptr() as *const i32,
+                        rhs.ptr() as *mut f64,
+                        m,
+                        self.info.ptr() as *mut i32,
+                    ))
+                } else {
+                    cusolver_check(cs::cusolverDnSgetrs(
+                        h,
+                        op,
+                        m,
+                        k,
+                        self.lu.ptr() as *const f32,
+                        m,
+                        self.pivots.ptr() as *const i32,
+                        rhs.ptr() as *mut f32,
+                        m,
+                        self.info.ptr() as *mut i32,
+                    ))
+                }
+            }
+        })?;
+        let mut x = vec![T::zero(); b.len()];
+        rhs.copy_to_host(&mut x)?;
+        Ok(x)
     }
 
     /// The solve with the `nb` values of the right-hand side that `fill` writes.

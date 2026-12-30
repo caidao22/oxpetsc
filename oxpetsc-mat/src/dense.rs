@@ -5,6 +5,41 @@ use oxpetsc_core::{Comm, RealScalar, Result, Scalar, ensure, log};
 use oxpetsc_vec::{Layout, Vector};
 use std::sync::Arc;
 
+/// Passes the row blocks of a matrix with `p` columns once around the processes, each block
+/// to every process: `own` is this process's block (the rows of `ranges`, by columns). `f` is
+/// called once per block with its first row, its row count, and its values; the next block is
+/// in flight while `f` runs. Collective.
+fn ring<T: Scalar>(
+    comm: &Comm,
+    ranges: &[oxpetsc_core::GlobalIndex],
+    p: usize,
+    own: &[T],
+    mut f: impl FnMut(usize, usize, &[T]) -> Result<()>,
+) -> Result<()> {
+    let (size, rank) = (comm.size(), comm.rank());
+    let rows = |q: usize| (ranges[q + 1] - ranges[q]) as usize;
+    let mut held = own.to_vec();
+    for step in 0..size {
+        // The block held came from `q`; the next one comes from `q - 1`.
+        let q = (rank + size - step) % size;
+        let pending = if step + 1 < size {
+            let from = (rank + size - 1) % size;
+            let origin = (q + size - 1) % size;
+            let sends = vec![((rank + 1) % size, held.clone())];
+            Some(comm.exchange(sends, &[(from, rows(origin) * p)])?)
+        } else {
+            None
+        };
+        if rows(q) > 0 {
+            f(ranges[q] as usize, rows(q), &held)?;
+        }
+        if let Some(pending) = pending {
+            held = pending.wait()?.swap_remove(0);
+        }
+    }
+    Ok(())
+}
+
 /// `c += a b` for `a` of `m` rows and `k` columns and `b` of `k` rows, all by columns: four
 /// columns of `c` at a time, so `a` is read a quarter as often; each entry sums in order of `k`.
 fn gemm<T: Scalar>(m: usize, k: usize, a: &[T], b: &[T], c: &mut [T]) {
@@ -97,26 +132,43 @@ impl<T: Scalar> DenseRows<T> {
         })
     }
 
-    /// `M B` for the `ncols` by `p` matrix `b` (by columns): an `nrows` by `p` matrix. On the
-    /// device of `comm`, if it has one, the product is computed there and stays there.
+    /// `M B` for the `ncols` by `p` matrix `B` that the processes hold by rows (`ranges` are
+    /// its row ownership, `own` this process's rows by columns): an `nrows` by `p` matrix. The
+    /// blocks of `B` go around a ring, so no process holds more than two at once, and the next
+    /// block travels while the current one is multiplied. On the device of `comm`, if it has
+    /// one, the product is computed there and stays there. Collective.
     ///
     /// # Errors
     ///
-    /// - `Incompatible` if `b` does not have `ncols * p` entries.
+    /// - `Incompatible` if the row ranges do not cover the columns or `own` has the wrong size.
+    /// - `Comm` if the communication library fails.
     /// - `Device` if a copy or kernel fails.
     #[track_caller]
-    fn matmul(&self, comm: &Comm, b: &[T], p: usize) -> Result<DenseRows<T>> {
+    fn matmul(
+        &self,
+        comm: &Comm,
+        ranges: &[oxpetsc_core::GlobalIndex],
+        own: &[T],
+        p: usize,
+    ) -> Result<DenseRows<T>> {
         let (m, k) = (self.nrows, self.ncols);
+        let rank = comm.rank();
         ensure!(
-            b.len() == k * p,
+            ranges.last().map(|&e| e as usize) == Some(k)
+                && own.len() == (ranges[rank + 1] - ranges[rank]) as usize * p,
             Incompatible,
-            "{} values for a {k} by {p} matrix",
-            b.len()
+            "{} values for {p} columns of a matrix of {k} rows",
+            own.len()
         );
         log::add_flops(2.0 * (m * k * p) as f64);
         #[cfg(feature = "cuda")]
         if let Some(cuda) = comm.device().cuda() {
-            let (values, device) = self.device.gemm(cuda, &self.values, (m, k, p), b)?;
+            let dc = oxpetsc_vec::cuda::DeviceArray::<T>::zeros(cuda, m * p)?;
+            ring(comm, ranges, p, own, |first, kq, block| {
+                self.device
+                    .gemm_into(cuda, &self.values, first, (m, kq, p), block, &dc)
+            })?;
+            let (values, device) = self.device.finish_gemm(dc, m * p)?;
             return Ok(DenseRows {
                 nrows: m,
                 ncols: p,
@@ -124,10 +176,20 @@ impl<T: Scalar> DenseRows<T> {
                 device,
             });
         }
-        let _ = comm;
         let mut c = vec![T::zero(); m * p];
         if m > 0 {
-            gemm(m, k, &self.values, b, &mut c);
+            ring(comm, ranges, p, own, |first, kq, block| {
+                gemm(
+                    m,
+                    kq,
+                    &self.values[first * m..(first + kq) * m],
+                    block,
+                    &mut c,
+                );
+                Ok(())
+            })?;
+        } else {
+            ring(comm, ranges, p, own, |_, _, _| Ok(()))?;
         }
         DenseRows::new(m, p, c)
     }
@@ -246,6 +308,23 @@ impl<T: Scalar> DenseLu<T> {
         #[cfg(feature = "cuda")]
         if let Some(cuda) = y.comm().device().cuda().cloned() {
             return self.lu.solve(&cuda, b, offset, y);
+        }
+        oxpetsc_core::bail!(Unsupported, "the dense LU runs in CUDA memory")
+    }
+
+    /// Solves for the `n` by `nrhs` right-hand sides `b`, by columns: the solutions, by columns.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `b` does not have `n * nrhs` entries.
+    /// - `Unsupported` if `comm` has no CUDA device.
+    /// - `Device` if a copy or cuSOLVER fails.
+    #[track_caller]
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    pub fn solve_many(&self, comm: &Comm, b: &[T], nrhs: usize) -> Result<Vec<T>> {
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = comm.device().cuda() {
+            return self.lu.solve_many(cuda, b, nrhs);
         }
         oxpetsc_core::bail!(Unsupported, "the dense LU runs in CUDA memory")
     }
@@ -407,7 +486,8 @@ impl<T: Scalar> DenseMat<T> {
     }
 
     /// The product `C = A B` as a new matrix, with `C`'s rows laid out like this matrix's and
-    /// its columns like `b`'s. Every process gathers `b` and multiplies its own rows; with
+    /// its columns like `b`'s. The row blocks of `b` go around a ring and every process multiplies
+    /// its own rows by each; with
     /// `-device cuda` the product runs on the device and `C` stays there. Collective.
     ///
     /// # Errors
@@ -424,12 +504,14 @@ impl<T: Scalar> DenseMat<T> {
             self.cols.global_size(),
             b.rows.global_size()
         );
-        let bw = b.whole()?;
         let p = b.cols.global_size() as usize;
+        let comm = self.rows.comm();
         Ok(DenseMat {
             rows: self.rows.clone(),
             cols: b.cols.clone(),
-            local: self.local.matmul(self.rows.comm(), &bw, p)?,
+            local: self
+                .local
+                .matmul(comm, b.rows.ranges(), &b.local.values, p)?,
             #[cfg(feature = "cuda")]
             gather: Default::default(),
         })
@@ -562,6 +644,45 @@ impl<T: Scalar> DenseMatLu<T> {
                 Ok(())
             }
         }
+    }
+
+    /// Solves `A X = B` for every column of `b`, a matrix of this matrix's row layout, and
+    /// returns `X` with the same layouts. On the device all columns go to cuSOLVER in one call;
+    /// on the host each column is solved by the factors. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `b`'s rows are not laid out like this matrix's.
+    /// - `Comm` if the communication library fails.
+    /// - `Device` if a copy or cuSOLVER fails.
+    #[track_caller]
+    pub fn solve_mat(&self, b: &DenseMat<T>) -> Result<DenseMat<T>> {
+        ensure!(
+            b.rows.global_size() == self.rows.global_size()
+                && b.rows.local_size() == self.rows.local_size(),
+            Incompatible,
+            "right-hand sides of other row layouts than the matrix's"
+        );
+        let n = self.rows.global_size() as usize;
+        let p = b.cols.global_size() as usize;
+        let (offset, m) = (self.rows.start() as usize, self.rows.local_size());
+        let mut whole = b.whole()?;
+        match &self.method {
+            LuMethod::Host(lu) => {
+                for col in whole.chunks_exact_mut(n.max(1)) {
+                    lu.solve(col);
+                }
+            }
+            #[cfg(feature = "cuda")]
+            LuMethod::Device(lu) => {
+                whole = lu.solve_many(self.rows.comm(), &whole, p)?;
+            }
+        }
+        let mut local = Vec::with_capacity(m * p);
+        for col in whole.chunks_exact(n.max(1)).take(p) {
+            local.extend_from_slice(&col[offset..offset + m]);
+        }
+        DenseMat::new(&self.rows, &b.cols, local)
     }
 }
 
@@ -698,6 +819,27 @@ mod tests {
         }
         // 3 by 2 times 3 by 5 does not fit.
         assert!(a.matmul(&a).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dense_lu_solves_for_many_right_hand_sides() -> Result<()> {
+        let comm = Comm::serial();
+        let (l3, l2) = (
+            Layout::from_global(&comm, 3)?,
+            Layout::from_global(&comm, 2)?,
+        );
+        let a = DenseMat::<f64>::from_fn(&l3, &l3, |i, j| {
+            [[2.0, 1.0, 0.0], [1.0, 3.0, 1.0], [0.0, 1.0, 4.0]][i][j]
+        })?;
+        let b = DenseMat::<f64>::from_fn(&l3, &l2, |i, j| (1 + i + 5 * j) as f64)?;
+        let x = a.lu()?.solve_mat(&b)?;
+        let ax = a.matmul(&x)?;
+        for i in 0..3 {
+            for j in 0..2 {
+                assert!((ax.local_get(i, j) - b.local_get(i, j)).abs() < 1e-13);
+            }
+        }
         Ok(())
     }
 }

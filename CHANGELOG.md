@@ -18,7 +18,7 @@ Changes that users see. oxpetsc has not had a release yet.
 
 - The example `ts-hessian`: a Hessian-vector product of an ODE's cost from one recorded run, checked against central differences.
 - A SNES residual, a grid time-stepping model, or a cost without GPU code runs on the host; debug builds say so once per cost, release builds say nothing. Terminal costs of grid models run on the GPU, and the transposes of the adjoint stay in CUDA memory on one process.
-- `DenseMat`: a dense matrix distributed by rows, with products, an LU solve, `transpose`, and `matmul` on the host and in CUDA memory.
+- `DenseMat`: a dense matrix distributed by rows, with products, an LU solve, `transpose`, `matmul`, and `solve_mat` (many right-hand sides) on the host and in CUDA memory.
 - Time stepping of grid models (`GridOde`) on the GPU with `-device cuda`: explicit and implicit
   methods, error norms, and the discrete adjoint. Time-dependent models register with
   `ode_models`. Checkpoints and the tape stay in host memory and go to the device when the

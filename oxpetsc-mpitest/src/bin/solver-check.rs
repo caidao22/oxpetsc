@@ -67,6 +67,16 @@ fn main() -> Result<()> {
         d.lu()?.solve(&dx, &mut back)?;
         back.axpy(-1.0, &x)?;
         assert!(back.norm(NormType::Infinity)? < 1e-13);
+        // Three right-hand sides at once.
+        let l3 = Layout::from_global(world, 3)?;
+        let rhs = DenseMat::<f64>::from_fn(&layout, &l3, |i, j| ((i + 2 * j) % 5) as f64)?;
+        let sol = d.lu()?.solve_mat(&rhs)?;
+        let back = d.matmul(&sol)?;
+        for i in 0..layout.local_size() {
+            for j in 0..3 {
+                assert!((back.local_get(i, j) - rhs.local_get(i, j)).abs() < 1e-12);
+            }
+        }
     }
 
     // Transpose and product of rectangular dense matrices: A is n by 7, so A^T A is 7 by 7 and

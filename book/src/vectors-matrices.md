@@ -89,8 +89,10 @@ run on the GPU (cuSOLVER), and the matrix is copied there on first use.
 
 `transpose` returns the transposed matrix, and `matmul` the product of two dense matrices, each
 as a new `DenseMat` (rows laid out like the first operand's rows, columns like the second's).
-`matmul` gathers the second matrix on every process, and with `-device cuda` it runs on the GPU
-and leaves the result there.
+`matmul` passes the second matrix's row blocks around the processes, so none holds it whole, and with `-device cuda` it runs on the GPU
+and leaves the result there. The factors from `lu` also solve for a whole matrix of right-hand
+sides with `solve_mat`, which returns the solutions as a `DenseMat`; on the GPU that is one
+cuSOLVER call for all columns.
 
 ```rust
 # extern crate oxpetsc;

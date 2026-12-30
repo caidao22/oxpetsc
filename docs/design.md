@@ -250,9 +250,10 @@ G1 and G2 come before M3.
   multiplies; `lu()` gathers the matrix and factors it on every process (host partial pivoting,
   or cuSOLVER in CUDA memory). `transpose()` returns `A^T` as a new matrix (blocks
   go to their owners and are transposed there, on the host), and `matmul(&B)` returns `A B`
-  (every process gathers `B` and multiplies its rows; on the device by our own tiled kernel,
+  (the row blocks of `B` go around a ring, the next one in flight while the current is multiplied; on the device by our own tiled kernel,
   64 by 64 tiles through shared memory, 4 by 4 entries per thread, and the result stays in CUDA memory). It is for small
-  and medium sizes.
+  and medium sizes. `DenseMatLu::solve_mat` solves for a matrix of right-hand sides (on the
+  device, one cuSOLVER call for all columns).
   `Ksp::set_monitor_fn` and `set_convergence_test` take closures of the iteration and the
   residual norm; the test runs after the default rule and can only add a stop.
 

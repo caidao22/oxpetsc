@@ -119,6 +119,26 @@ fn dense<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
     ad.lu()?.solve(&yd, &mut zd)?;
     assert_close(&zh.host_view(), &zd.host_view(), "dense solve");
     assert_close(&zd.host_view(), &xh.host_view(), "dense solve's solution");
+    // Many right-hand sides at once.
+    let (l5, m5) = (Layout::from_global(host, 5)?, Layout::from_global(gpu, 5)?);
+    let rh = |i: usize, j: usize| T::from_f64(((i + 3 * j) % 4) as f64 - 1.0);
+    let (bh, bd) = (
+        DenseMat::<T>::from_fn(&lh, &l5, rh)?,
+        DenseMat::<T>::from_fn(&ld, &m5, rh)?,
+    );
+    let (sh, sd) = (ah.lu()?.solve_mat(&bh)?, ad.lu()?.solve_mat(&bd)?);
+    let rows = lh.local_size();
+    let pick = |m: &DenseMat<T>| -> Vec<T> {
+        (0..rows)
+            .flat_map(|i| (0..5).map(move |j| (i, j)))
+            .map(|(i, j)| m.local_get(i, j))
+            .collect()
+    };
+    assert_close(
+        &pick(&sh),
+        &pick(&sd),
+        "dense solve for many right-hand sides",
+    );
     // Transpose and product of rectangular matrices: A is n by 23, B is 23 by 29.
     let (l23, l29) = (
         Layout::from_global(host, 23)?,
