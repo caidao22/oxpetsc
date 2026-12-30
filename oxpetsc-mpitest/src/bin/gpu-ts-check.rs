@@ -107,6 +107,7 @@ fn main() -> Result<()> {
         "-ts_type rk -ts_rk_type 4",
         "-ts_type rk -ts_rk_type 4 -ts_trajectory_max_cps_ram 3",
         "-ts_type cn -ts_trajectory_max_cps_ram 4 -ts_trajectory_memory_type revolve",
+        "-ts_type cn -pc_type mg -mg_levels 3 -mg_coarse_operators rediscretize",
     ] {
         let options = Options::new();
         options.parse_str(&format!(
