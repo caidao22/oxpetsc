@@ -5,6 +5,40 @@ use oxpetsc_core::{Comm, RealScalar, Result, Scalar, ensure, log};
 use oxpetsc_vec::{Layout, Vector};
 use std::sync::Arc;
 
+/// `c += a b` for `a` of `m` rows and `k` columns and `b` of `k` rows, all by columns: four
+/// columns of `c` at a time, so `a` is read a quarter as often; each entry sums in order of `k`.
+fn gemm<T: Scalar>(m: usize, k: usize, a: &[T], b: &[T], c: &mut [T]) {
+    let mut j = 0;
+    for group in c.chunks_mut(4 * m) {
+        let w = group.len() / m;
+        if w == 4 {
+            let (c0, rest) = group.split_at_mut(m);
+            let (c1, rest) = rest.split_at_mut(m);
+            let (c2, c3) = rest.split_at_mut(m);
+            for (kk, acol) in a.chunks_exact(m).enumerate() {
+                let bs = [0, 1, 2, 3].map(|t| b[(j + t) * k + kk]);
+                for i in 0..m {
+                    let x = acol[i];
+                    c0[i] += x * bs[0];
+                    c1[i] += x * bs[1];
+                    c2[i] += x * bs[2];
+                    c3[i] += x * bs[3];
+                }
+            }
+        } else {
+            for (t, col) in group.chunks_exact_mut(m).enumerate() {
+                for (kk, acol) in a.chunks_exact(m).enumerate() {
+                    let bv = b[(j + t) * k + kk];
+                    for (ci, &x) in col.iter_mut().zip(acol) {
+                        *ci += x * bv;
+                    }
+                }
+            }
+        }
+        j += w;
+    }
+}
+
 /// The concatenation of every process's `local` entries, on every process, in rank order.
 /// `counts[r]` is the number of entries of rank `r`. Collective.
 fn all_gatherv<T: Scalar>(comm: &Comm, local: &[T], counts: &[usize]) -> Result<Vec<T>> {
@@ -61,6 +95,41 @@ impl<T: Scalar> DenseRows<T> {
             #[cfg(feature = "cuda")]
             device: Default::default(),
         })
+    }
+
+    /// `M B` for the `ncols` by `p` matrix `b` (by columns): an `nrows` by `p` matrix. On the
+    /// device of `comm`, if it has one, the product is computed there and stays there.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if `b` does not have `ncols * p` entries.
+    /// - `Device` if a copy or kernel fails.
+    #[track_caller]
+    fn matmul(&self, comm: &Comm, b: &[T], p: usize) -> Result<DenseRows<T>> {
+        let (m, k) = (self.nrows, self.ncols);
+        ensure!(
+            b.len() == k * p,
+            Incompatible,
+            "{} values for a {k} by {p} matrix",
+            b.len()
+        );
+        log::add_flops(2.0 * (m * k * p) as f64);
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = comm.device().cuda() {
+            let (values, device) = self.device.gemm(cuda, &self.values, (m, k, p), b)?;
+            return Ok(DenseRows {
+                nrows: m,
+                ncols: p,
+                values,
+                device,
+            });
+        }
+        let _ = comm;
+        let mut c = vec![T::zero(); m * p];
+        if m > 0 {
+            gemm(m, k, &self.values, b, &mut c);
+        }
+        DenseRows::new(m, p, c)
     }
 
     /// `y = M b`, with the matrix copied to the device on first use there.
@@ -260,22 +329,15 @@ impl<T: Scalar> DenseMat<T> {
         self.local.values[j * self.local.nrows + i]
     }
 
-    /// The whole matrix by columns, `n` by `n` entries, on every process, where `n` is the row
-    /// count. Collective.
+    /// The whole matrix by columns, rows by columns entries, on every process. Collective.
     ///
     /// # Errors
     ///
-    /// - `Incompatible` if the matrix is not square.
-    /// - `Comm` if the communication library fails.
+    /// `Comm` if the communication library fails.
     fn whole(&self) -> Result<Vec<T>> {
         let comm = self.rows.comm();
-        let n = self.rows.global_size() as usize;
-        ensure!(
-            n == self.cols.global_size() as usize,
-            Incompatible,
-            "a {n} by {} matrix is not square",
-            self.cols.global_size()
-        );
+        let n = self.cols.global_size() as usize;
+        let total = self.rows.global_size() as usize;
         let ranges = self.rows.ranges();
         let counts: Vec<usize> = (0..comm.size())
             .map(|r| (ranges[r + 1] - ranges[r]) as usize)
@@ -283,17 +345,94 @@ impl<T: Scalar> DenseMat<T> {
         // By rank, each part by columns of its own rows: reorder to whole columns.
         let sizes: Vec<usize> = counts.iter().map(|&m| m * n).collect();
         let parts = all_gatherv(comm, &self.local.values, &sizes)?;
-        let mut whole = vec![T::zero(); n * n];
+        let mut whole = vec![T::zero(); total * n];
         let mut at = 0;
         for (r, &m) in counts.iter().enumerate() {
             let first = ranges[r] as usize;
             for j in 0..n {
-                whole[j * n + first..j * n + first + m]
+                whole[j * total + first..j * total + first + m]
                     .copy_from_slice(&parts[at + j * m..at + (j + 1) * m]);
             }
             at += m * n;
         }
         Ok(whole)
+    }
+
+    /// The transpose `A^T` as a new matrix: its rows are laid out like this matrix's columns and
+    /// its columns like its rows. Each process sends every other the block of its rows in that
+    /// process's columns. Collective.
+    ///
+    /// # Errors
+    ///
+    /// `Comm` if the communication library fails.
+    pub fn transpose(&self) -> Result<DenseMat<T>> {
+        let comm = self.rows.comm();
+        let rank = comm.rank();
+        let m = self.local.nrows;
+        let total = self.rows.global_size() as usize;
+        let n_mine = self.cols.local_size();
+        let (rr, cr) = (self.rows.ranges(), self.cols.ranges());
+        let others = || (0..comm.size()).filter(|&q| q != rank);
+        // My rows in process q's columns are the contiguous columns of the local values.
+        let sends = others()
+            .map(|q| {
+                let (c0, c1) = (cr[q] as usize, cr[q + 1] as usize);
+                (q, self.local.values[c0 * m..c1 * m].to_vec())
+            })
+            .collect();
+        let recvs: Vec<(usize, usize)> = others()
+            .map(|p| (p, (rr[p + 1] - rr[p]) as usize * n_mine))
+            .collect();
+        let parts = if recvs.is_empty() {
+            Vec::new()
+        } else {
+            comm.exchange(sends, &recvs)?.wait()?
+        };
+        let mut out = vec![T::zero(); n_mine * total];
+        // The block of rank p, `mp` by `n_mine` by columns, becomes columns of the result.
+        let mut place = |p: usize, block: &[T]| {
+            let (first, mp) = (rr[p] as usize, (rr[p + 1] - rr[p]) as usize);
+            for c in 0..n_mine {
+                for i in 0..mp {
+                    out[(first + i) * n_mine + c] = block[c * mp + i];
+                }
+            }
+        };
+        let c0 = cr[rank] as usize;
+        place(rank, &self.local.values[c0 * m..(c0 + n_mine) * m]);
+        for (&(p, _), part) in recvs.iter().zip(&parts) {
+            place(p, part);
+        }
+        DenseMat::new(&self.cols, &self.rows, out)
+    }
+
+    /// The product `C = A B` as a new matrix, with `C`'s rows laid out like this matrix's and
+    /// its columns like `b`'s. Every process gathers `b` and multiplies its own rows; with
+    /// `-device cuda` the product runs on the device and `C` stays there. Collective.
+    ///
+    /// # Errors
+    ///
+    /// - `Incompatible` if this matrix's column count differs from `b`'s row count.
+    /// - `Comm` if the communication library fails.
+    /// - `Device` if a copy or kernel fails.
+    #[track_caller]
+    pub fn matmul(&self, b: &DenseMat<T>) -> Result<DenseMat<T>> {
+        ensure!(
+            self.cols.global_size() == b.rows.global_size(),
+            Incompatible,
+            "a matrix with {} columns cannot multiply one with {} rows",
+            self.cols.global_size(),
+            b.rows.global_size()
+        );
+        let bw = b.whole()?;
+        let p = b.cols.global_size() as usize;
+        Ok(DenseMat {
+            rows: self.rows.clone(),
+            cols: b.cols.clone(),
+            local: self.local.matmul(self.rows.comm(), &bw, p)?,
+            #[cfg(feature = "cuda")]
+            gather: Default::default(),
+        })
     }
 
     /// Factors the matrix, which must be square: every process gets the whole matrix and factors
@@ -307,6 +446,12 @@ impl<T: Scalar> DenseMat<T> {
     #[track_caller]
     pub fn lu(&self) -> Result<DenseMatLu<T>> {
         let n = self.rows.global_size() as usize;
+        ensure!(
+            n == self.cols.global_size() as usize,
+            Incompatible,
+            "a {n} by {} matrix is not square",
+            self.cols.global_size()
+        );
         let whole = self.whole()?;
         #[cfg(feature = "cuda")]
         if self.rows.comm().device().cuda().is_some() {
@@ -525,6 +670,34 @@ mod tests {
         for (u, v) in z.as_slice().iter().zip(x.as_slice()) {
             assert!((u - v).abs() < 1e-14);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_mat_transpose_and_matmul() -> Result<()> {
+        let comm = Comm::serial();
+        let (l3, l2, l4) = (
+            Layout::from_global(&comm, 3)?,
+            Layout::from_global(&comm, 2)?,
+            Layout::from_global(&comm, 5)?,
+        );
+        let a = DenseMat::<f64>::from_fn(&l3, &l2, |i, j| (1 + 2 * i + j) as f64)?;
+        let b = DenseMat::<f64>::from_fn(&l2, &l4, |i, j| (i as f64) - 3.0 * j as f64)?;
+        let at = a.transpose()?;
+        for i in 0..2 {
+            for j in 0..3 {
+                assert_eq!(at.local_get(i, j), a.local_get(j, i));
+            }
+        }
+        let c = a.matmul(&b)?;
+        for i in 0..3 {
+            for j in 0..5 {
+                let want: f64 = (0..2).map(|k| a.local_get(i, k) * b.local_get(k, j)).sum();
+                assert_eq!(c.local_get(i, j), want);
+            }
+        }
+        // 3 by 2 times 3 by 5 does not fit.
+        assert!(a.matmul(&a).is_err());
         Ok(())
     }
 }

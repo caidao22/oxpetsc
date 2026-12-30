@@ -119,6 +119,56 @@ fn dense<T: Scalar>(host: &Comm, gpu: &Comm) -> Result<()> {
     ad.lu()?.solve(&yd, &mut zd)?;
     assert_close(&zh.host_view(), &zd.host_view(), "dense solve");
     assert_close(&zd.host_view(), &xh.host_view(), "dense solve's solution");
+    // Transpose and product of rectangular matrices: A is n by 23, B is 23 by 29.
+    let (l23, l29) = (
+        Layout::from_global(host, 23)?,
+        Layout::from_global(host, 29)?,
+    );
+    let (m23, m29) = (Layout::from_global(gpu, 23)?, Layout::from_global(gpu, 29)?);
+    let ea = |i: usize, j: usize| T::from_f64(((i * 23 + j) % 7) as f64 - 3.0);
+    let eb = |i: usize, j: usize| T::from_f64(((i * 29 + j) % 5) as f64 * 0.5);
+    let (ra, rb) = (
+        DenseMat::<T>::from_fn(&lh, &l23, ea)?,
+        DenseMat::<T>::from_fn(&l23, &l29, eb)?,
+    );
+    let (da, db) = (
+        DenseMat::<T>::from_fn(&ld, &m23, ea)?,
+        DenseMat::<T>::from_fn(&m23, &m29, eb)?,
+    );
+    let (ch, cd) = (ra.matmul(&rb)?, da.matmul(&db)?);
+    let (th, td) = (ch.transpose()?, cd.transpose()?);
+    let local = |m: &DenseMat<T>, rows: usize, cols: usize| -> Vec<T> {
+        (0..rows)
+            .flat_map(|i| (0..cols).map(move |j| (i, j)))
+            .map(|(i, j)| m.local_get(i, j))
+            .collect()
+    };
+    let rows = lh.local_size();
+    assert_close(
+        &local(&ch, rows, 29),
+        &local(&cd, rows, 29),
+        "dense matrix product",
+    );
+    let rows = l29.local_size();
+    assert_close(
+        &local(&th, rows, n as usize),
+        &local(&td, rows, n as usize),
+        "dense transpose",
+    );
+    // The product's device copy applies like the host's.
+    let w = local_values::<T>(&l29, 2.0);
+    let (wh, wd) = (
+        Vector::from_vec(&l29, w.clone())?,
+        Vector::from_vec(&m29, w)?,
+    );
+    let (mut vh, mut vd) = (Vector::new(&lh), Vector::new(&ld));
+    ch.apply(&wh, &mut vh)?;
+    cd.apply(&wd, &mut vd)?;
+    assert_close(
+        &vh.host_view(),
+        &vd.host_view(),
+        "product of a dense product",
+    );
     Ok(())
 }
 

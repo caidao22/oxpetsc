@@ -397,6 +397,43 @@ DENSE(d, double)
 DENSE(c, cx<float>)
 DENSE(z, cx<double>)
 
+// C = A B for A of m rows and k columns and B of k rows and p columns, all by columns: a block
+// of 16 by 16 threads takes a 64 by 64 tile of C (a 4 by 4 patch per thread) and walks k in
+// steps of 16 through shared memory; each entry sums in order of k.
+#define GEMM(S, T) \
+extern "C" __global__ void gemm_##S(u64 m, u64 k, u64 p, const T* a, const T* b, T* c) { \
+  __shared__ T sa[16][65]; \
+  __shared__ T sb[16][65]; \
+  u64 ti = (m + 63) / 64, ntiles = ti * ((p + 63) / 64); \
+  int tx = threadIdx.x % 16, ty = threadIdx.x / 16; \
+  for (u64 t = blockIdx.x; t < ntiles; t += gridDim.x) { \
+    u64 i0 = (t % ti) * 64, j0 = (t / ti) * 64; \
+    T acc[4][4]; \
+    for (int r = 0; r < 4; r++) for (int s = 0; s < 4; s++) acc[r][s] = mk<T>(0, 0); \
+    for (u64 k0 = 0; k0 < k; k0 += 16) { \
+      for (int r = 0; r < 4; r++) { \
+        int ia = (threadIdx.x + 256 * r) % 64, qa = (threadIdx.x + 256 * r) / 64; \
+        sa[qa][ia] = (i0 + ia < m && k0 + qa < k) ? a[(k0 + qa) * m + i0 + ia] : mk<T>(0, 0); \
+        int qb = (threadIdx.x + 256 * r) % 16, jb = (threadIdx.x + 256 * r) / 16; \
+        sb[qb][jb] = (k0 + qb < k && j0 + jb < p) ? b[(j0 + jb) * k + k0 + qb] : mk<T>(0, 0); \
+      } \
+      __syncthreads(); \
+      for (int kk = 0; kk < 16; kk++) { \
+        T av[4], bv[4]; \
+        for (int r = 0; r < 4; r++) { av[r] = sa[kk][tx + 16 * r]; bv[r] = sb[kk][ty + 16 * r]; } \
+        for (int r = 0; r < 4; r++) for (int s = 0; s < 4; s++) acc[r][s] = acc[r][s] + av[r] * bv[s]; \
+      } \
+      __syncthreads(); \
+    } \
+    for (int r = 0; r < 4; r++) for (int s = 0; s < 4; s++) \
+      if (i0 + tx + 16 * r < m && j0 + ty + 16 * s < p) \
+        c[(j0 + ty + 16 * s) * m + i0 + tx + 16 * r] = acc[r][s]; \
+  } }
+GEMM(s, float)
+GEMM(d, double)
+GEMM(c, cx<float>)
+GEMM(z, cx<double>)
+
 // An overlapping subdomain's m entries: the leaves below the n owned entries, the owned
 // entries, and the leaves above them. Restriction zeros the leaves' places when leaves is
 // null; prolongation copies the owned entries to y and, when leaves is not null, the others
@@ -1652,6 +1689,55 @@ impl<T: Scalar> DeviceDense<T> {
         };
         db.copy_from_host(b)?;
         self.apply_device(cuda, m, db, y)
+    }
+
+    /// `M B` for the `nrows` by `k` matrix `m` and the `k` by `p` matrix `b`, both by columns,
+    /// computed in CUDA memory: the product's entries, and its device copy to keep. `m` is
+    /// uploaded on first use.
+    pub(crate) fn gemm(
+        &self,
+        cuda: &Arc<Cuda>,
+        m: &[T],
+        (nrows, k, p): (usize, usize, usize),
+        b: &[T],
+    ) -> Result<(Vec<T>, DeviceDense<T>)> {
+        let s = kernels_for::<T>()?;
+        let dm = match self.m.get() {
+            Some(d) => d,
+            None => {
+                let d = DeviceArray::from_host(cuda, m)?;
+                self.m.get_or_init(|| d)
+            }
+        };
+        let db = DeviceArray::from_host(cuda, b)?;
+        let dc = DeviceArray::<T>::zeros(cuda, nrows * p)?;
+        let tiles = nrows.div_ceil(64) * p.div_ceil(64);
+        // SAFETY: gemm_S reads m[0..nrows * k] and b[0..k * p] and writes c[0..nrows * p]; a
+        // block of NT = 256 threads takes a tile.
+        unsafe {
+            launch(
+                cuda,
+                MODULE,
+                source(),
+                &format!("gemm_{s}"),
+                tiles * NT,
+                &[
+                    KernelArg::U64(nrows as u64),
+                    KernelArg::U64(k as u64),
+                    KernelArg::U64(p as u64),
+                    KernelArg::U64(dm.ptr()),
+                    KernelArg::U64(db.ptr()),
+                    KernelArg::U64(dc.ptr()),
+                ],
+            )?;
+        }
+        let mut values = vec![T::zero(); nrows * p];
+        dc.copy_to_host(&mut values)?;
+        let device = DeviceDense {
+            m: OnceLock::from(dc),
+            b: Mutex::new(None),
+        };
+        Ok((values, device))
     }
 
     /// As [`DeviceDense::apply`], with `b` in CUDA memory.

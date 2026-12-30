@@ -69,6 +69,37 @@ fn main() -> Result<()> {
         assert!(back.norm(NormType::Infinity)? < 1e-13);
     }
 
+    // Transpose and product of rectangular dense matrices: A is n by 7, so A^T A is 7 by 7 and
+    // A A^T is n by n.
+    {
+        let lc = Layout::from_global(world, 7)?;
+        let entry = |i: usize, j: usize| (i * 7 + j) as f64 % 5.0 - 2.0;
+        let a = DenseMat::<f64>::from_fn(&layout, &lc, entry)?;
+        let at = a.transpose()?;
+        for k in 0..lc.local_size() {
+            let j = lc.start() as usize + k;
+            for i in 0..n as usize {
+                assert_eq!(at.local_get(k, i), entry(i, j));
+            }
+        }
+        let g = at.matmul(&a)?;
+        for k in 0..lc.local_size() {
+            let j = lc.start() as usize + k;
+            for l in 0..7 {
+                let want: f64 = (0..n as usize).map(|i| entry(i, j) * entry(i, l)).sum();
+                assert_eq!(g.local_get(k, l), want);
+            }
+        }
+        let h = a.matmul(&at)?;
+        for k in 0..layout.local_size() {
+            let i = layout.start() as usize + k;
+            for l in 0..n as usize {
+                let want: f64 = (0..7).map(|j| entry(i, j) * entry(l, j)).sum();
+                assert_eq!(h.local_get(k, l), want);
+            }
+        }
+    }
+
     // Every process adds to every row, so off-process entries are summed: A = size (I + P),
     // where P shifts by 3.
     let mut b = MatBuilder::square(&layout);

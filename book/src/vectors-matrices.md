@@ -87,6 +87,11 @@ Products gather the whole vector. `lu` factors the matrix by partial pivoting, a
 solve for any number of right-hand sides. With `-device cuda` the products and the factorization
 run on the GPU (cuSOLVER), and the matrix is copied there on first use.
 
+`transpose` returns the transposed matrix, and `matmul` the product of two dense matrices, each
+as a new `DenseMat` (rows laid out like the first operand's rows, columns like the second's).
+`matmul` gathers the second matrix on every process, and with `-device cuda` it runs on the GPU
+and leaves the result there.
+
 ```rust
 # extern crate oxpetsc;
 use oxpetsc::{DenseMat, Env, Layout, Operator, Result, Vector};
