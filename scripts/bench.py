@@ -201,6 +201,7 @@ EXAMPLES = {
         "hypre_configs": [
             ("cg+amg", "-ksp_type cg -pc_type boomeramg -ksp_rtol 1e-8",
              f"-ksp_type cg -ksp_rtol 1e-8 {HYPRE_DEFAULTS}"),
+            # SA on the P2 matrix itself: kept to show why pmg/amg is the P2 choice.
             ("sa/amg", "-ksp_type cg -pc_type sa -ksp_rtol 1e-8",
              f"-ksp_type cg -ksp_rtol 1e-8 {HYPRE_DEFAULTS}"),
             ("pmg/amg", "-ksp_type cg -pc_type mg -ksp_rtol 1e-8",

@@ -971,6 +971,16 @@ G1 and G2 come before M3.
     `Mg`'s, with interpolations from the matrix, and the near-null space comes like the null
     space (decision 16). The alternatives were matching GAMG exactly, which inherits its
     tuning surface and random shuffle, and matching it on one process only.
+    On P2 problems with a mesh, `-pc_type mg` (p-multigrid) is the better choice: ex12 on the
+    square mesh (one process, CG to 1e-8) takes 12 iterations and 0.97 s for setup and solve
+    with `mg`, against 19 and 1.65 s with SA on the P2 matrix. SA's levels there coarsen about
+    31 times per level (distance-4 aggregation on the wide stencil). Tried and dropped, each
+    on that case: distance-2 aggregation (14 iterations, setup and solve equal), the Chebyshev
+    degree and interval (at most one iteration), a second smoothing pass on the prolongator
+    (8 to 11 iterations against 12 on the bench's two solves, but setup 28 to 69 percent
+    higher, so the total is worse in all four cases tried), and SA on the low-order-refined P1
+    matrix as the preconditioner matrix (15 iterations, 1.29 s without assembling that matrix,
+    one process, 2-D only). SA stays for P1, systems, and problems without a mesh.
 16. **Decided: null spaces belong to the solver and the problem, not the matrix** (2026-12-14).
     `Ksp::set_null_space` and `set_transpose_null_space` take a `NullSpace`;
     `NonlinearProblem::null_space` gives one to SNES; `Pc::set_null_space` (ignored by default)
