@@ -1431,7 +1431,10 @@ G1 and G2 come before M3.
       memory on the cube P2, Q2 quadrilateral, and Q2 hexahedral meshes, where ours takes 0.6
       to 2.7 s); ex45 totals 0.01 to 0.16, KSPSolve 0.65 to 0.80 in 2-D and 0.81 to 1.13 in
       3-D (1.08 to 2.28 before the merged module and atomics; the cube P2's 10 solves take
-      0.06 s each); ex62 totals 0.16 to 0.39, SNESSolve 0.16 to 0.43, KSPSolve 0.63 to 0.97
+      0.06 s each; its 1.16 in a later run is accounting: the first wait in each solve absorbs
+      the AD Jacobian kernel queued before it, 32 ms, which C assembles on the host outside
+      KSPSolve; with `-log_view_gpu_time` on both, KSPSolve takes 0.69 of C's time, and nsys
+      shows 199 microseconds per CG iteration, 149 of them in kernels); ex62 totals 0.16 to 0.39, SNESSolve 0.16 to 0.43, KSPSolve 0.63 to 0.97
       (0.80 to 1.21 before lane groups in products, below).
 
     The alternatives were assembly on the host with copies of the vector and the matrix, which
@@ -1700,6 +1703,7 @@ this one has one. GPU-aware MPI came in G3.
 - `make compare-cuda` runs ex2 on the GPU beside C PETSc's CUDA build (`-vec_type cuda -mat_type
   aijcusparse`): 108 configurations of CG, GMRES, and FGMRES with Jacobi, block Jacobi with
   Jacobi, or none on 1, 2, and 4 processes match in iterations and error norms.
+- CG's norm and `z . r` on the device are one `mdot` of `z` with `[z, r]` (`z . z` is the squared norm): one kernel pair and one wait for the host, where two reductions took two. nsys showed 14 to 16 microseconds of idle GPU after every wait; ex45's cube P2 run's KSPSolve went from 0.591 to 0.558 s over 1670 iterations, 20 microseconds each (it also waits for the 0.32 s of Jacobian kernels queued before it).
 - VecMAXPY adds up to 32 vectors in one pass over `y`, in the CPU's groups of four. VecMDot takes eight vectors per pass over `x` and copies all results to
   the host once. Dot kernels are compiled for 1, 2, 4, and 8 vectors, since accumulators and
   shared memory for eight lowered the occupancy of single products by a factor of three.

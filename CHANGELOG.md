@@ -6,6 +6,7 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ### Changed
 
+- CG on the device waits for the host once per reduction pair instead of twice: the norm and `z . r` come from one kernel pair. ex45's cube P2 run saves 20 microseconds per iteration.
 - `-pc_matching auto` no longer keeps a matching that leaves every row in place for ILU(0) or Jacobi, which it cannot change: ex19's ILU applies in 0.80 to 0.91 of C's time, from 0.92 to 1.05. `Patch` indexing skips the range check of zero offsets: grid residuals evaluate up to a third faster.
 - `-mg_coarse_operators rediscretize` works in the implicit stage solves of TS on grids, on the host and in CUDA memory.
 - The `ds` matrix-free step floors `|u . a|` at `||a||_1` times `-mat_mffd_utypical` (default 1, as in PETSc 3.27) instead of `-mat_mffd_umin` (default 1e-6, removed).

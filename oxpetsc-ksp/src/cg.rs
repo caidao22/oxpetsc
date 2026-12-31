@@ -2,7 +2,7 @@
 
 use crate::ksp::{Context, re, work};
 use crate::{ConvergedReason, SolveInfo};
-use oxpetsc_core::{RealScalar, Result, Scalar};
+use oxpetsc_core::{MemSpace, RealScalar, Result, Scalar};
 use oxpetsc_vec::{NormType, Reductions, Vector};
 
 fn sign(x: f64) -> f64 {
@@ -18,6 +18,11 @@ fn sign(x: f64) -> f64 {
 /// `||z||` and `z . r` in one all-reduce. Computing `z . r` before the convergence test costs a
 /// local dot product in the last iteration and saves a reduction in every other.
 fn norm_and_dot<T: Scalar>(z: &Vector<T>, r: &Vector<T>) -> Result<(f64, T)> {
+    if z.layout().space() != MemSpace::Host {
+        // One kernel pair and one wait for the host: `z . z` is the squared norm.
+        let d = z.mdot(&[z, r])?;
+        return Ok((re(d[0]).max(0.0).sqrt(), d[1]));
+    }
     let mut red = Reductions::new(z.layout());
     let norm = red.norm(z, NormType::Two)?;
     let dot = red.dot(z, r)?;
