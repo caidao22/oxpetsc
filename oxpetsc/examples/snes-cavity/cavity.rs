@@ -34,6 +34,7 @@ impl Cavity {
 }
 
 impl PointFunction<4> for Cavity {
+    #[inline(always)]
     fn eval<T: Scalar>(&self, x: &Patch<T, 4>) -> [T; 4] {
         let c = T::from_f64;
         let (i, j) = (x.i(), x.j());

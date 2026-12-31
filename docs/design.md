@@ -308,8 +308,10 @@ G1 and G2 come before M3.
   and with the AD Jacobian against C's finite differences. The total time is 0.79 to 1.00 of the C
   time. The ILU(0) solves take 0.64 to 0.92 of the C time, and the matrix product 0.76 to 1.03.
   The AD Jacobian takes 0.41 to 0.49 of the time of C's finite-difference Jacobian, and oxpetsc's
-  own finite-difference Jacobian 0.48 to 0.90. The function evaluations are 1.2 to 1.7 times
-  slower, under 1 percent of the time. These times are from after the grid gained 1-D, 3-D, and
+  own finite-difference Jacobian 0.48 to 0.90. The function evaluations are 1.2 to 1.5 times
+  slower (257x257, 1, 2, and 4 processes; `Patch` skips the range check of zero offsets, which
+  took a third of the evaluation, and the example's `eval` is `#[inline(always)]`), under 1
+  percent of the time. These times are from after the grid gained 1-D, 3-D, and
   periodic support. (The factorization, then 2.5 times slower, was fixed in M3.)
 - ex2 after M2: the solve takes 0.95 to 1.04 of the C time and the total 0.95 to 1.02.
 - M2 is complete. Left for later from section 12: the manual with its options index and PETSc

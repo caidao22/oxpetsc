@@ -123,7 +123,9 @@ selects the launcher.
   configurations; totals 0.22 to 0.47 of C's, SNESSolve 0.23 to 0.37, Jacobian 0.02 to 0.07.
   CUDA Graphs are not done: fused smoother steps cut the launches instead (design section 15).
 - Known gaps: reductions dispatch to AVX2 at run time (16 lanes, plain adds) and match OpenBLAS in cache; VecMDot walks `x` in 8 KiB blocks and takes 0.91 to 1.01 of C's time (C uses gemv). The ex2 matrix product is up to 4 percent slower on 2 and 4 processes. In ex19,
-  the function evaluation is 1.4 to 1.8 times slower, under 1 percent of the time.
+  the function evaluation is 1.2 to 1.5 times slower (257x257), under 1 percent of the time. The
+  ghost update takes the same 2.2 ms as C's scatter; `Patch` checks cost a third before they
+  skipped zero offsets, and the call not inlined 14 percent.
 - M3 is done: `oxpetsc-ts` with models (decision 11), RK, DIRK, and ARKIMEX tableaux, BDF,
   PETSc's `basic` controller, and discrete adjoints from a per-step tape (decision 10), with
   store-all, revolve, and cams checkpoints. ex20adj matches C PETSc's gradients in 29
