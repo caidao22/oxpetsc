@@ -144,6 +144,11 @@ impl<T: Scalar> Matched<T> {
             s.drop_matching();
             return;
         };
+        // Without a permutation, diagonal scalings change nothing for ILU(0) and Jacobi.
+        if auto && m.is_identity() && self.inner.scale_invariant() {
+            s.drop_matching();
+            return;
+        }
         // The same permutation keeps B's pattern, and the inner preconditioner its analysis.
         match (&s.matching, &mut s.permuted) {
             (Some(old), Some(b)) if old.rows() == m.rows() => m.refresh(a, b),
@@ -427,6 +432,31 @@ mod tests {
         }
         pc.setup(&a2)?;
         assert_eq!(pc.matching().unwrap().rows(), rows);
+        Ok(())
+    }
+
+    #[test]
+    fn an_identity_matching_is_dropped_for_ilu_but_not_when_always() -> Result<()> {
+        // Weak diagonals, but only row 0 can take column 0: the matching leaves every row.
+        let n = 6;
+        let mut rowptr = vec![0];
+        let (mut cols, mut vals) = (Vec::new(), Vec::new());
+        for i in 0..n {
+            if i > 0 {
+                cols.push(0);
+                vals.push(150.0);
+            }
+            cols.push(i as LocalIndex);
+            vals.push(1.0);
+            rowptr.push(cols.len());
+        }
+        let a = Csr::new(n, n, rowptr, cols, vals)?;
+        let mut pc = Matched::new(Box::new(Ilu0::new()), MatchingMode::Auto);
+        pc.setup(&a)?;
+        assert!(pc.matching().is_none());
+        let mut pc = Matched::new(Box::new(Ilu0::new()), MatchingMode::Always);
+        pc.setup(&a)?;
+        assert!(pc.matching().expect("always").is_identity());
         Ok(())
     }
 

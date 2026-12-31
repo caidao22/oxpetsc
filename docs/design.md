@@ -1282,6 +1282,10 @@ G1 and G2 come before M3.
     entry is missing or under a hundredth of its row's largest, decided once per pattern, and
     not for faer's LU and cuDSS, which exchange rows, or Cholesky, which needs symmetry. C
     PETSc has none of its own (only through MUMPS or SuperLU_DIST).
+    An identity matching is dropped for ILU(0) and Jacobi (`LocalPc::scale_invariant`: diagonal
+    scalings change nothing there); ex19's weak diagonals triggered one, which cost 12 percent of
+    PCApply and 5 percent of the run (ex19, 257x257: PCApply 0.80 to 0.91 of C's time, from 0.92
+    to 1.05).
     - The matching is kept while the pattern stays and its diagonal entries are not weak
       (6 to 8 ms per check at a million rows), so the inner solver keeps its analysis of
       `B`; recomputing it each setup would redo our LU's ordering, symbolic factorization,

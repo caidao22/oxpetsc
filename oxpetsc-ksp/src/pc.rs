@@ -99,6 +99,12 @@ pub trait LocalPc<T: Scalar>: Send + Sync {
         let _ = device;
         false
     }
+    /// Whether the preconditioner gives the same result on `Dr A Dc` as on `A`, applied with
+    /// the scalings, for diagonal `Dr` and `Dc` (ILU(0), Jacobi), so that [`Matched`](crate::Matched)
+    /// with no row exchange has nothing to do.
+    fn scale_invariant(&self) -> bool {
+        false
+    }
     /// Prepares [`LocalPc::apply_vectors`] for vectors of `layout`, after `setup`. Used for
     /// vectors in CUDA memory, which [`LocalPc::apply`] cannot read.
     ///
@@ -633,6 +639,10 @@ impl<T: Scalar> Jacobi<T> {
 }
 
 impl<T: Scalar> LocalPc<T> for Jacobi<T> {
+    fn scale_invariant(&self) -> bool {
+        true
+    }
+
     fn setup(&mut self, a: &Csr<T>) -> Result<()> {
         self.inverse = a
             .diagonal_positions()
@@ -1041,6 +1051,10 @@ impl<T: Scalar> Default for Ilu0<T> {
 }
 
 impl<T: Scalar> LocalPc<T> for Ilu0<T> {
+    fn scale_invariant(&self) -> bool {
+        true
+    }
+
     #[track_caller]
     fn setup(&mut self, a: &Csr<T>) -> Result<()> {
         let n = a.nrows();
