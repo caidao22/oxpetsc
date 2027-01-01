@@ -173,6 +173,28 @@ impl<T: Scalar> Csr<T> {
         Csr::from_parts(self.ncols, self.nrows, ptr, cols, values)
     }
 
+    /// Whether the matrix equals its transpose, entry by entry, up to `rtol` times the largest
+    /// absolute entry.
+    pub fn is_symmetric(&self, rtol: f64) -> bool {
+        use oxpetsc_core::RealScalar;
+        if self.nrows != self.ncols {
+            return false;
+        }
+        let t = self.transpose();
+        if t.rowptr != self.rowptr || t.cols != self.cols {
+            return false;
+        }
+        let big = self
+            .values
+            .iter()
+            .map(|v| v.abs().to_f64())
+            .fold(0.0, f64::max);
+        self.values
+            .iter()
+            .zip(&t.values)
+            .all(|(&a, &b)| (a - b).abs().to_f64() <= rtol * big)
+    }
+
     /// The number of rows.
     pub fn nrows(&self) -> usize {
         self.nrows

@@ -22,6 +22,12 @@ Nonlinear solver (SNES):
 | `-mat_mffd_type` | `(wp\|ds)` | `wp` | step rule of the matrix-free products |
 | `-mat_mffd_err` | `real` | `square root of the machine epsilon` | relative error in the function, for the matrix-free step |
 | `-mat_mffd_utypical` | `real` | `1` | smallest \|u . a\| relative to \|\|a\|\|_1 for the ds step |
+| `-snes_type` | `(newtonls\|newtontr)` | `newtonls` | how a step is limited: a line search, or a trust region |
+
+Trust region (SNESNEWTONTR):
+
+| Option | Values | Default | Description |
+| --- | --- | --- | --- |
 
 Line search (SNESLineSearch):
 

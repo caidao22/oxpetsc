@@ -71,6 +71,7 @@ residual can treat the boundary itself, as above.
 | `-snes_monitor` | print the residual norm at each Newton step |
 | `-snes_rtol`, `-snes_atol`, `-snes_max_it` | convergence tests |
 | `-snes_jacobian ad\|fd` | exact Jacobian by automatic differentiation (default) or finite differences |
+| `-snes_type newtontr` | limit each step by a trust region instead of a line search: `-snes_tr_delta0` for the first radius |
 | `-snes_ksp_ew` | Eisenstat-Walker forcing terms (see below) |
 | `-pc_type mg` | geometric multigrid on the grid's own hierarchy |
 

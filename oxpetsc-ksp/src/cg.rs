@@ -17,7 +17,7 @@ fn sign(x: f64) -> f64 {
 
 /// `||z||` and `z . r` in one all-reduce. Computing `z . r` before the convergence test costs a
 /// local dot product in the last iteration and saves a reduction in every other.
-fn norm_and_dot<T: Scalar>(z: &Vector<T>, r: &Vector<T>) -> Result<(f64, T)> {
+pub(crate) fn norm_and_dot<T: Scalar>(z: &Vector<T>, r: &Vector<T>) -> Result<(f64, T)> {
     if z.layout().space() != MemSpace::Host {
         // One kernel pair and one wait for the host: `z . z` is the squared norm.
         let d = z.mdot(&[z, r])?;

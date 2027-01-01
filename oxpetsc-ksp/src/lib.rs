@@ -6,6 +6,7 @@
 #![doc = include_str!("../options.md")]
 
 mod asm;
+mod bicgstab;
 pub mod boomeramg;
 mod cg;
 #[cfg(all(feature = "cuda", feature = "faer"))]
@@ -19,10 +20,13 @@ mod gmres;
 mod ksp;
 mod matched;
 pub mod mg;
+mod minres;
 mod null_space;
 #[cfg(feature = "faer")]
 mod order;
 mod pc;
+mod richardson;
+mod sor;
 #[cfg(feature = "faer")]
 mod supernodal;
 #[cfg(all(feature = "cuda", feature = "faer"))]
@@ -38,7 +42,8 @@ pub use ksp::{ConvergedReason, Ksp, KspType, SolveInfo};
 pub use matched::{Matched, MatchingMode};
 pub use mg::{Hierarchy, Mg};
 pub use null_space::NullSpace;
-pub use pc::{BlockPc, Ilu0, Jacobi, LocalPc, Pc, PcNone, PcType, Precision, SinglePrecision};
+pub use pc::{BlockPc, Icc, Ilu0, Jacobi, LocalPc, Pc, PcNone, PcType, Precision, SinglePrecision};
+pub use sor::Sor;
 
 #[cfg(test)]
 mod tests {

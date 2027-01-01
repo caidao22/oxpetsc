@@ -101,7 +101,7 @@ selects the launcher.
 - G2 is done: the device on `Comm`, and vectors, matrix products, the star forest, and
   Jacobi in CUDA memory (`-device cuda`, `cuda` feature). ex2 runs its Krylov solvers on the GPU
   with the host's iteration counts and matches C PETSc's CUDA build in 108 configurations.
-  KSPSolve takes 0.82 to 0.94 of C's time. Products use cuSPARSE, or the CPU's order with
+  KSPSolve takes 0.73 to 0.89 of C's time with Jacobi or no preconditioner. Products use cuSPARSE, or the CPU's order with
   `-device_mat_mult cpu_order`. VecMDot (1.07 to 1.15 on one process) is slower than C's. NCCL reductions
   are left for a machine with several GPUs.
 - G3 is done (decision 19): multigrid in CUDA memory and GPU-aware MPI. Setup and
@@ -144,6 +144,13 @@ selects the launcher.
   and Cholesky are our own supernodal factorizations, LU with static pivots (decision 35;
   faer's with `-pc_factor_mat_solver_type faer`): LU setup 0.15 to 0.34 of C's time (symmetric matrices as `L D L^T`), solves
   0.75 to 1.02; Cholesky setup 0.12 to 0.25, solves 0.74 to 1.02.
+- More Krylov methods and preconditioners are done (decision 37): `bcgs`, `minres`, `richardson`,
+  `-pc_type sor`, and `-pc_type icc`, on the host and in CUDA memory; ex2 matches C PETSc in
+  the configurations of `scripts/compare-ex2.sh` on 1, 2, and 4 processes (BiCGStab with point
+  or no preconditioning stops at 20 iterations, where rounding differences grow).
+- The trust-region Newton method is done (decision 37): `-snes_type newtontr`, our own design (radius starts
+  at the first Newton step, one option `-snes_tr_delta0`). On ex19 it takes 4, 9, and 3 iterations where the line
+  search takes 4, 11, and 3; C's `newtontr` diverges on the same cases.
 - Additive Schwarz is done (decision 27): `-pc_type asm` with `-pc_asm_overlap`, `-pc_asm_type`,
   and `-sub_pc_type`, over `Overlap` (oxpetsc-mat). ex2 matches PCASM in 63 configurations and
   ex19 in 18. With ILU, whole runs take 0.92 to 0.96 of C's time, PCSetUp 0.61 to 0.64 on 2

@@ -138,8 +138,8 @@ this figure from its logs.
   with LU or Cholesky blocks applies in 0.50 to 0.76 of C's time.
 - ex5adj's forward run and adjoint take 0.67 to 0.97 of C's time, and its adjoint steps 0.66
   to 1.04.
-- On the GPU, the Krylov solve takes 0.82 to 0.94 of C's time. The total is 1.02 to 1.10, partly
-  because oxpetsc starts cuSPARSE and copies the matrix in the first product. With geometric
+- On the GPU, the Krylov solve takes 0.73 to 0.89 of C's time with Jacobi or no preconditioner,
+  and whole runs 0.80 to 0.84 (ex2, 1 process, 1000x1000 and 2000x2000, 300 iterations). With geometric
   multigrid (ex29), whole runs take 0.46 to 0.59 of C's time, the setup 0.39 to 0.54, and the
   solve 0.69 to 0.72 with V-cycles and 0.36 to 0.38 with W-cycles. Smoothed aggregation against
   GAMG on ex2: whole runs 0.31 to 0.45, setup 0.17 to 0.29, solve 0.59 to 0.63. ILU(0) and
@@ -374,9 +374,9 @@ shift with unrelated code changes. A program that uses oxpetsc can set the same 
 | `oxpetsc-build` | compiles pointwise functions for GPUs from a build script |
 | `oxpetsc-vec` | layouts, distributed vectors, star forests, CUDA vectors |
 | `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
-| `oxpetsc-ksp` | Krylov solvers, preconditioners, additive Schwarz, supernodal LU and Cholesky (on faer), geometric multigrid, p-multigrid, smoothed aggregation, hypre's BoomerAMG |
+| `oxpetsc-ksp` | Krylov solvers (CG, MINRES, BiCGStab, GMRES, FGMRES, Richardson), preconditioners (Jacobi, SOR, ILU(0), IC(0)), additive Schwarz, supernodal LU and Cholesky (on faer), geometric multigrid, p-multigrid, smoothed aggregation, hypre's BoomerAMG |
 | `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation, unstructured meshes (simplices, quadrilaterals, hexahedra) from Gmsh and their distribution |
-| `oxpetsc-snes` | Newton's method and line searches, the `NonlinearProblem` trait |
+| `oxpetsc-snes` | Newton's method with line searches or a trust region, the `NonlinearProblem` trait |
 | `oxpetsc-ts` | time integrators, models, discrete adjoints, checkpoints |
 | `oxpetsc-fe` | quadrature, P1, P2, Q1, and Q2 Lagrange spaces, finite element models with AD Jacobians, time-dependent models with adjoints |
 | `oxpetsc-fv` | finite volume models (fluxes and boundary states), least-squares reconstruction with limiters, AD Jacobians and adjoints |

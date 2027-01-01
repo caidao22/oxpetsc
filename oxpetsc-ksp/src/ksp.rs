@@ -3,7 +3,7 @@
 use crate::Hierarchy;
 use crate::pc::{self, BlockPc, Built, Ilu0, Pc, PcType};
 use crate::{Mg, NullSpace, Split};
-use crate::{cg, gmres};
+use crate::{bicgstab, cg, gmres, minres, richardson};
 use oxpetsc_core::{Comm, Options, RealScalar, Result, Scalar, bail, cfmt, ensure, log_event};
 use oxpetsc_mat::{CsrMat, Operator};
 use oxpetsc_vec::{NormType, Vector};
@@ -14,6 +14,14 @@ use std::sync::Arc;
 pub enum KspType {
     /// Conjugate gradients, for Hermitian positive definite matrices and preconditioners.
     Cg,
+    /// BiCGStab with left preconditioning, for general matrices, with fixed memory and two
+    /// products per iteration.
+    Bicgstab,
+    /// MINRES, for symmetric indefinite matrices with a positive definite preconditioner.
+    Minres,
+    /// Richardson iteration `x += scale B (b - A x)`; the scale is `-ksp_richardson_scale`.
+    /// Its residual norm is the preconditioned one.
+    Richardson,
     /// Restarted GMRES with left preconditioning and classical Gram-Schmidt.
     Gmres,
     /// Restarted flexible GMRES with right preconditioning, which may vary between iterations.
@@ -26,6 +34,9 @@ pub enum KspType {
 
 oxpetsc_core::option_choices!(KspType {
     "cg" => KspType::Cg,
+    "bcgs" => KspType::Bicgstab,
+    "minres" => KspType::Minres,
+    "richardson" => KspType::Richardson,
     "gmres" => KspType::Gmres,
     "fgmres" => KspType::Fgmres,
     "preonly" => KspType::Preonly,
@@ -159,6 +170,7 @@ pub struct Ksp<T: Scalar> {
     divtol: f64,
     max_it: usize,
     restart: usize,
+    richardson_scale: f64,
     guess_nonzero: bool,
     error_if_not_converged: bool,
     monitor: bool,
@@ -195,6 +207,7 @@ impl<T: Scalar> Ksp<T> {
             divtol: 1e5,
             max_it: 10000,
             restart: 30,
+            richardson_scale: 1.0,
             guess_nonzero: false,
             error_if_not_converged: false,
             monitor: false,
@@ -293,6 +306,22 @@ impl<T: Scalar> Ksp<T> {
             "the GMRES restart must be at least 1"
         );
         self.restart = restart;
+        Ok(self)
+    }
+
+    /// Sets the scale of [`KspType::Richardson`], which must be positive and finite.
+    ///
+    /// # Errors
+    ///
+    /// `ArgWrong` if `scale` is not positive and finite.
+    #[track_caller]
+    pub fn set_richardson_scale(&mut self, scale: f64) -> Result<&mut Self> {
+        ensure!(
+            scale > 0.0 && scale.is_finite(),
+            ArgWrong,
+            "the Richardson scale must be positive and finite"
+        );
+        self.richardson_scale = scale;
         Ok(self)
     }
 
@@ -461,6 +490,9 @@ impl<T: Scalar> Ksp<T> {
         self.max_it = o.read("ksp_max_it", self.max_it, "maximum number of iterations")?;
         let restart = "GMRES and FGMRES iterations before a restart";
         self.set_gmres_restart(o.read("ksp_gmres_restart", self.restart, restart)?)?;
+        let scale = "the scale of Richardson iterations";
+        let scale = o.read("ksp_richardson_scale", self.richardson_scale, scale)?;
+        self.set_richardson_scale(scale)?;
         self.guess_nonzero = o.read(
             "ksp_initial_guess_nonzero",
             self.guess_nonzero,
@@ -642,6 +674,11 @@ impl<T: Scalar> Ksp<T> {
         };
         let info = match self.ksp_type {
             KspType::Cg => cg::solve(&mut ctx, &mut self.work, b, x)?,
+            KspType::Bicgstab => bicgstab::solve(&mut ctx, &mut self.work, b, x)?,
+            KspType::Minres => minres::solve(&mut ctx, &mut self.work, b, x)?,
+            KspType::Richardson => {
+                richardson::solve(&mut ctx, &mut self.work, self.richardson_scale, b, x)?
+            }
             KspType::Gmres => gmres::solve(&mut ctx, &mut self.work, self.restart, false, b, x)?,
             KspType::Fgmres => gmres::solve(&mut ctx, &mut self.work, self.restart, true, b, x)?,
             KspType::Preonly => preonly(&mut ctx, &mut self.work, self.monitor, b, x)?,
@@ -866,6 +903,100 @@ mod hook_tests {
         let mut b = Vector::new(&layout);
         b.set(1.0);
         (a, b, layout)
+    }
+
+    /// The relative true residual of `A x = b`.
+    fn true_residual(a: &oxpetsc_mat::CsrMat<f64>, b: &Vector<f64>, x: &Vector<f64>) -> f64 {
+        let mut r = b.duplicate();
+        a.mult(x, &mut r).unwrap();
+        r.aypx(-1.0, b).unwrap();
+        r.norm(NormType::Two).unwrap() / b.norm(NormType::Two).unwrap()
+    }
+
+    #[test]
+    fn bicgstab_solves_a_nonsymmetric_matrix() {
+        let comm = Comm::serial();
+        let n = 60;
+        let layout = Layout::from_global(&comm, n).unwrap();
+        let mut builder = MatBuilder::square(&layout);
+        for i in 0..n {
+            builder.add(i, i, 2.0).unwrap();
+            if i > 0 {
+                builder.add(i, i - 1, -1.3).unwrap();
+            }
+            if i + 1 < n {
+                builder.add(i, i + 1, -0.7).unwrap();
+            }
+        }
+        let a = builder.assemble().unwrap();
+        let mut b = Vector::new(&layout);
+        b.set(1.0);
+        let mut x = Vector::new(&layout);
+        let mut ksp = Ksp::new(&comm);
+        ksp.set_type(KspType::Bicgstab).set_rtol(1e-10).unwrap();
+        let info = ksp.solve(&a, &b, &mut x).unwrap();
+        assert!(info.reason.converged());
+        assert!(true_residual(&a, &b, &x) < 1e-8);
+    }
+
+    #[test]
+    fn minres_solves_a_symmetric_indefinite_matrix() {
+        let comm = Comm::serial();
+        let n = 60;
+        let layout = Layout::from_global(&comm, n).unwrap();
+        let mut builder = MatBuilder::square(&layout);
+        for i in 0..n {
+            // The eigenvalues 0.3 - 2 cos(k pi / 61) take both signs.
+            builder.add(i, i, 0.3).unwrap();
+            if i > 0 {
+                builder.add(i, i - 1, -1.0).unwrap();
+                builder.add(i - 1, i, -1.0).unwrap();
+            }
+        }
+        let a = builder.assemble().unwrap();
+        let mut b = Vector::new(&layout);
+        b.set(1.0);
+        let mut x = Vector::new(&layout);
+        let mut ksp = Ksp::new(&comm);
+        ksp.set_type(KspType::Minres).set_rtol(1e-10).unwrap();
+        ksp.set_pc(Box::new(crate::BlockPc::new(Box::new(crate::PcNone))));
+        let info = ksp.solve(&a, &b, &mut x).unwrap();
+        assert!(info.reason.converged());
+        assert!(true_residual(&a, &b, &x) < 1e-8);
+    }
+
+    #[test]
+    fn richardson_converges_with_a_damped_scale() {
+        let comm = Comm::serial();
+        let (a, b, layout) = laplacian(&comm, 20);
+        let mut x = Vector::new(&layout);
+        let mut ksp = Ksp::new(&comm);
+        ksp.set_type(KspType::Richardson).set_rtol(1e-6).unwrap();
+        ksp.set_max_it(20000);
+        ksp.set_richardson_scale(0.5).unwrap();
+        ksp.set_pc(Box::new(crate::BlockPc::new(Box::new(crate::PcNone))));
+        let info = ksp.solve(&a, &b, &mut x).unwrap();
+        assert!(info.reason.converged());
+        assert!(true_residual(&a, &b, &x) < 1e-5);
+        assert!(ksp.set_richardson_scale(0.0).is_err());
+    }
+
+    #[test]
+    fn sor_preconditions_cg() {
+        let comm = Comm::serial();
+        let (a, b, layout) = laplacian(&comm, 200);
+        let mut iterations = Vec::new();
+        for sweeps in [1, 4] {
+            let mut x = Vector::new(&layout);
+            let mut ksp = Ksp::new(&comm);
+            ksp.set_type(KspType::Cg).set_rtol(1e-8).unwrap();
+            ksp.set_pc(Box::new(crate::Sor::new(sweeps)));
+            let info = ksp.solve(&a, &b, &mut x).unwrap();
+            assert!(info.reason.converged());
+            assert!(true_residual(&a, &b, &x) < 1e-5);
+            iterations.push(info.iterations);
+        }
+        assert!(iterations[1] < iterations[0]);
     }
 
     #[test]

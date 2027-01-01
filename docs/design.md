@@ -1452,6 +1452,51 @@ G1 and G2 come before M3.
     C's CUDA build does (DMPlex assembles on the host), and atomic adds, which are faster per
     launch but change the order of the sums from run to run.
 
+37. **Decided: more Krylov methods and two simple preconditioners, as PETSc's, with the GPU
+    behavior of their parts** (2026-12-31). BiCGStab (`bcgs`), MINRES (`minres`), and
+    Richardson (`richardson`, `-ksp_richardson_scale`), `-pc_type sor`, and `-pc_type icc`. The
+    choice was by use, not by PETSc's list: PETSc has many more methods that few programs call.
+    - The Krylov methods use only vector operations, products, and reductions, so they run
+      in CUDA memory with no code of their own. Richardson tests the preconditioned norm, as PETSc's
+      default. MINRES is Paige and Saunders'; PETSc's is MINRES-QLP, and the two agree on
+      nonsingular systems (ex2, 1, 2, and 4 processes).
+    - BiCGStab amplifies last-place differences: against C on a 100x50 grid, the residual norms
+      agree to 12 digits at iteration 20 and to 3 digits at iteration 60, so iteration counts
+      to convergence differ by up to 3 with point or no preconditioning. The compares stop
+      those runs at 20 iterations; with ILU(0) and LU blocks they converge in the same number.
+    - `-pc_type sor` is PETSc's default `PCSOR`: local symmetric sweeps on each process's
+      diagonal block, relaxation 1, with the off-process values updated between sweeps
+      (`-pc_sor_its`). `omega` and one-direction sweeps are left out. In CUDA memory the sweeps are
+      multicolor (decision 31), so iteration counts differ from the host's (ex2 400x400, CG: 262
+      on the host, 332 on the device, 1 process).
+    - `-pc_type icc` is IC(0). For a symmetric matrix IC(0) is ILU(0) in another form, so it
+      runs `Ilu0` (and its GPU kernels) and checks what makes it a Cholesky factorization: on the
+      host, a symmetric matrix and positive pivots (an error otherwise; PETSc shifts the diagonal
+      instead). The checks are skipped in CUDA memory. Like `ilu`, it needs one process or
+      `bjacobi` and `asm` around it.
+    - Left out: Chebyshev as a solver, which multigrid has as a smoother.
+    - `-snes_type newtontr` (`SnesType`): Newton's method with a trust region, our own design
+      rather than PETSc's `SNESNEWTONTR`. The linear solve gives the Newton step `y`, cut to
+      the radius; the ratio of the actual reduction of `|F|^2 / 2` to the Gauss-Newton model's
+      `s F . J y - s^2 |J y|^2 / 2` accepts the step (above 0.001), shrinks the radius to a
+      quarter (below 0.25), or doubles it when a cut step gets above 0.75. The radius starts at
+      the length of the first Newton step, so it has no units and the first step is the full one
+      (PETSc's 0.2 is an absolute length); `-snes_tr_delta0` overrides it. The one option left
+      is that one: PETSc's eta, t, and radius limits are constants here, and the solve fails
+      with `DIVERGED_TR_DELTA` below 1e-12 of the first radius. One Jacobian product per
+      Jacobian, no transpose, so it runs with matrix-free products and on the device. Also
+      unlike PETSc, the radius does not stop the Krylov iteration, and grows whenever a good
+      step was cut (PETSc grows only if the Krylov solver stopped on the boundary). Evidence,
+      ex19 17x17 (debug build, iterations): line search 4, 11, 3 and trust region 4, 9, 3 on
+      three lid and Grashof settings; C's `newtontr` stops with `DIVERGED_TR_DELTA` after 5 to
+      13 steps on the same cases with GMRES, and with LU crawls (50 steps from 70.2 to 68.8).
+      With growth off and LU its first 4 function norms agree with C's to 9 digits. Left out:
+      A step below `-snes_stol` times `|x|` with `|F|` not converged is a stall at a minimum of
+      `|F|`, and reports `DIVERGED_TR_DELTA` (ex19 at Grashof 1e6, lid 1000, LU: stalls at
+      2.8e4 after 55 steps; with the line search, C and ours fail there too, so nothing is
+      lost). Left out: Cauchy and dogleg fallbacks (they need `J^T F`), objective functions, the quasi-Newton
+      model.
+
 ## 15. GPUs
 
 NVIDIA GPUs come first, through CUDA. The design keeps the parts of PETSc and other libraries
@@ -1715,6 +1760,10 @@ this one has one. GPU-aware MPI came in G3.
   aijcusparse`): 108 configurations of CG, GMRES, and FGMRES with Jacobi, block Jacobi with
   Jacobi, or none on 1, 2, and 4 processes match in iterations and error norms.
 - CG's norm and `z . r` on the device are one `mdot` of `z` with `[z, r]` (`z . z` is the squared norm): one kernel pair and one wait for the host, where two reductions took two. nsys showed 14 to 16 microseconds of idle GPU after every wait; ex45's cube P2 run's KSPSolve went from 0.591 to 0.558 s over 1670 iterations, 20 microseconds each (it also waits for the 0.32 s of Jacobian kernels queued before it).
+- GPU ex2 after CG's single wait (`GPU=1 scripts/bench.py ex2`, 1 process, CONFIGS gmres+jac,
+  gmres+none, cg+jacobi, gmres+ilu, 300 iterations): KSPSolve takes 0.73 to 0.89 of C's time with
+  Jacobi or no preconditioner (CG 0.73 to 0.84) and 0.23 to 0.50 with ILU(0); whole runs 0.80 to
+  0.84 and 0.26 to 0.51 (1.02 to 1.10 in the G2 run; the cause of the change is not measured). The other GPU ratios in the README are from earlier runs and not remeasured here.
 - VecMAXPY adds up to 32 vectors in one pass over `y`, in the CPU's groups of four. VecMDot takes eight vectors per pass over `x` and copies all results to
   the host once. Dot kernels are compiled for 1, 2, 4, and 8 vectors, since accumulators and
   shared memory for eight lowered the occupancy of single products by a factor of three.

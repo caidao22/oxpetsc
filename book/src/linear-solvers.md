@@ -45,9 +45,11 @@ that does not converge is not an error unless `-ksp_error_if_not_converged` is s
 
 ## Krylov methods
 
-`cg` for Hermitian positive definite problems, `gmres` and `fgmres` (flexible, for
-preconditioners that change between iterations), and `preonly`, which applies the preconditioner
-once. A direct solver is `-ksp_type preonly -pc_type lu`.
+`cg` for Hermitian positive definite problems, `minres` for symmetric indefinite ones (with a
+positive definite preconditioner), `bcgs` (BiCGStab) for general matrices with fixed memory,
+`gmres` and `fgmres` (flexible, for preconditioners that change between iterations),
+`richardson` (`-ksp_richardson_scale`, default 1), and `preonly`, which applies the
+preconditioner once. All of them run in CUDA memory with `-device cuda`. A direct solver is `-ksp_type preonly -pc_type lu`.
 
 ## Preconditioners
 
@@ -55,6 +57,8 @@ once. A direct solver is `-ksp_type preonly -pc_type lu`.
 | --- | --- |
 | `none`, `jacobi` | no preconditioning; the inverse of the diagonal |
 | `ilu` | incomplete LU without fill, on one process |
+| `icc` | incomplete Cholesky without fill for symmetric positive definite matrices, on one process; fails on a pivot that is not positive |
+| `sor` | symmetric Gauss-Seidel sweeps on each process's block (`-pc_sor_its`); multicolor in CUDA memory, so iteration counts differ from the host's |
 | `bjacobi` | one block per process, each solved by `-sub_pc_type` |
 | `asm` | additive Schwarz with `-pc_asm_overlap`, each subdomain solved by `-sub_pc_type` |
 | `lu`, `cholesky` | sparse direct factorizations |

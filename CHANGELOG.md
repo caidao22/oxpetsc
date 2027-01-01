@@ -18,6 +18,9 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ### Added
 
+- `-snes_type newtontr`: Newton's method with a trust region in place of the line search (our own rule, not PETSc's; `-snes_tr_delta0`). ex19 converges where C's `newtontr` diverges.
+- `-pc_type sor` (symmetric Gauss-Seidel sweeps, `-pc_sor_its`; multicolor in CUDA memory) and `-pc_type icc` (IC(0) for symmetric positive definite matrices, on the GPU too). ex2 compares them with C's on 1, 2, and 4 processes.
+- `-ksp_type bcgs` (BiCGStab), `minres`, and `richardson` (`-ksp_richardson_scale`), on the host and in CUDA memory; ex2 compares them with C's on 1, 2, and 4 processes.
 - The example `ts-hessian`: a Hessian-vector product of an ODE's cost from one recorded run, checked against central differences.
 - A SNES residual, a grid time-stepping model, or a cost without GPU code runs on the host; debug builds say so once per cost, release builds say nothing. Terminal costs of grid models run on the GPU, and the transposes of the adjoint stay in CUDA memory on one process.
 - `DenseMat`: a dense matrix distributed by rows, with products, an LU solve, `transpose`, `matmul`, and `solve_mat` (many right-hand sides) on the host and in CUDA memory.

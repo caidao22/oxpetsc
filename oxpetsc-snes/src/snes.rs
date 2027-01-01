@@ -4,6 +4,7 @@ use crate::forcing::EisenstatWalker;
 use crate::linesearch::{LineSearch, LineSearchReason, Problem, Vectors};
 use crate::mffd::{Mffd, MffdParams, Residual};
 use crate::problem::{JacobianMethod, NonlinearProblem};
+use crate::trust::{Failure, TrustRegion};
 use oxpetsc_core::{Comm, Options, RealScalar, Result, Scalar, bail, cfmt, ensure, log_event};
 use oxpetsc_ksp::mg::CoarseOperators;
 use oxpetsc_ksp::{Ksp, PcType};
@@ -33,6 +34,8 @@ pub enum SnesConvergedReason {
     DivergedLineSearch,
     /// The function norm grew above `divtol` times the initial norm.
     DivergedDtol,
+    /// The trust region shrank below its minimum radius.
+    DivergedTrDelta,
 }
 
 impl SnesConvergedReason {
@@ -58,6 +61,7 @@ impl SnesConvergedReason {
             SnesConvergedReason::DivergedMaxIt => "DIVERGED_MAX_IT",
             SnesConvergedReason::DivergedLineSearch => "DIVERGED_LINE_SEARCH",
             SnesConvergedReason::DivergedDtol => "DIVERGED_DTOL",
+            SnesConvergedReason::DivergedTrDelta => "DIVERGED_TR_DELTA",
         }
     }
 }
@@ -107,6 +111,20 @@ pub enum JacobianSource {
     /// grids.
     AdProduct,
 }
+
+/// How Newton's method controls its step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnesType {
+    /// The full step, shortened by a line search (PETSc's `newtonls`).
+    NewtonLs,
+    /// The step cut to a trust region whose radius follows the model's accuracy (`newtontr`).
+    NewtonTr,
+}
+
+oxpetsc_core::option_choices!(SnesType {
+    "newtonls" => SnesType::NewtonLs,
+    "newtontr" => SnesType::NewtonTr,
+});
 
 oxpetsc_core::option_choices!(JacobianSource {
     "ad" => JacobianSource::Ad,
@@ -185,6 +203,8 @@ pub struct Snes<T: Scalar> {
     max_fail: usize,
     max_linear_fail: usize,
     line_search: LineSearch,
+    method: SnesType,
+    trust: TrustRegion,
     ew: Option<EisenstatWalker>,
     monitor: bool,
     print_reason: bool,
@@ -224,6 +244,8 @@ impl<T: Scalar> Snes<T> {
             max_fail: 1,
             max_linear_fail: 1,
             line_search: LineSearch::default(),
+            method: SnesType::NewtonLs,
+            trust: TrustRegion::new(),
             ew: None,
             monitor: false,
             print_reason: false,
@@ -419,6 +441,9 @@ impl<T: Scalar> Snes<T> {
         self.mffd.error_rel = err.unwrap_or(self.mffd.error_rel);
         let utypical = "smallest |u . a| relative to ||a||_1 for the ds step";
         self.mffd.utypical = o.read("mat_mffd_utypical", self.mffd.utypical, utypical)?;
+        let method = "how a step is limited: a line search, or a trust region";
+        self.method = o.read("snes_type", self.method, method)?;
+        self.trust.read(&o)?;
         self.line_search.set_from_options(&o)?;
         let fd = FdColoring::<T>::read_options(&o)?;
         if fd.0.is_some() {
@@ -556,7 +581,7 @@ impl<T: Scalar> Snes<T> {
         {
             self.work.clear();
         }
-        while self.work.len() < if mf { 7 } else { 4 } {
+        while self.work.len() < if mf { 8 } else { 5 } {
             self.work.push(x.duplicate());
         }
         let mut work = std::mem::take(&mut self.work);
@@ -606,7 +631,7 @@ impl<T: Scalar> Snes<T> {
         x: &mut Vector<T>,
         work: &mut [Vector<T>],
     ) -> Result<SnesInfo> {
-        let [f, y, w, g, mf_work @ ..] = work else {
+        let [f, y, w, g, jy, mf_work @ ..] = work else {
             unreachable!("solve() creates the work vectors")
         };
         eval(&*problem, nfuncs, x, f)?;
@@ -621,6 +646,7 @@ impl<T: Scalar> Snes<T> {
             ttol: 0.0,
             rnorm0: 0.0,
         };
+        self.trust.reset();
         let mut reason = test.check(0, 0.0, 0.0, fnorm, nfuncs.get());
         self.print_monitor(0, fnorm);
         let (mut iterations, mut linear_iterations) = (0, 0);
@@ -748,7 +774,21 @@ impl<T: Scalar> Snes<T> {
                 w: &mut *w,
                 g: &mut *g,
             };
-            let ls = self.line_search.apply(&mut problem, vectors, fnorm)?;
+            let ls = if self.method == SnesType::NewtonTr {
+                match self.trust.step(&mut problem, vectors, jy, fnorm)? {
+                    Ok(out) => out,
+                    Err(Failure::FunctionCount) => {
+                        reason = Some(SnesConvergedReason::DivergedFunctionCount);
+                        break;
+                    }
+                    Err(Failure::Radius) => {
+                        reason = Some(SnesConvergedReason::DivergedTrDelta);
+                        break;
+                    }
+                }
+            } else {
+                self.line_search.apply(&mut problem, vectors, fnorm)?
+            };
             if ls.reason == LineSearchReason::FailedFunctionCount {
                 reason = Some(SnesConvergedReason::DivergedFunctionCount);
                 break;
@@ -769,7 +809,13 @@ impl<T: Scalar> Snes<T> {
                 }
             }
             iterations += 1;
+            let trust = self.method == SnesType::NewtonTr;
+            // A trust region that only takes tiny steps sits at a minimum of |F|, not a root.
+            test.stol = if trust { 0.0 } else { self.stol };
             reason = test.check(iterations, ls.xnorm, ls.ynorm, fnorm, nfuncs.get());
+            if trust && reason.is_none() && ls.ynorm < self.stol * ls.xnorm {
+                reason = Some(SnesConvergedReason::DivergedTrDelta);
+            }
             self.print_monitor(iterations, fnorm);
         }
         Ok(SnesInfo {

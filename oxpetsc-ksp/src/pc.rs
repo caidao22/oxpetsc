@@ -170,6 +170,10 @@ pub enum PcType {
     None,
     /// The inverse of the diagonal.
     Jacobi,
+    /// Incomplete Cholesky without fill, IC(0), for symmetric positive definite matrices.
+    Icc,
+    /// Symmetric SOR sweeps on each process's diagonal block.
+    Sor,
     /// Incomplete LU factorization without fill. Needs one process.
     Ilu,
     /// A local preconditioner on the diagonal block of each process (`-sub_pc_type`).
@@ -197,6 +201,8 @@ pub enum PcType {
 oxpetsc_core::option_choices!(PcType {
     "none" => PcType::None,
     "jacobi" => PcType::Jacobi,
+    "sor" => PcType::Sor,
+    "icc" => PcType::Icc,
     "ilu" => PcType::Ilu,
     "bjacobi" => PcType::BJacobi,
     "asm" => PcType::Asm,
@@ -254,6 +260,7 @@ pub(crate) struct PcConfig {
     amg: Option<crate::boomeramg::Config>,
     asm: Option<crate::AsmConfig>,
     mg: Option<crate::mg::Config>,
+    sor_sweeps: usize,
     // The options and prefix the field solvers read at setup.
     split: Option<(crate::fieldsplit::Config, oxpetsc_core::Options, String)>,
 }
@@ -277,6 +284,7 @@ impl PcConfig {
             amg: None,
             asm: None,
             mg: None,
+            sor_sweeps: 1,
             split: None,
             precision: opts.read_optional("pc_precision", "same", precision)?,
             sub_ty: sub.read_optional(
@@ -321,6 +329,15 @@ impl PcConfig {
             Some(PcType::Mg | PcType::Sa) => {
                 config.mg = Some(crate::mg::Config::default().read(opts)?);
             }
+            Some(PcType::Sor) => {
+                config.sor_sweeps =
+                    opts.read("pc_sor_its", 1usize, "symmetric sweeps per application")?;
+                ensure!(
+                    config.sor_sweeps > 0,
+                    Options,
+                    "-pc_sor_its must be positive"
+                );
+            }
             Some(PcType::FieldSplit) => {
                 let split = crate::fieldsplit::Config::default().read(opts)?;
                 config.split = Some((split, opts.options().clone(), opts.prefix().to_owned()));
@@ -364,6 +381,9 @@ impl PcConfig {
                 mg.set_aggregation();
                 return Ok(Built::Mg(Box::new(mg)));
             }
+            PcType::Sor => {
+                return Ok(Built::Other(Box::new(crate::Sor::new(self.sor_sweeps))));
+            }
             PcType::FieldSplit => {
                 let (config, options, prefix) = self.split.clone().unwrap_or_default();
                 return Ok(Built::Other(Box::new(crate::FieldSplit::new(
@@ -380,7 +400,7 @@ impl PcConfig {
                     config,
                 ))));
             }
-            ty @ (PcType::Ilu | PcType::Lu | PcType::Cholesky) if comm.size() > 1 => {
+            ty @ (PcType::Ilu | PcType::Icc | PcType::Lu | PcType::Cholesky) if comm.size() > 1 => {
                 let name = oxpetsc_core::FromOption::to_option(&ty);
                 bail!(
                     Unsupported,
@@ -493,6 +513,7 @@ fn local<T: Scalar>(ty: PcType, factor: &FactorConfig) -> Result<Box<dyn LocalPc
         PcType::None => Box::new(PcNone),
         PcType::Jacobi => Box::new(Jacobi::new()),
         PcType::Ilu | PcType::BJacobi => Box::new(Ilu0::new()),
+        PcType::Icc => Box::new(Icc::new()),
         #[cfg(feature = "faer")]
         PcType::Lu => Box::new(crate::Direct::with_config(
             crate::Factorization::Lu,
@@ -520,6 +541,7 @@ fn local<T: Scalar>(ty: PcType, factor: &FactorConfig) -> Result<Box<dyn LocalPc
         PcType::Asm => bail!(Unsupported, "asm is not a block preconditioner"),
         PcType::Mg => bail!(Unsupported, "mg is not a block preconditioner"),
         PcType::Sa => bail!(Unsupported, "sa is not a block preconditioner"),
+        PcType::Sor => bail!(Unsupported, "sor is not a block preconditioner"),
         PcType::FieldSplit => bail!(Unsupported, "fieldsplit is not a block preconditioner"),
     })
 }
@@ -1195,6 +1217,88 @@ impl<T: Scalar> LocalPc<T> for Ilu0<T> {
     }
 }
 
+/// Incomplete Cholesky without fill, IC(0), in the natural ordering, for symmetric positive
+/// definite matrices.
+///
+/// For a symmetric matrix with a symmetric pattern, IC(0) is ILU(0) in another form (`U = D L^T`),
+/// so this runs [`Ilu0`], including its solves in CUDA memory, and checks what makes the
+/// result a Cholesky factorization: on the host, `setup` fails with
+/// [`Incompatible`](oxpetsc_core::ErrorKind::Incompatible) if the matrix is not symmetric, and with
+/// [`ZeroPivot`](oxpetsc_core::ErrorKind::ZeroPivot) if a pivot is not positive, where the
+/// factors would not be positive definite and CG could break down. PETSc shifts the diagonal
+/// instead; here the matrix is left as it is. The checks are skipped for vectors in CUDA memory.
+#[derive(Clone, Debug)]
+pub struct Icc<T> {
+    ilu: Ilu0<T>,
+}
+
+impl<T: Scalar> Icc<T> {
+    /// Creates a preconditioner to set up.
+    pub fn new() -> Self {
+        Icc { ilu: Ilu0::new() }
+    }
+}
+
+impl<T: Scalar> Default for Icc<T> {
+    fn default() -> Self {
+        Icc::new()
+    }
+}
+
+impl<T: Scalar> LocalPc<T> for Icc<T> {
+    fn scale_invariant(&self) -> bool {
+        true
+    }
+
+    #[track_caller]
+    fn setup(&mut self, a: &Csr<T>) -> Result<()> {
+        ensure!(
+            a.is_symmetric(1e-12),
+            Incompatible,
+            "IC(0) needs a symmetric matrix"
+        );
+        self.ilu.setup(a)?;
+        let f = &self.ilu.factors;
+        for (g, &(start, k)) in f.groups.iter().enumerate() {
+            let block = &f.blocks[f.block_ptr[g]..f.block_ptr[g + 1]];
+            for x in 0..k {
+                // The diagonal holds the inverse pivots.
+                ensure!(
+                    block[x * k + x].re().to_f64() > 0.0,
+                    ZeroPivot,
+                    "IC(0) has a pivot that is not positive in row {}: the matrix is not positive definite or needs more fill",
+                    start + x
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&self, x: &[T], y: &mut [T]) {
+        self.ilu.apply(x, y);
+    }
+
+    #[cfg(feature = "cuda")]
+    fn setup_vectors(&mut self, layout: &Arc<Layout>) -> Result<()> {
+        self.ilu.setup_vectors(layout)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn setup_device(&mut self, a: &Csr<T>, layout: &Arc<Layout>) -> Result<()> {
+        self.ilu.setup_device(a, layout)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn setup_device_block(&mut self, pmat: &CsrMat<T>) -> Result<()> {
+        self.ilu.setup_device_block(pmat)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn apply_vectors(&self, x: &Vector<T>, y: &mut Vector<T>) -> Result<()> {
+        self.ilu.apply_vectors(x, y)
+    }
+}
+
 /// Runs a local preconditioner in single precision: it is set up from a rounded copy of the
 /// matrix, and applied to a rounded copy of `x`.
 pub struct SinglePrecision<T: Scalar> {
@@ -1290,6 +1394,41 @@ mod tests {
             rowptr.push(cols.len());
         }
         Csr::new(n, n, rowptr, cols, values).unwrap()
+    }
+
+    #[test]
+    fn icc_of_tridiagonal_is_exact() -> Result<()> {
+        let a = laplacian(6);
+        let x: Vec<f64> = (0..6).map(|i| 0.1 * (i as f64 + 1.0)).collect();
+        let mut b = vec![0.0; 6];
+        a.mult(&x, &mut b)?;
+        let mut pc = Icc::new();
+        pc.setup(&a)?;
+        let mut y = vec![0.0; 6];
+        pc.apply(&b, &mut y);
+        for (u, v) in x.iter().zip(&y) {
+            assert!((u - v).abs() < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn icc_rejects_matrices_that_are_not_symmetric_positive_definite() {
+        let mut a = laplacian(4);
+        // Symmetric, with a negative pivot in the last row.
+        let mut neg = a.clone();
+        let last = neg.nnz() - 1;
+        neg.values_mut()[last] = -2.0;
+        assert_eq!(
+            Icc::new().setup(&neg).unwrap_err().kind(),
+            ErrorKind::ZeroPivot
+        );
+        // Not symmetric.
+        a.values_mut()[1] = -3.0;
+        assert_eq!(
+            Icc::new().setup(&a).unwrap_err().kind(),
+            ErrorKind::Incompatible
+        );
     }
 
     #[test]
