@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="420" viewBox="0 0 960 420" role="img">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#0b1020"/><stop offset="1" stop-color="#1b1440"/></linearGradient>
+<linearGradient id="brand" x1="0" y1="0" x2="1" y2="0">
+<stop offset="0" stop-color="#ff7a3d"/><stop offset=".5" stop-color="#f472b6"/>
+<stop offset="1" stop-color="#a78bfa"/></linearGradient>
+</defs>
+<style>
+text { font-family: ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; white-space: pre; }
+.muted { fill: #9aa6c4; }
+.title { font-size: 22px; font-weight: 700; }
+.sub { font-size: 14px; fill: #9aa6c4; }
+
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+</style>
+<rect width="960" height="420" rx="18" fill="url(#bg)"/>
+<defs><marker id="head" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 z" fill="#9aa6c4"/></marker></defs>
+<text class="title" x="40" y="44">Problems are traits</text>
+<text class="sub" x="40" y="68">A new discretization implements a trait and gets the solvers, the adjoints, and the GPU paths.</text>
+<rect x="350" y="116" width="250" height="70" rx="12" fill="#111832" stroke="#60a5fa" stroke-width="2"/><text class="mono" x="475" y="148" font-size="16" text-anchor="middle" font-weight="700" style="fill:#60a5fa">NonlinearProblem</text><text x="475" y="170" font-size="12" text-anchor="middle" class="muted">a small trait</text><rect x="40" y="96" width="230" height="38" rx="10" fill="#111832" stroke="#2a3566"/><text class="mono" x="56" y="120" font-size="14" style="fill:#e6edf3">GridResidual</text><text x="262" y="120" font-size="12" text-anchor="end" class="muted">grids</text><path d="M 272 115 L 346 141.0" stroke="#2a3566" stroke-width="2" fill="none" marker-end="url(#head)"/><rect x="40" y="140" width="230" height="38" rx="10" fill="#111832" stroke="#2a3566"/><text class="mono" x="56" y="164" font-size="14" style="fill:#e6edf3">FeResidual</text><text x="262" y="164" font-size="12" text-anchor="end" class="muted">finite elements</text><path d="M 272 159 L 346 161.0" stroke="#2a3566" stroke-width="2" fill="none" marker-end="url(#head)"/><path d="M 602 151 L 656 151" stroke="#2a3566" stroke-width="2" fill="none" marker-end="url(#head)"/><rect x="660" y="106" width="260" height="90" rx="12" fill="#111832" stroke="#2a3566"/><text class="mono" x="676" y="132" font-size="15" font-weight="700" style="fill:#60a5fa">Snes</text><text x="676" y="152" font-size="11.5" class="muted">Newton with line search or trust</text><text x="676" y="168" font-size="11.5" class="muted">region; multigrid from the problem</text><rect x="350" y="266" width="250" height="70" rx="12" fill="#111832" stroke="#a78bfa" stroke-width="2"/><text class="mono" x="475" y="298" font-size="16" text-anchor="middle" font-weight="700" style="fill:#a78bfa">TimeProblem</text><text x="475" y="320" font-size="12" text-anchor="middle" class="muted">a small trait</text><rect x="40" y="224" width="230" height="38" rx="10" fill="#111832" stroke="#2a3566"/><text class="mono" x="56" y="248" font-size="14" style="fill:#e6edf3">GridOde</text><text x="262" y="248" font-size="12" text-anchor="end" class="muted">grids</text><path d="M 272 243 L 346 287.6666666666667" stroke="#2a3566" stroke-width="2" fill="none" marker-end="url(#head)"/><rect x="40" y="268" width="230" height="38" rx="10" fill="#111832" stroke="#2a3566"/><text class="mono" x="56" y="292" font-size="14" style="fill:#e6edf3">FeOde</text><text x="262" y="292" font-size="12" text-anchor="end" class="muted">finite elements</text><path d="M 272 287 L 346 301.0" stroke="#2a3566" stroke-width="2" fill="none" marker-end="url(#head)"/><rect x="40" y="312" width="230" height="38" rx="10" fill="#111832" stroke="#2a3566"/><text class="mono" x="56" y="336" font-size="14" style="fill:#e6edf3">FvOde</text><text x="262" y="336" font-size="12" text-anchor="end" class="muted">finite volumes</text><path d="M 272 331 L 346 314.3333333333333" stroke="#2a3566" stroke-width="2" fill="none" marker-end="url(#head)"/><path d="M 602 301 L 656 301" stroke="#2a3566" stroke-width="2" fill="none" marker-end="url(#head)"/><rect x="660" y="256" width="260" height="90" rx="12" fill="#111832" stroke="#2a3566"/><text class="mono" x="676" y="282" font-size="15" font-weight="700" style="fill:#a78bfa">Ts</text><text x="676" y="302" font-size="11.5" class="muted">RK, DIRK, ARKIMEX, BDF, SSP;</text><text x="676" y="318" font-size="11.5" class="muted">adjoints, tangents, Hessian products</text>
+</svg>

@@ -76,37 +76,13 @@ impl EnvBuilder {
             None => options.parse_args(std::env::args().skip(1)),
         }
         let (world, self_comm, provided) = init_comms(self.thread_level)?;
-        options.section("Program");
-        let help = options.read("help", false, "print the options as objects read them")?;
-        options.set_print_help(help && world.rank() == 0);
+        let program = read_program(&options, world.rank() == 0)?;
         // Logging starts first, so the device setup counts in the total time.
-        if options.read(
-            "log_view",
-            false,
-            "print a summary of the time spent in each event",
-        )? {
+        if program.log_view {
             log::enable();
-            log::set_gpu_timing(options.read(
-                "log_view_gpu_time",
-                false,
-                "time each GPU kernel in the -log_view summary; waits for every kernel",
-            )?);
+            log::set_gpu_timing(program.gpu_time);
         }
-        let space = options.read(
-            "device",
-            MemSpace::Host,
-            "memory space of vectors and matrices",
-        )?;
-        let mat_mult = options.read(
-            "device_mat_mult",
-            MatMultKernel::Library,
-            "kernel of matrix products on the device: library or cpu_order",
-        )?;
-        let aware = options.read(
-            "gpu_aware_mpi",
-            GpuAwareMpi::Auto,
-            "pass device buffers to MPI: auto (when MPI reports CUDA support), on, or off",
-        )?;
+        let (space, mat_mult, aware) = (program.space, program.mat_mult, program.aware);
         let cuda = space == MemSpace::Cuda;
         let reported = cuda && aware != GpuAwareMpi::Off && world.gpu_aware()?;
         crate::ensure!(
@@ -130,6 +106,62 @@ impl EnvBuilder {
             finalized: false,
         })
     }
+}
+
+/// The options the environment itself reads.
+struct Program {
+    log_view: bool,
+    gpu_time: bool,
+    space: MemSpace,
+    mat_mult: MatMultKernel,
+    aware: GpuAwareMpi,
+}
+
+/// Reads the program options. `-help` prints the declarations that follow it when `root`.
+fn read_program(options: &Options, root: bool) -> Result<Program> {
+    options.section("Program");
+    let help = options.read("help", false, "print the options as objects read them")?;
+    options.set_print_help(help && root);
+    let log_view = options.read(
+        "log_view",
+        false,
+        "print a summary of the time spent in each event",
+    )?;
+    let gpu_time = log_view
+        && options.read(
+            "log_view_gpu_time",
+            false,
+            "time each GPU kernel in the -log_view summary; waits for every kernel",
+        )?;
+    Ok(Program {
+        log_view,
+        gpu_time,
+        space: options.read(
+            "device",
+            MemSpace::Host,
+            "memory space of vectors and matrices",
+        )?,
+        mat_mult: options.read(
+            "device_mat_mult",
+            MatMultKernel::Library,
+            "kernel of matrix products on the device: library or cpu_order",
+        )?,
+        aware: options.read(
+            "gpu_aware_mpi",
+            GpuAwareMpi::Auto,
+            "pass device buffers to MPI: auto (when MPI reports CUDA support), on, or off",
+        )?,
+    })
+}
+
+/// Reads `-options_left`, which finalization uses.
+fn read_options_left(options: &Options) -> Result<bool> {
+    options.section("Program");
+    options.read(
+        "options_left",
+        true,
+        "warn about options that were set but never read",
+    )
 }
 
 /// Warns on rank 0 when processes share a GPU on a node without MPS, so their kernels take turns.
@@ -248,12 +280,7 @@ impl Env {
                 print!("{summary}");
             }
         }
-        self.options.section("Program");
-        let warn = self.options.read(
-            "options_left",
-            true,
-            "warn about options that were set but never read",
-        )?;
+        let warn = read_options_left(&self.options)?;
         if warn && root {
             let unused = self.options.unused();
             for (key, shown) in self.options.unused_keys().iter().zip(&unused) {
@@ -283,5 +310,30 @@ impl std::fmt::Debug for Env {
             .field("world", &self.world)
             .field("thread_level", &self.provided)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keeps `options.md` in step with the options the environment reads. Run with
+    /// `OXPETSC_BLESS=1` to rewrite it.
+    #[test]
+    fn options_table_is_current() {
+        let options = Options::new();
+        options.parse_str("-log_view");
+        read_program(&options, false).unwrap();
+        read_options_left(&options).unwrap();
+        let table = options.table(&["Program"]);
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/options.md");
+        if std::env::var_os("OXPETSC_BLESS").is_some() {
+            std::fs::write(path, &table).unwrap();
+        }
+        let current = std::fs::read_to_string(path).unwrap_or_default();
+        assert!(
+            current == table,
+            "options.md is out of date; run with OXPETSC_BLESS=1"
+        );
     }
 }

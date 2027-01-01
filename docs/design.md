@@ -962,7 +962,8 @@ G1 and G2 come before M3.
     gives point smoothers. C's comparisons use `pbjacobi`; C has no point-block SOR for AIJ.
     The alternatives were blocks for smoothed aggregation only, and an option that is off by
     default, which users would have to know about.
-17. **Decided: smoothed aggregation without settings to tune** (2026-12-15). oxpetsc's own
+17. **Decided: smoothed aggregation that sets itself, with two overrides** (2026-12-15;
+    overrides 2027-01-01). oxpetsc's own
     smoothed aggregation, not a copy of GAMG: GAMG's threshold, aggressive-coarsening, square
     graph, eigenvalue-estimate, process-limit, and reuse options are decisions the solver
     makes itself, from a coarsening target, fixed safe choices, and the matrix's pattern.
@@ -972,6 +973,9 @@ G1 and G2 come before M3.
     `Mg`'s, with interpolations from the matrix, and the near-null space comes like the null
     space (decision 16). The alternatives were matching GAMG exactly, which inherits its
     tuning surface and random shuffle, and matching it on one process only.
+    The defaults adapt (threshold halved per level, distance by stencil width); `-mg_sa_threshold`
+    (0 to below 1) and `-mg_sa_distance` (2 or 4, finest level) override them and nothing else
+    is exposed.
     On P2 problems with a mesh, `-pc_type mg` (p-multigrid) is the better choice: ex12 on the
     square mesh (one process, CG to 1e-8) takes 12 iterations and 0.97 s for setup and solve
     with `mg`, against 19 and 1.65 s with SA on the P2 matrix. SA's levels there coarsen about

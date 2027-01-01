@@ -2,7 +2,7 @@
 //! tentative interpolation, and its smoothing, as the host forms them. Node states move between
 //! processes as the bits of `f64` vectors.
 
-use super::{ESTIMATE_STEPS, MIN_NODES_PER_AGGREGATE, Nodes, THETA, TIE, WIDE_STENCIL};
+use super::{ESTIMATE_STEPS, MIN_NODES_PER_AGGREGATE, Nodes, TIE, Tuning, WIDE_STENCIL};
 use super::{chebyshev, reduce_processes};
 use oxpetsc_core::cuda::Cuda;
 use oxpetsc_core::{
@@ -598,6 +598,7 @@ pub(super) fn coarsen<T: Scalar>(
     level: usize,
     wide: bool,
     blocks: bool,
+    tune: Tuning,
 ) -> Result<Option<(CsrMat<T>, Nodes<T>, f64)>> {
     let comm = a.comm();
     let cuda = comm.device().cuda().expect("checked by applies").clone();
@@ -608,15 +609,12 @@ pub(super) fn coarsen<T: Scalar>(
         let _e = log_event!("SAGraph");
         graph(&cuda, a, &nodes.ptr, &nptr, &node_layout)?
     };
-    let mut theta = THETA * 0.5_f64.powi(level as i32);
-    let mut radius = 1;
-    if wide {
+    let (mut theta, floor) = tune.theta(level);
+    let radius = tune.radius(wide, || {
         let edges = comm.all_reduce(graph.local_nnz() as u64, ReduceOp::Sum)?;
         let total = comm.all_reduce(nl as u64, ReduceOp::Sum)?;
-        if edges as f64 > WIDE_STENCIL * total as f64 {
-            radius = 2;
-        }
-    }
+        Ok(edges as f64 > WIDE_STENCIL * total as f64)
+    })?;
     let agg = loop {
         let _e = log_event!("SAAggregate");
         let (agg, roots, members) = aggregate(&cuda, &graph, theta, radius)?;
@@ -626,11 +624,7 @@ pub(super) fn coarsen<T: Scalar>(
         if roots > 0 && (theta == 0.0 || members as f64 >= MIN_NODES_PER_AGGREGATE * roots as f64) {
             break join(&cuda, &graph, -1.0, true, None, agg)?;
         }
-        theta = if theta > THETA * 1e-3 {
-            theta / 4.0
-        } else {
-            0.0
-        };
+        theta = if theta > floor { theta / 4.0 } else { 0.0 };
     };
     let (p0, coarse) = {
         let _e = log_event!("SATentative");

@@ -130,6 +130,12 @@ pub struct Config {
     /// more levels by smoothed aggregation, as on a mesh whose finest grid is the only one,
     /// up to `levels` in all. Needs Galerkin coarse operators.
     pub aggregate_coarse: bool,
+    /// Smoothed aggregation's strength threshold on the finest level, halved on each coarser
+    /// one and lowered while aggregates come out too small; `None` starts at 0.08.
+    pub sa_threshold: Option<f64>,
+    /// Smoothed aggregation's aggregation distance on the finest level, 2 or 4; `None` takes
+    /// 4 when the nodes average more than 8 neighbors.
+    pub sa_distance: Option<u32>,
     /// Print each level's rows and nonzeros and the operator complexity after setup.
     pub view: bool,
 }
@@ -148,6 +154,8 @@ impl Default for Config {
             chebyshev_range: (0.1, 1.1),
             estimate_steps: 10,
             aggregate_coarse: true,
+            sa_threshold: None,
+            sa_distance: None,
             view: false,
         }
     }
@@ -190,10 +198,26 @@ impl Config {
         self.estimate_steps = o.read("estimate_steps", self.estimate_steps, steps)?;
         let below = "continue below the coarsest level by smoothed aggregation";
         self.aggregate_coarse = o.read("aggregate_coarse", self.aggregate_coarse, below)?;
+        let theta = "strength threshold on the finest level of smoothed aggregation";
+        if let Some(t) = o.read_optional("sa_threshold", "0.08", theta)? {
+            self.sa_threshold = Some(t);
+        }
+        let dist = "aggregation distance on the finest level of smoothed aggregation, 2 or 4";
+        if let Some(d) = o.read_optional("sa_distance", "4 on wide stencils, else 2", dist)? {
+            self.sa_distance = Some(d);
+        }
         let view = "print the levels and the operator complexity after setup";
         self.view = o.read("view", self.view, view)?;
         self.check()?;
         Ok(self)
+    }
+
+    /// Smoothed aggregation's overrides.
+    fn aggregation(&self) -> aggregation::Tuning {
+        aggregation::Tuning {
+            threshold: self.sa_threshold,
+            distance: self.sa_distance,
+        }
     }
 
     /// Checks that the settings are in range.
@@ -207,6 +231,16 @@ impl Config {
             self.cycles > 0 && self.levels != Some(0) && self.estimate_steps > 0,
             ArgWrong,
             "cycles, levels, and estimate_steps must be positive"
+        );
+        ensure!(
+            self.sa_threshold.is_none_or(|t| (0.0..1.0).contains(&t)),
+            ArgWrong,
+            "sa_threshold needs 0 <= threshold < 1"
+        );
+        ensure!(
+            self.sa_distance.is_none_or(|d| d == 2 || d == 4),
+            ArgWrong,
+            "sa_distance must be 2 or 4"
         );
         let (lo, hi) = self.chebyshev_range;
         ensure!(
@@ -758,6 +792,7 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                     max,
                     config.point_blocks,
                     false,
+                    config.aggregation(),
                 )?;
                 let mut t = Vec::with_capacity(built.interpolations.len());
                 for (p, r) in built.interpolations {
@@ -931,6 +966,7 @@ impl<T: Scalar> Pc<T> for Mg<T> {
                     room.saturating_add(1),
                     config.point_blocks,
                     true,
+                    config.aggregation(),
                 )?;
                 let transfers = built
                     .interpolations

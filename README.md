@@ -17,6 +17,15 @@ command-line options. It is not a port or a binding. Where Rust allows a better 
 takes it, and C PETSc is the reference it is tested and timed against, configuration by
 configuration.
 
+It is written for simulation codes that solve sparse linear and nonlinear systems, integrate
+time-dependent models, or need gradients of their results, and that should run on CPUs and
+GPUs from one source. The solver, preconditioner, precision, and device are run-time options:
+
+```sh
+cargo run --release --example snes-cavity -- -da_refine 5 -snes_jacobian ad -pc_type sa -snes_monitor
+cargo run --release --features cuda --example snes-cavity -- -da_refine 7 -device cuda
+```
+
 Read the [manual](https://caidao22.github.io/oxpetsc/) and the
 [API reference](https://caidao22.github.io/oxpetsc/api/oxpetsc/).
 
@@ -29,7 +38,7 @@ Read the [manual](https://caidao22.github.io/oxpetsc/) and the
 
 ## Faster than C PETSc
 
-<p align="center"><img src="docs/img/highlights.svg" width="100%" alt="Speedup over C PETSc by area: Jacobians on the GPU 14 to 50 times, finite element residuals 3.3 to 25, direct solvers on the GPU 9.6 to 24, finite element Jacobians 1.4 to 12, multigrid on refined meshes 3.3 to 9.1, finite volumes 3.6 to 7.7, p-multigrid 2.2 to 7.7, nonlinear solves on the GPU 1.8 to 5.9, ILU and Schwarz on the GPU 1.9 to 3.7, smoothed aggregation on the GPU 2.2 to 3.2, Stokes 1.6 to 2.9, Jacobians on the CPU 2.0 to 2.9, geometric multigrid on the GPU 1.8 to 2.1, Krylov solves on the CPU on par"></p>
+<p align="center"><img src="docs/img/highlights.svg" width="100%" alt="Speedup over C PETSc by area: Jacobians on the GPU 14 to 50 times, finite element residuals 3.3 to 25, direct solvers on the GPU 9.6 to 24, finite element Jacobians 1.4 to 12, multigrid on refined meshes 3.3 to 9.1, finite volumes 3.6 to 7.7, p-multigrid 2.2 to 7.7, finite elements on the GPU 4.8 to 20, nonlinear solves on the GPU 2.1 to 5.9, ILU and Schwarz on the GPU 1.9 to 3.7, smoothed aggregation on the GPU 2.2 to 3.2, Stokes 1.6 to 2.9, Jacobians on the CPU 2.0 to 2.9, geometric multigrid on the GPU 1.8 to 2.1, Krylov solves on the CPU on par"></p>
 
 Every number is measured against an optimized C PETSc running PETSc's own tutorials on the
 same machine, with the same answers: `make compare-full` checks iteration counts and norms in
@@ -44,13 +53,40 @@ from tuning:
   pointers.
 - **Whole solvers on the GPU.** Residuals, AD Jacobians, matrix assembly, multigrid setup, and
   smoothers run on the device; in ex19, C PETSc computes the Jacobian on the host and copies it.
-- **Time stepping on the GPU.** Grid and finite element models run their implicit stages,
-  adjoints, tangents, Hessian-vector products, and cost integrals on the device; checkpoints
-  stay in host memory.
 - **Better multigrid.** p-multigrid takes 9 to 14 iterations where GAMG takes 20 to 24, and
-  smoothed aggregation sets up in a fraction of GAMG's time with no settings to tune.
+  smoothed aggregation sets up in a fraction of GAMG's time, with defaults that adapt to the
+  problem.
+- **Gradients for every integrator, on the GPU.** Discrete adjoints, tangents, Hessian-vector
+  products, and cost integrals come from the one model function; implicit stages run on the
+  device and checkpoints stay in host memory. On 240,000 finite element nodes the adjoint takes
+  4.3 s and a Hessian product 8.0 s, against 8.8 s and 27.5 s on the host.
+- **Direct solvers on the GPU.** LU and Cholesky factor and solve in CUDA memory with kernels
+  of our own, and a matching (`-pc_matching`) handles zero diagonals in one iteration.
+- **A trust-region Newton method with one option** (`-snes_type newtontr`), which converges
+  on the driven-cavity cases where C's `newtontr` does not, and GPU solves of the largest
+  finite element meshes, where C's GAMG runs out of GPU memory.
 
-Where oxpetsc is not faster, the [details](#against-c-petsc-in-detail) say so.
+The table gives the speedup over C PETSc on the same problem (2 means half the time), over 1,
+2, and 4 processes; the GPU column compares with C PETSc's CUDA build. `scripts/bench.py` runs
+the configurations, and [`docs/results.md`](docs/results.md) lists every one, including those
+where C is ahead, with a dot plot of all of them.
+
+| Problem | On the CPU | On the GPU |
+| --- | --- | --- |
+| Poisson, Krylov with ILU(0) or Jacobi | 0.96 to 1.08 | 1.19 to 1.25 |
+| Poisson, geometric multigrid | 1.1 to 1.5 | 1.7 to 2.2 |
+| Poisson, smoothed aggregation against GAMG | setup 1.1 to 4.8 | setup 3.4 to 5.9, whole runs 2.2 to 3.2 |
+| Direct solves, LU and Cholesky | setup 2.9 to 8.3 | whole runs 9.6 to 24 |
+| Driven cavity, Newton with an exact Jacobian | 1.04 to 1.3 | 2.1 to 4.5 |
+| Finite elements: Poisson, elasticity, heat | residuals 3.3 to 25 | whole runs 4.8 to 100 |
+| Finite elements, p-multigrid on P2 and Q2 | 2.2 to 7.7 | |
+| Stokes with field split | 1.1 to 1.7 | 2.6 to 6.3 |
+| Finite volumes, shallow water | 3.6 to 7.7 | |
+| Gray-Scott with adjoints | 1.0 to 1.5 | |
+
+Exact Jacobians from automatic differentiation are 2.0 to 2.9 times faster than C's
+finite-difference Jacobians on the driven cavity. LU and Cholesky on the GPU use kernels of our
+own and take 1.8 to 2.5 times less time than cuDSS.
 
 ## What you get over C PETSc
 
@@ -87,6 +123,8 @@ Exact Jacobians are not just more accurate; they are faster than finite differen
 
 ## Gradients from the same model
 
+<p align="center"><img src="docs/img/gradients.svg" width="100%" alt="One model function feeds solve_recorded, which gives the adjoint, cost integrals, tangents, and Hessian products; on the GPU the implicit stages run on the device and checkpoints stay in host memory"></p>
+
 A time-dependent model is one function too. It fills labeled terms of
 `m(u) u' = stiff + nonstiff`; implicit, explicit, and IMEX integrators all use it, and moving a
 term between `stiff` and `nonstiff` is the only change between them:
@@ -114,6 +152,16 @@ and so do forward sensitivities (`rec.tangent`).
 Under a memory limit, checkpoints follow revolve or cams (`-ts_trajectory_max_cps_ram`), and every
 schedule gives the same gradient to the last bit.
 
+<p align="center"><img src="docs/img/grayscott.png" width="420" alt="Gray-Scott pattern computed by oxpetsc: rings of spots on a periodic 128 by 128 grid"></p>
+
+The Gray-Scott pattern above is the `v` field of `ts-grayscott`, the example whose adjoint gives
+the derivative of the state at the center with respect to every grid value of the initial state:
+
+```sh
+cargo run --release --example ts-grayscott -- -forwardonly -da_grid_x 128 -da_grid_y 128 \
+    -ts_max_time 2000 -ts_time_step 1 -save_field state.txt
+```
+
 ## Compose the solver at run time
 
 <p align="center"><img src="docs/img/stack.svg" width="100%" alt="A command line chooses the Krylov method, the preconditioner, the device, and the number of processes"></p>
@@ -123,69 +171,23 @@ the method, preconditioner, tolerances, monitors, and where the data lives. `-he
 option the program reads, with its value and description, and `-log_view` reports time, flops,
 and host-device copies per event.
 
-## Against C PETSc in detail
+## Designed differently
 
-<p align="center"><img src="docs/img/speed.svg" width="100%" alt="oxpetsc time divided by C PETSc time for each benchmark configuration"></p>
+<p align="center"><img src="docs/img/traits.svg" width="100%" alt="Grid, finite element, and finite volume problems implement NonlinearProblem or TimeProblem and use the same Snes and Ts solvers"></p>
 
-Each dot is one configuration: solver, grid, and process count; the white tick is the median.
-`scripts/bench.py` runs them against an optimized C PETSc, and `scripts/readme_figures.py` draws
-this figure from its logs.
-
-- ex2's linear solves take 0.93 to 1.04 of C's time, and ex19's Newton solves 0.76 to 0.96,
-  where oxpetsc's ILU(0) solves are faster.
-- LU and Cholesky on the host are supernodal factorizations of our own, LU with static pivots (`L D L^T` when symmetric):
-  setup takes 0.12 to 0.34 of C's time and solves 0.74 to 1.02 on ex2, and additive Schwarz
-  with LU or Cholesky blocks applies in 0.50 to 0.76 of C's time.
-- ex5adj's forward run and adjoint take 0.67 to 0.97 of C's time, and its adjoint steps 0.66
-  to 1.04.
-- On the GPU, the Krylov solve takes 0.73 to 0.89 of C's time with Jacobi or no preconditioner,
-  and whole runs 0.80 to 0.84 (ex2, 1 process, 1000x1000 and 2000x2000, 300 iterations). With geometric
-  multigrid (ex29), whole runs take 0.46 to 0.59 of C's time, the setup 0.39 to 0.54, and the
-  solve 0.69 to 0.72 with V-cycles and 0.36 to 0.38 with W-cycles. Smoothed aggregation against
-  GAMG on ex2: whole runs 0.31 to 0.45, setup 0.17 to 0.29, solve 0.59 to 0.63. ILU(0) and
-  additive Schwarz on ex2: whole runs 0.27 to 0.53, preconditioner 0.20 to 0.46. LU and
-  Cholesky by our own supernodal kernels: whole runs 0.04 to 0.10 of C's time, solves 0.07 to
-  0.34, and 0.40 to 0.56 of cuDSS's. hypre's BoomerAMG on the GPU: whole runs
-  0.73 to 0.80, setup 0.68 to 0.85. Multigrid with multicolor Gauss-Seidel against C's SOR
-  (which runs on the CPU): whole runs 0.52 to 0.57, solves 0.07 to 0.09. ex19 with its
-  residual, AD Jacobian, and matrix assembly on the GPU: whole runs 0.22 to 0.47 of C's time,
-  Newton solves 0.23 to 0.37, Jacobians 0.02 to 0.07 of C's finite-difference ones; with ILU(0),
-  whole runs 0.17 to 0.24. Finite elements with residuals and AD Jacobians assembled on the
-  GPU: whole runs 0.05 to 0.21 of C's time on ex12 and ex17, 0.01 to 0.16 on ex45, and 0.16
-  to 0.39 on ex62 (Stokes, field split); C's GAMG runs out of GPU memory on ex17's largest
-  meshes, where smoothed aggregation solves in 0.6 to 2.7 s.
-- On unstructured meshes (ex12, ex17, ex45), finite element residuals take 0.04 to 0.20 of C's
-  time and AD Jacobians 0.08 to 0.54 of C's hand-written ones; explicit steps of the heat equation
-  take 0.13 to 0.29. Rerun on the ParMETIS build: residuals 0.07 to 0.22 and AD Jacobians 0.15 to
-  0.59. On quadrilaterals and hexahedra (Q1 and Q2), residuals take 0.08 to 0.30 of C's time, AD
-  Jacobians 0.19 to 0.69. With the owned nodes in reverse Cuthill-McKee order (the default),
-  Jacobi solves take 0.36 to 0.99 of C's time on one process (ex12; ex17 0.55 to 0.81) and 0.46 to
-  1.26 on 2 and 4 (ex12 0.77 to 1.16, ex17 0.46 to 1.26; above 1.16 only on ex17's cube P1; cube
-  P2 on 4 processes 1.08 to 1.11, in the diagonal block of the product).
-- With finite volumes (ex11, shallow water), whole runs take 0.13 to 0.28 of C's time and
-  residuals 0.06 to 0.26.
-- With field split (ex62, Stokes with Schur splits), whole runs take 0.59 to 0.93 of C's time,
-  AD Jacobians 0.28 to 0.43, and solves 0.66 to 1.05.
-- With hypre's BoomerAMG, preconditioner setup takes 0.84 to 0.96 of C's time on ex2 (0.97 to
-  1.12 on ex12 and ex17) and applications 0.98 to 1.03; whole ex2 runs take 0.65 to 0.95.
-- With geometric multigrid (ex29), whole runs take 0.67 to 0.91 of C's time, preconditioner
-  setup 0.57 to 1.16, and applications 0.82 to 1.17.
-- Smoothed aggregation (`-pc_type sa`) has no settings to tune. Against GAMG's defaults on
-  ex12 and ex17 (1, 2, and 4 processes), it sets up in 0.21 to 0.94 of GAMG's time and solves
-  in 0.71 to 1.43 (above 1.15 only on 3-D P1 Poisson solves of 11 to 24 milliseconds). Against hypre's BoomerAMG it sets up in 0.27 to 0.82 and solves in 0.37
-  to 1.93 (BoomerAMG takes fewer iterations on Poisson problems).
-- p-multigrid (`-pc_type mg` on P2 elements: P1 below, then smoothed aggregation) takes 9 to 14
-  iterations against GAMG's 20 to 24 on ex12 and ex17. It sets up in 0.06 to 0.44 of GAMG's
-  time and solves in 0.41 to 0.67; against hypre's BoomerAMG it sets up in 0.19 to 0.40 and
-  solves in 0.61 to 1.45. Whole runs take 0.17 to 0.45 of C's time, and 0.13 to 0.45 of
-  GAMG's on Q2 quadrilaterals and hexahedra.
-- With geometric multigrid on refined Gmsh meshes (`-dm_refine_hierarchy 3`, against PCMG on
-  DMPlex), whole runs take 0.11 to 0.30 of C's time on ex12 and 0.15 to 0.29 on ex17, with
-  setup 0.04 to 0.22 and solves 0.10 to 0.84. ex62 with the Stokes velocity on multigrid
-  takes 0.34 to 0.64 of the time of C's with GAMG.
-- Known gaps: on the GPU, VecMDot takes 0.98 to 1.22 times C's time and MatMult 1.13 to 1.34
-  (ex2, kernel times), and ex45's short solves in 3-D up to 1.13. Multicolor Gauss-Seidel can
-  take an iteration more than C's sequential SOR. On the CPU, VecNorm matches OpenBLAS and VecMDot takes 0.91 to 1.01 of C's time (AVX2 dispatch at run time, `x` in cache blocks).
+- **One residual, host and GPU.** A grid residual is compiled twice from the same file: to
+  machine code for the CPU, and to PTX for the GPU by a build script, in stable Rust. There is
+  no CUDA C to write for it, and the AD Jacobian and Jacobian products run on the device too.
+- **Problems are traits.** Newton's method, the time integrators, and multigrid take a
+  problem through a small trait. Grids (`GridResidual`), finite elements (`FeResidual`), and
+  finite volumes (`FvOde`) plug into the same solvers, so the adjoints, the GPU paths, and
+  multigrid reach a new discretization without new solver code.
+- **Defaults that adapt, with overrides.** Smoothed aggregation picks its aggregation
+  distance from the stencil, halves its threshold per level, and takes the near-null space from
+  the problem. The trust radius starts from the first Newton step. `-mg_sa_threshold` and
+  `-mg_sa_distance` override the first two when you know better.
+- **Library options are documented, and checked.** The [options index](https://caidao22.github.io/oxpetsc/options-index.html)
+  is generated from the declarations in the code, and a test fails when a table is out of date.
 
 ## Tested against PETSc
 
@@ -278,50 +280,39 @@ ksp.set_from_options(env.options())?;
 let info = ksp.solve(&a, &b, &mut x)?;
 ```
 
-The crate documentation of `oxpetsc-ksp`, `oxpetsc-snes`, `oxpetsc-ts`, and `oxpetsc-dm` lists
-their options.
+The [options index](https://caidao22.github.io/oxpetsc/options-index.html) lists every option
+the library reads.
 
 ### On the GPU
 
-The `cuda` feature adds CUDA memory (`-device cuda`). Vectors, reductions, matrix products, ghost
-exchanges, and preconditioners run on the device, so Krylov solvers run with their vectors
-there. CUDA is loaded at run time, so the feature builds without CUDA installed; running needs
-the CUDA `lib64` directory on `LD_LIBRARY_PATH`.
+The `cuda` feature adds CUDA memory (`-device cuda`). CUDA is loaded at run time, so the feature
+builds without CUDA installed; running needs the CUDA `lib64` directory on `LD_LIBRARY_PATH`.
+Vectors, reductions, matrix products, and ghost exchanges live on the device, and so do these
+components:
 
-- Matrix products use cuSPARSE. `-device_mat_mult cpu_order` sums each row in the CPU's order.
-- Geometric multigrid and smoothed aggregation set up and cycle on the device: Galerkin
-  products, transposes, interpolations, and the aggregation run there, and the cycle applies
-  Chebyshev smoothing and the coarse inverse in one kernel. Gauss-Seidel smoothing is
-  multicolor there.
-- Block Jacobi and additive Schwarz run on the device with ILU(0), LU, or Cholesky blocks.
-  ILU(0) factors and solves there, the rows of a point together. LU and Cholesky factor and
-  solve there by supernodal kernels of our own, or by NVIDIA's cuDSS on request
-  (`CUDSS_DIR`). ILU(0), Jacobi, and our LU, which do not exchange rows, take a matching on
-  weak diagonals (`-pc_matching`), which C PETSc has only through MUMPS or SuperLU_DIST.
-  Schwarz keeps its subdomain matrices on the device.
-- With a hypre built with CUDA, BoomerAMG sets up and solves on the device.
-- Finite element residuals, AD Jacobians, and AD products run on the device, added
-  atomically in one launch (or by cell colors, for sums that repeat), from the model compiled
-  to PTX (`oxpetsc_build::fe_models`; see `oxpetsc/build.rs` and
-  [`fe-poisson`](oxpetsc/examples/fe-poisson)), with field split in CUDA memory.
-- Time stepping (`oxpetsc-ts`) runs on the device for grid models (`oxpetsc_build::ode_models`)
-  and finite element models (`fe_time_models`, with costs through `fe_time_models_with_costs`):
-  implicit stages, adjoints, tangents, Hessian-vector products, parameter gradients, and cost
-  integrals. On a 240,000-node finite element model (1 process), the adjoint takes 4.3 s and a
-  Hessian product 8.0 s, against 8.8 s and 27.5 s on the host. A model or cost without GPU code
-  runs on the host; a debug build prints one line.
-- Pointwise residuals run on the device with their AD Jacobians and products, bit for bit as
-  on the CPU. The residual lives in a file of its own, which the program includes as a module
-  and the build script also compiles for the GPU (`oxpetsc_build::point_functions`; see
-  `oxpetsc/build.rs` and [`snes-cavity`](oxpetsc/examples/snes-cavity)); this needs `rustup target add
+- Krylov solvers, with Jacobi, ILU(0), additive Schwarz, and LU or Cholesky blocks; LU and
+  Cholesky use supernodal kernels of our own, or NVIDIA's cuDSS on request (`CUDSS_DIR`).
+  A matching (`-pc_matching`) handles weak diagonals; C PETSc offers one only through MUMPS or
+  SuperLU_DIST.
+- Geometric multigrid, p-multigrid, and smoothed aggregation: setup and cycle, including
+  multicolor Gauss-Seidel. BoomerAMG runs on the device when hypre is built with CUDA.
+- Grid and finite element residuals, AD Jacobians, AD products, and matrix assembly, compiled
+  to PTX from the same model. A grid residual lives in a file of its own, which the program
+  includes as a module and the build script also compiles for the GPU
+  (`oxpetsc_build::point_functions`; see `oxpetsc/build.rs` and
+  [`snes-cavity`](oxpetsc/examples/snes-cavity)). This needs `rustup target add
   nvptx64-nvidia-cuda` and `rustup component add llvm-bitcode-linker`.
-- With an MPI that reports CUDA support, ghost exchanges pass device buffers to MPI
-  (`-gpu_aware_mpi (auto|on|off)`).
-- The ranks of a host take its GPUs round-robin. With more ranks than GPUs, start NVIDIA's MPS
-  (`nvidia-cuda-mps-control -d`); oxpetsc warns when it finds no MPS daemon.
-- Compiled kernels are cached in `~/.cache/oxpetsc` (`OXPETSC_CACHE_DIR`; empty turns the cache
-  off).
-- `-log_view_gpu_time` times each kernel in the `-log_view` summary.
+- Time stepping: implicit stages, adjoints, tangents, Hessian-vector products, and cost
+  integrals, for grid models (`oxpetsc_build::ode_models`) and finite element models
+  (`fe_time_models`). A model or cost without GPU code runs on the host; a debug build prints
+  one line.
+
+Further settings: `-gpu_aware_mpi (auto|on|off)` passes device buffers to MPI when it reports
+CUDA support, `-device_mat_mult cpu_order` sums each row in the CPU's order, and
+`-log_view_gpu_time` times each kernel. The ranks of a host take its GPUs round-robin; with more
+ranks than GPUs, start NVIDIA's MPS (`nvidia-cuda-mps-control -d`), and oxpetsc warns if it finds
+none. Compiled kernels are cached in `~/.cache/oxpetsc` (`OXPETSC_CACHE_DIR`; empty disables it).
+The [GPU chapter](https://caidao22.github.io/oxpetsc/gpus.html) of the manual has the details.
 
 ## Roadmap
 
@@ -366,26 +357,7 @@ launcher. `.cargo/config.toml` aligns loops to 64 bytes on x86-64 and AArch64, s
 shift with unrelated code changes. A program that uses oxpetsc can set the same flag:
 `RUSTFLAGS="-C llvm-args=-align-loops=64"`.
 
-| Crate | Contents |
-| --- | --- |
-| `oxpetsc` | re-exports the crates below |
-| `oxpetsc-core` | communicators, options, errors, logging, scalars and dual numbers, devices |
-| `oxpetsc-kernel` | scalars, dual numbers, and pointwise functions, which also build for GPUs |
-| `oxpetsc-build` | compiles pointwise functions for GPUs from a build script |
-| `oxpetsc-vec` | layouts, distributed vectors, star forests, CUDA vectors |
-| `oxpetsc-mat` | the `Operator` trait, sequential and distributed CSR matrices, assembly |
-| `oxpetsc-ksp` | Krylov solvers (CG, MINRES, BiCGStab, GMRES, FGMRES, Richardson), preconditioners (Jacobi, SOR, ILU(0), IC(0)), additive Schwarz, supernodal LU and Cholesky (on faer), geometric multigrid, p-multigrid, smoothed aggregation, hypre's BoomerAMG |
-| `oxpetsc-dm` | structured grids, Jacobians by automatic differentiation, unstructured meshes (simplices, quadrilaterals, hexahedra) from Gmsh and their distribution |
-| `oxpetsc-snes` | Newton's method with line searches or a trust region, the `NonlinearProblem` trait |
-| `oxpetsc-ts` | time integrators, models, discrete adjoints, checkpoints |
-| `oxpetsc-fe` | quadrature, P1, P2, Q1, and Q2 Lagrange spaces, finite element models with AD Jacobians, time-dependent models with adjoints |
-| `oxpetsc-fv` | finite volume models (fluxes and boundary states), least-squares reconstruction with limiters, AD Jacobians and adjoints |
-| `oxpetsc-mpitest` | programs that check oxpetsc under `mpiexec`, and the tests that run them |
-
-## History
-
-The repository started as an ABI-compatible drop-in port of three PETSc C files. That code is kept
-at the tag `dropin-final`.
+The crates and their contents are listed in the [API reference](https://caidao22.github.io/oxpetsc/api/oxpetsc/).
 
 ## License
 

@@ -8,6 +8,8 @@
 //! Jacobian-vector products by automatic differentiation. A [`FeTimeModel`] gives
 //! `M(u) u' = stiff + nonstiff` in the same form, and a [`FeOde`] binds it to a space for
 //! [`Ts`](oxpetsc_ts::Ts), with adjoints, tangents, and Hessian products for [`FeCost`]s.
+//!
+#![doc = include_str!("../options.md")]
 
 mod cell;
 #[cfg(feature = "cuda")]

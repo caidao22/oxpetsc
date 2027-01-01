@@ -81,7 +81,7 @@ Useful options:
 |---|---|
 | `-fe_reorder rcm\|none` | number the owned nodes in reverse Cuthill-McKee order (default `rcm`), so products miss the cache less |
 | `-pc_type mg` | on P2 problems, p-multigrid down to P1, then smoothed aggregation; on refined meshes, geometric levels |
-| `-pc_type sa` | smoothed aggregation, with the near-null space (rigid-body modes in elasticity) from the problem; for P2 spaces use `-pc_type mg`, which coarsens in degree first and takes fewer iterations |
+| `-pc_type sa` | smoothed aggregation, with the near-null space (rigid-body modes in elasticity) from the problem; `-mg_sa_threshold` and `-mg_sa_distance` override the automatic choices; for P2 spaces use `-pc_type mg`, which coarsens in degree first and takes fewer iterations |
 
 ## On the GPU
 

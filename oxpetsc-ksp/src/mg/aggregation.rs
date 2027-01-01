@@ -39,6 +39,39 @@ const TIE: f64 = 1e-8;
 /// GMRES iterations that estimate the largest eigenvalue for smoothing the interpolation.
 const ESTIMATE_STEPS: usize = 10;
 
+/// Overrides of smoothed aggregation's automatic choices; `None` keeps the automatic one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Tuning {
+    /// The strength threshold on the finest level (default 0.08, halved on each coarser one);
+    /// it still falls when aggregates come out too small.
+    pub threshold: Option<f64>,
+    /// The aggregation distance on the finest level of a hierarchy, 2 or 4 (default: 4 when
+    /// the nodes average more than 8 neighbors, else 2).
+    pub distance: Option<u32>,
+}
+
+impl Tuning {
+    /// The threshold of `level` and the floor below which it drops to zero.
+    pub(super) fn theta(self, level: usize) -> (f64, f64) {
+        let base = self.threshold.unwrap_or(THETA);
+        (base * 0.5_f64.powi(level as i32), base * 1e-3)
+    }
+
+    /// Half the aggregation distance: 2 for distance 4. `wide_stencil` says whether the nodes
+    /// average more than `WIDE_STENCIL` neighbors; it is asked only when it decides.
+    pub(super) fn radius(
+        self,
+        finest: bool,
+        wide_stencil: impl FnOnce() -> Result<bool>,
+    ) -> Result<usize> {
+        Ok(match (finest, self.distance) {
+            (false, _) | (_, Some(2)) => 1,
+            (true, Some(_)) => 2,
+            (true, None) => 1 + usize::from(wide_stencil()?),
+        })
+    }
+}
+
 /// The levels smoothed aggregation builds.
 pub(crate) struct Levels<T: Scalar> {
     /// The interpolations and their transposes, coarsest first.
@@ -73,6 +106,7 @@ pub(crate) fn build<T: Scalar>(
     max_levels: usize,
     blocks: bool,
     below: bool,
+    tune: Tuning,
 ) -> Result<Levels<T>> {
     let _e = log_event!("PCSetUp_SA");
     let (basis, m) = basis(a.rows(), null, near)?;
@@ -97,12 +131,12 @@ pub(crate) fn build<T: Scalar>(
         }
         #[cfg(feature = "cuda")]
         let level = if cuda::applies(al, k) {
-            cuda::coarsen(al, &nodes, k, ps.len(), wide, blocks)?
+            cuda::coarsen(al, &nodes, k, ps.len(), wide, blocks, tune)?
         } else {
-            coarsen(al, &nodes, k, ps.len(), wide, blocks)?
+            coarsen(al, &nodes, k, ps.len(), wide, blocks, tune)?
         };
         #[cfg(not(feature = "cuda"))]
-        let level = coarsen(al, &nodes, k, ps.len(), wide, blocks)?;
+        let level = coarsen(al, &nodes, k, ps.len(), wide, blocks, tune)?;
         let Some((p, coarse, e)) = level else {
             break;
         };
@@ -222,6 +256,7 @@ fn coarsen<T: Scalar>(
     level: usize,
     wide: bool,
     blocks: bool,
+    tune: Tuning,
 ) -> Result<Option<(CsrMat<T>, Nodes<T>, f64)>> {
     let comm = a.comm();
     let nl = nodes.ptr.len().saturating_sub(1);
@@ -231,17 +266,14 @@ fn coarsen<T: Scalar>(
         graph(a, &nodes.ptr, &node_layout)?
     };
     // Lower the threshold while aggregates come out too small or not at all.
-    let mut theta = THETA * 0.5_f64.powi(level as i32);
+    let (mut theta, floor) = tune.theta(level);
     // Wide stencils aggregate the finest level at distance 4, which keeps its coarse operator
     // from filling in.
-    let mut radius = 1;
-    if wide {
+    let radius = tune.radius(wide, || {
         let edges = comm.all_reduce(graph.nbr.len() as u64, ReduceOp::Sum)?;
         let total = comm.all_reduce(nl as u64, ReduceOp::Sum)?;
-        if edges as f64 > WIDE_STENCIL * total as f64 {
-            radius = 2;
-        }
-    }
+        Ok(edges as f64 > WIDE_STENCIL * total as f64)
+    })?;
     let agg = loop {
         let _e = log_event!("SAAggregate");
         let (agg, roots, members) = aggregate(&graph, &node_layout, theta, radius)?;
@@ -251,11 +283,7 @@ fn coarsen<T: Scalar>(
         if roots > 0 && (theta == 0.0 || members as f64 >= MIN_NODES_PER_AGGREGATE * roots as f64) {
             break join_weak(&graph, &node_layout, agg)?;
         }
-        theta = if theta > THETA * 1e-3 {
-            theta / 4.0
-        } else {
-            0.0
-        };
+        theta = if theta > floor { theta / 4.0 } else { 0.0 };
     };
     let (p0, coarse) = {
         let _e = log_event!("SATentative");
@@ -1112,6 +1140,28 @@ mod tests {
 
     fn transpose(a: &[f64], k: usize) -> Vec<f64> {
         (0..k * k).map(|e| a[(e % k) * k + e / k]).collect()
+    }
+
+    #[test]
+    fn tuning_defaults_are_automatic_and_overrides_apply() {
+        let auto = Tuning::default();
+        assert_eq!(auto.theta(0).0, THETA);
+        assert_eq!(auto.theta(2).0, THETA / 4.0);
+        assert_eq!(auto.radius(true, || Ok(true)).unwrap(), 2);
+        assert_eq!(auto.radius(true, || Ok(false)).unwrap(), 1);
+        assert_eq!(auto.radius(false, || Ok(true)).unwrap(), 1);
+        let t = Tuning {
+            threshold: Some(0.2),
+            distance: Some(4),
+        };
+        assert_eq!(t.theta(1).0, 0.1);
+        assert_eq!(t.radius(true, || panic!("not asked")).unwrap(), 2);
+        assert_eq!(t.radius(false, || panic!("not asked")).unwrap(), 1);
+        let two = Tuning {
+            threshold: None,
+            distance: Some(2),
+        };
+        assert_eq!(two.radius(true, || panic!("not asked")).unwrap(), 1);
     }
 
     #[test]

@@ -10,6 +10,8 @@
 //! let comm = Comm::serial();
 //! assert_eq!(comm.all_reduce(3.0, ReduceOp::Sum).unwrap(), 3.0);
 //! ```
+//!
+#![doc = include_str!("../options.md")]
 
 pub mod cfmt;
 pub mod comm;

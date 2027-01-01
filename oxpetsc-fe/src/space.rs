@@ -1284,6 +1284,27 @@ impl<'m> Space<'m> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Options, SpaceBuilder};
+
+    /// Keeps `options.md` in step with the options spaces read. Run with `OXPETSC_BLESS=1` to
+    /// rewrite it.
+    #[test]
+    fn options_table_is_current() {
+        let options = Options::new();
+        let mesh = crate::testmesh::cube(2, 1);
+        SpaceBuilder::new(&mesh).from_options(&options).unwrap();
+        let table = options.table(&["Finite element spaces"]);
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/options.md");
+        if std::env::var_os("OXPETSC_BLESS").is_some() {
+            std::fs::write(path, &table).unwrap();
+        }
+        let current = std::fs::read_to_string(path).unwrap_or_default();
+        assert!(
+            current == table,
+            "options.md is out of date; run with OXPETSC_BLESS=1"
+        );
+    }
+
     use super::rcm_order;
 
     #[test]

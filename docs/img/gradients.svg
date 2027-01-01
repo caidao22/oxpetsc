@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="494" viewBox="0 0 960 494" role="img">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#0b1020"/><stop offset="1" stop-color="#1b1440"/></linearGradient>
+<linearGradient id="brand" x1="0" y1="0" x2="1" y2="0">
+<stop offset="0" stop-color="#ff7a3d"/><stop offset=".5" stop-color="#f472b6"/>
+<stop offset="1" stop-color="#a78bfa"/></linearGradient>
+</defs>
+<style>
+text { font-family: ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; white-space: pre; }
+.muted { fill: #9aa6c4; }
+.title { font-size: 22px; font-weight: 700; }
+.sub { font-size: 14px; fill: #9aa6c4; }
+.math { font-family: Georgia, 'Times New Roman', serif; font-style: italic; }
+.plain { font-family: ui-sans-serif, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; font-style: normal; font-size: 13px; }
+
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+</style>
+<rect width="960" height="494" rx="18" fill="url(#bg)"/>
+<defs><marker id="head" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 z" fill="#9aa6c4"/></marker></defs>
+<text class="title" x="40" y="44">Gradients from the same model</text>
+<text class="sub" x="40" y="68">The adjoint is derived from a record of each step, so every integrator has one.</text>
+<rect x="40" y="150" width="230" height="120" rx="12" fill="#111832" stroke="#ff7a3d" stroke-width="1.5"/><text x="58" y="178" font-size="16" font-weight="700" style="fill:#ff7a3d">One model function</text><text class="math" x="58" y="204" font-size="15" style="fill:#e6edf3">m(u) u′ = stiff(u) + nonstiff(u)</text><text x="58" y="224" font-size="12.5" style="fill:#e6edf3">generic over the scalar</text><text x="58" y="244" font-size="12.5" style="fill:#e6edf3">written once</text><rect x="330" y="150" width="230" height="120" rx="12" fill="#111832" stroke="#a78bfa" stroke-width="1.5"/><text x="348" y="178" font-size="16" font-weight="700" style="fill:#a78bfa">solve_recorded</text><text x="348" y="204" font-size="12.5" style="fill:#e6edf3">any integrator:</text><text x="348" y="224" font-size="12.5" style="fill:#e6edf3">RK, DIRK, ARKIMEX, BDF</text><text x="348" y="244" font-size="12.5" style="fill:#e6edf3">a record of every step</text><path d="M 272 210 L 326 210" stroke="#2a3566" stroke-width="2" fill="none" marker-end="url(#head)"/><rect x="620" y="84" width="300" height="58" rx="10" fill="#111832" stroke="#60a5fa" stroke-width="1.5"/><text x="636" y="108" font-size="15" font-weight="700" style="fill:#60a5fa">Adjoint</text><text class="mono" x="904" y="108" text-anchor="end" font-size="12" style="fill:#9aa6c4">rec.adjoint</text><text class="math" x="636" y="129" font-size="15">∂u(T)/∂u(0) <tspan class="plain">and</tspan> ∂u(T)/∂p</text><path d="M 562 210 L 616 113" stroke="#2a3566" stroke-width="2" fill="none" marker-end="url(#head)"/><rect x="620" y="152" width="300" height="58" rx="10" fill="#111832" stroke="#2dd4bf" stroke-width="1.5"/><text x="636" y="176" font-size="15" font-weight="700" style="fill:#2dd4bf">Cost integrals</text><text class="mono" x="904" y="176" text-anchor="end" font-size="12" style="fill:#9aa6c4">rec.adjoint_with_cost</text><text class="math" x="636" y="197" font-size="15">φ(u(T), p) + ∫₀ᵀ r(t, u, p) dt</text><path d="M 562 210 L 616 181" stroke="#2a3566" stroke-width="2" fill="none" marker-end="url(#head)"/><rect x="620" y="220" width="300" height="58" rx="10" fill="#111832" stroke="#fbbf24" stroke-width="1.5"/><text x="636" y="244" font-size="15" font-weight="700" style="fill:#fbbf24">Tangents</text><text class="mono" x="904" y="244" text-anchor="end" font-size="12" style="fill:#9aa6c4">rec.tangent</text><text class="math" x="636" y="265" font-size="15">∂u(t)/∂u(0), ∂u(t)/∂p <tspan class="plain">forward in time</tspan></text><path d="M 562 210 L 616 249" stroke="#2a3566" stroke-width="2" fill="none" marker-end="url(#head)"/><rect x="620" y="288" width="300" height="58" rx="10" fill="#111832" stroke="#f472b6" stroke-width="1.5"/><text x="636" y="312" font-size="15" font-weight="700" style="fill:#f472b6">Hessian products</text><text class="mono" x="904" y="312" text-anchor="end" font-size="12" style="fill:#9aa6c4">rec.hessian_product</text><text class="math" x="636" y="333" font-size="15">∇²φ·v <tspan class="plain">by forward over reverse</tspan></text><path d="M 562 210 L 616 317" stroke="#2a3566" stroke-width="2" fill="none" marker-end="url(#head)"/><rect x="40" y="372" width="880" height="98" rx="12" fill="#070b17" stroke="#2a3566"/><text x="60" y="398" font-size="15" font-weight="700" style="fill:#2dd4bf">On the GPU (-device cuda)</text><text x="60" y="424" font-size="13.5">Implicit stages, adjoints, tangents, and Hessian products run on the device; checkpoints stay in host memory.</text><text x="60" y="446" font-size="13.5">240,000 finite element nodes: adjoint 4.3 s, Hessian product 8.0 s, against 8.8 s and 27.5 s on the host.</text>
+</svg>

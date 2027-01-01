@@ -5,7 +5,7 @@ Usage: readme_figures.py
 
 The timing figures read the logs of scripts/bench.py: target/bench-ex2.log, target/bench-ex19.log,
 target/bench-gpu-ex2.log, and target/bench-ex5adj.log. The highlights figure draws the ranges in
-HIGHLIGHTS, and the other figures are drawings. Animations
+HIGHLIGHTS, and the other figures are drawings. The Gray-Scott picture renders the file that\n`ts-grayscott -forwardonly -da_grid_x 128 -da_grid_y 128 -ts_max_time 2000 -ts_time_step 1\n-save_field target/grayscott.txt` writes. Animations
 stop under prefers-reduced-motion and leave the final picture.
 """
 
@@ -112,7 +112,7 @@ style="fill:url(#brand)">oxpetsc</text>
 <text x="40" y="154" font-size="21" font-weight="600">PETSc's solvers, redesigned in Rust</text>
 <text x="40" y="184" font-size="15" class="muted">Tested against C PETSc configuration by \
 configuration,</text>
-<text x="40" y="204" font-size="15" class="muted">and about as fast, on CPUs and GPUs.</text>
+<text x="40" y="204" font-size="15" class="muted">and often several times faster, on CPUs and GPUs.</text>
 {''.join(parts)}
 {''.join(cells)}
 """
@@ -511,11 +511,164 @@ def jacobian(ex19):
     write("jacobian.svg", svg(960, height, body, css))
 
 
+def plain(text):
+    """Sets the words between ⟦ and ⟧ upright, in the sans face, inside an equation."""
+    return text.replace("⟦", '<tspan class="plain">').replace("⟧", "</tspan>")
+
+
+def box(x, y, w, h, title, lines, color, mono_lines=True):
+    """A card with a colored title and lines under it."""
+    out = [f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="12" fill="{CARD}" '
+           f'stroke="{color}" stroke-width="1.5"/>',
+           f'<text x="{x + 18}" y="{y + 28}" font-size="16" font-weight="700" '
+           f'style="fill:{color}">{escape(title)}</text>']
+    for k, line in enumerate(lines):
+        cls = ' class="mono"' if mono_lines else ""
+        size = 12.5
+        if line.startswith("$"):  # an equation, set in a serif face
+            cls, line, size = ' class="math"', line[1:], 15
+        out.append(f'<text{cls} x="{x + 18}" y="{y + 54 + k * 20}" font-size="{size}" '
+                   f'style="fill:{TEXT}">{plain(escape(line))}</text>')
+    return "".join(out)
+
+
+def arrow(x1, y1, x2, y2, color=LINE):
+    return (f'<path d="M {x1} {y1} L {x2} {y2}" stroke="{color}" stroke-width="2" fill="none" '
+            f'marker-end="url(#head)"/>')
+
+
+HEAD = (f'<defs><marker id="head" markerWidth="10" markerHeight="8" refX="9" refY="4" '
+        f'orient="auto"><path d="M0,0 L10,4 L0,8 z" fill="{MUTED}"/></marker></defs>')
+
+
+MATH_CSS = (".math { font-family: Georgia, 'Times New Roman', serif; font-style: italic; }\n"
+            f".plain {{ font-family: {SANS}; font-style: normal; font-size: 13px; }}\n")
+
+
+def gradients():
+    """One model function gives the solve, the record, and every derivative."""
+    outs = [("Adjoint", "rec.adjoint", "$∂u(T)/∂u(0) ⟦and⟧ ∂u(T)/∂p", BLUE),
+            ("Cost integrals", "rec.adjoint_with_cost", "$φ(u(T), p) + ∫₀ᵀ r(t, u, p) dt", TEAL),
+            ("Tangents", "rec.tangent", "$∂u(t)/∂u(0), ∂u(t)/∂p ⟦forward in time⟧", AMBER),
+            ("Hessian products", "rec.hessian_product", "$∇²φ·v ⟦by forward over reverse⟧", PINK)]
+    parts = []
+    parts.append(box(40, 150, 230, 120, "One model function",
+                     ["$m(u) u′ = stiff(u) + nonstiff(u)", "generic over the scalar", "written once"],
+                     ORANGE, mono_lines=False))
+    parts.append(box(330, 150, 230, 120, "solve_recorded",
+                     ["any integrator:", "RK, DIRK, ARKIMEX, BDF", "a record of every step"],
+                     VIOLET, mono_lines=False))
+    parts.append(arrow(272, 210, 326, 210))
+    for k, (t, call, what, c) in enumerate(outs):
+        y = 84 + k * 68
+        parts.append(f'<rect x="620" y="{y}" width="300" height="58" rx="10" fill="{CARD}" '
+                     f'stroke="{c}" stroke-width="1.5"/>')
+        parts.append(f'<text x="636" y="{y + 24}" font-size="15" font-weight="700" '
+                     f'style="fill:{c}">{escape(t)}</text>')
+        parts.append(f'<text class="mono" x="904" y="{y + 24}" text-anchor="end" '
+                     f'font-size="12" style="fill:{MUTED}">{escape(call)}</text>')
+        math = what.startswith("$")
+        parts.append(f'<text{' class="math"' if math else ""} x="636" y="{y + 45}" '
+                     f'font-size="{15 if math else 13}">{plain(escape(what.lstrip("$")))}</text>')
+        parts.append(arrow(562, 210, 616, y + 29))
+    parts.append(f'<rect x="40" y="372" width="880" height="98" rx="12" fill="#070b17" '
+                 f'stroke="{LINE}"/>')
+    parts.append(f'<text x="60" y="398" font-size="15" font-weight="700" '
+                 f'style="fill:{TEAL}">On the GPU (-device cuda)</text>')
+    for k, line in enumerate([
+        "Implicit stages, adjoints, tangents, and Hessian products run on the device; "
+        "checkpoints stay in host memory.",
+        "240,000 finite element nodes: adjoint 4.3 s, Hessian product 8.0 s, against 8.8 s and "
+        "27.5 s on the host."]):
+        parts.append(f'<text x="60" y="{424 + k * 22}" font-size="13.5">{escape(line)}</text>')
+    body = f"""{HEAD}
+<text class="title" x="40" y="44">Gradients from the same model</text>
+<text class="sub" x="40" y="68">The adjoint is derived from a record of each step, so every integrator has one.</text>
+{''.join(parts)}"""
+    write("gradients.svg", svg(960, 494, body, MATH_CSS))
+
+
+def traits():
+    """Problems plug into the solvers through traits."""
+    rows = [
+        ("NonlinearProblem", [("GridResidual", "grids"), ("FeResidual", "finite elements")],
+         ("Snes", "Newton with line search or trust region; multigrid from the problem"), BLUE),
+        ("TimeProblem", [("GridOde", "grids"), ("FeOde", "finite elements"),
+                         ("FvOde", "finite volumes")],
+         ("Ts", "RK, DIRK, ARKIMEX, BDF, SSP; adjoints, tangents, Hessian products"), VIOLET),
+    ]
+    parts = []
+    for r, (trait, impls, (solver, what), c) in enumerate(rows):
+        y0 = 96 + r * 150
+        parts.append(f'<rect x="350" y="{y0 + 20}" width="250" height="70" rx="12" fill="{CARD}" '
+                     f'stroke="{c}" stroke-width="2"/>')
+        parts.append(f'<text class="mono" x="475" y="{y0 + 52}" font-size="16" '
+                     f'text-anchor="middle" font-weight="700" style="fill:{c}">{trait}</text>')
+        parts.append(f'<text x="475" y="{y0 + 74}" font-size="12" text-anchor="middle" '
+                     f'class="muted">a small trait</text>')
+        for k, (name, kind) in enumerate(impls):
+            y = y0 + k * 44 - (len(impls) - 2) * 22
+            parts.append(f'<rect x="40" y="{y}" width="230" height="38" rx="10" fill="{CARD}" '
+                         f'stroke="{LINE}"/>')
+            parts.append(f'<text class="mono" x="56" y="{y + 24}" font-size="14" '
+                         f'style="fill:{TEXT}">{name}</text>')
+            parts.append(f'<text x="262" y="{y + 24}" font-size="12" text-anchor="end" '
+                         f'class="muted">{kind}</text>')
+            parts.append(arrow(272, y + 19, 346, y0 + 35 + (k + 0.5) * 40 / len(impls)))
+        parts.append(arrow(602, y0 + 55, 656, y0 + 55))
+        parts.append(f'<rect x="660" y="{y0 + 10}" width="260" height="90" rx="12" fill="{CARD}" '
+                     f'stroke="{LINE}"/>')
+        parts.append(f'<text class="mono" x="676" y="{y0 + 36}" font-size="15" '
+                     f'font-weight="700" style="fill:{c}">{solver}</text>')
+        words, line, lines = what.split(), "", []
+        for w in words:
+            if len(line) + len(w) > 36:
+                lines.append(line)
+                line = ""
+            line += w + " "
+        lines.append(line)
+        assert len(lines) <= 3, lines
+        for k, l in enumerate(lines):
+            parts.append(f'<text x="676" y="{y0 + 56 + k * 16}" font-size="11.5" '
+                         f'class="muted">{escape(l.strip())}</text>')
+    body = f"""{HEAD}
+<text class="title" x="40" y="44">Problems are traits</text>
+<text class="sub" x="40" y="68">A new discretization implements a trait and gets the solvers, \
+the adjoints, and the GPU paths.</text>
+{''.join(parts)}"""
+    write("traits.svg", svg(960, 420, body))
+
+
+def grayscott(path):
+    """Renders the v field of ts-grayscott -save_field."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from matplotlib.colors import LinearSegmentedColormap
+    d = np.loadtxt(path)
+    n = int(round(math.sqrt(len(d))))
+    v = d[:, 3].reshape(n, n)
+    cmap = LinearSegmentedColormap.from_list("brand", [INK, VIOLET, PINK, ORANGE, AMBER])
+    fig = plt.figure(figsize=(6, 6), dpi=160)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.imshow(v, cmap=cmap, origin="lower", interpolation="bicubic")
+    ax.axis("off")
+    out = os.path.join(OUT, "grayscott.png")
+    fig.savefig(out, facecolor=INK)
+    print("wrote docs/img/grayscott.png")
+
+
 def main():
     hero()
     stack()
     ad()
     highlights()
+    gradients()
+    traits()
+    field = os.path.join(ROOT, "target", "grayscott.txt")
+    if os.path.exists(field):
+        grayscott(field)
     logs = [os.path.join(ROOT, "target", n) for n in
             ("bench-ex2.log", "bench-ex19.log", "bench-gpu-ex2.log", "bench-ex5adj.log")]
     if all(os.path.exists(p) for p in logs):

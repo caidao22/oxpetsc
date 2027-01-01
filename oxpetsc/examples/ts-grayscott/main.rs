@@ -8,7 +8,7 @@
 //! diffusion implicitly; Crank-Nicolson and RK use both terms.
 //!
 //! Options: -forwardonly, -implicitform (default true: Crank-Nicolson; false: RK),
-//! -ts_adjoint_view_solution (print the gradient), the -da_ options, and the -ts_, -snes_,
+//! -ts_adjoint_view_solution (print the gradient), -save_field (write the final state to a file), the -da_ options, and the -ts_, -snes_,
 //! -ksp_, and -pc_ options. For example:
 //!
 //!   mpiexec -n 2 ts-grayscott -ts_max_steps 10 -ts_monitor -ts_adjoint_monitor -da_grid_x 20 -da_grid_y 20
@@ -45,8 +45,9 @@ fn initial_conditions(da: &Da, u: &mut Vector<f64>) -> Result<()> {
     Ok(())
 }
 
-/// Prints a grid vector in the natural ordering, as PETSc's `VecView()` of a DMDA vector.
-fn view(da: &Da, v: &Vector<f64>) -> Result<()> {
+/// Gathers a two-component grid vector on every process, in the natural ordering, and returns it
+/// with the number of values each process owned.
+fn gather(da: &Da, v: &Vector<f64>) -> Result<(Vec<f64>, Vec<f64>)> {
     let comm = da.comm();
     let (mx, my) = (da.mx() as usize, da.my() as usize);
     let mut all = vec![0.0; mx * my * 2];
@@ -64,6 +65,13 @@ fn view(da: &Da, v: &Vector<f64>) -> Result<()> {
     let mut sizes = vec![0.0; comm.size()];
     sizes[comm.rank()] = v.layout().local_size() as f64;
     comm.all_reduce_in_place(&mut sizes, ReduceOp::Sum)?;
+    Ok((all, sizes))
+}
+
+/// Prints a grid vector in the natural ordering, as PETSc's `VecView()` of a DMDA vector.
+fn view(da: &Da, v: &Vector<f64>) -> Result<()> {
+    let comm = da.comm();
+    let (all, sizes) = gather(da, v)?;
     if comm.rank() == 0 {
         let n = comm.size();
         let procs = if n == 1 { "process" } else { "processes" };
@@ -83,6 +91,21 @@ fn view(da: &Da, v: &Vector<f64>) -> Result<()> {
     Ok(())
 }
 
+/// Writes the grid vector to a text file, one row per grid point: `i j u v`.
+fn save(da: &Da, v: &Vector<f64>, path: &str) -> Result<()> {
+    let (all, _) = gather(da, v)?;
+    if da.comm().rank() == 0 {
+        let mx = da.mx() as usize;
+        let text: String = all
+            .chunks(2)
+            .enumerate()
+            .map(|(k, uv)| format!("{} {} {:e} {:e}\n", k % mx, k / mx, uv[0], uv[1]))
+            .collect();
+        std::fs::write(path, text)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let env = Env::init()?;
     // The model's GPU code, for -device cuda.
@@ -93,6 +116,11 @@ fn main() -> Result<()> {
     let forward_only = options.read("forwardonly", false, "no adjoint")?;
     let implicit = options.read("implicitform", true, "Crank-Nicolson, or RK if false")?;
     let view_gradient = options.read("ts_adjoint_view_solution", false, "print the gradient")?;
+    let save_field: String = options.read(
+        "save_field",
+        String::new(),
+        "write the final state to this file, one row per grid point: i j u v",
+    )?;
     let da = DaBuilder::new_2d(comm, 64, 64)
         .boundary(&[Boundary::Periodic, Boundary::Periodic])
         .stencil(Stencil::Star)
@@ -112,10 +140,16 @@ fn main() -> Result<()> {
     initial_conditions(&da, &mut u)?;
     if forward_only {
         ts.solve(&mut GridOde::new(&da, &model, &[])?, &mut u)?;
+        if !save_field.is_empty() {
+            save(&da, &u, &save_field)?;
+        }
         return env.finalize();
     }
     let mut ode = GridOde::new(&da, &model, &[])?;
     let mut rec = ts.solve_recorded(&mut ode, &mut u)?;
+    if !save_field.is_empty() {
+        save(&da, &u, &save_field)?;
+    }
     let mut lambda = [da.global_vector::<f64>()];
     let center = |m: GlobalIndex| (0.5 * (m - 1) as f64) as GlobalIndex;
     let (ic, jc) = (center(da.mx()), center(da.my()));

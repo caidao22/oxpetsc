@@ -2,6 +2,14 @@
 
 Every option, by crate. These tables are checked against the declarations in the code.
 
+## Program
+
+{{#include ../../oxpetsc-core/options.md}}
+
+## Finite elements
+
+{{#include ../../oxpetsc-fe/options.md}}
+
 ## Solvers
 
 {{#include ../../oxpetsc-ksp/options.md}}

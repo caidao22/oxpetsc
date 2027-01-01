@@ -18,6 +18,8 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ### Added
 
+- `-mg_sa_threshold` and `-mg_sa_distance` override smoothed aggregation's strength threshold and finest-level aggregation distance; without them both adapt as before.
+
 - `-snes_type newtontr`: Newton's method with a trust region in place of the line search (our own rule, not PETSc's; `-snes_tr_delta0`). ex19 converges where C's `newtontr` diverges.
 - `-pc_type sor` (symmetric Gauss-Seidel sweeps, `-pc_sor_its`; multicolor in CUDA memory) and `-pc_type icc` (IC(0) for symmetric positive definite matrices, on the GPU too). ex2 compares them with C's on 1, 2, and 4 processes.
 - `-ksp_type bcgs` (BiCGStab), `minres`, and `richardson` (`-ksp_richardson_scale`), on the host and in CUDA memory; ex2 compares them with C's on 1, 2, and 4 processes.

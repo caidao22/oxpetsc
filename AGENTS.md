@@ -9,7 +9,7 @@ Read before working:
 - `docs/design.md`: design, decisions (section 14), roadmap (section 13), GPU design (section 15),
   and M1 and M2 results.
 - `docs/conventions.md`: rules for code, doc comments, options, errors, and commits.
-- `README.md`: crates and build commands.
+- `README.md`: crates and build commands. `docs/results.md`: every measured ratio against C.
 
 ## Rules
 
@@ -122,7 +122,7 @@ selects the launcher.
   (`Da::create_matrix`, and the AD Jacobian's positions). ex19 matches C's CUDA build in 126
   configurations; totals 0.22 to 0.47 of C's, SNESSolve 0.23 to 0.37, Jacobian 0.02 to 0.07.
   CUDA Graphs are not done: fused smoother steps cut the launches instead (design section 15).
-- Known gaps: reductions dispatch to AVX2 at run time (16 lanes, plain adds) and match OpenBLAS in cache; VecMDot walks `x` in 8 KiB blocks and takes 0.91 to 1.01 of C's time (C uses gemv). The ex2 matrix product is up to 4 percent slower on 2 and 4 processes. In ex19,
+- Known gaps: reductions dispatch to AVX2 at run time (16 lanes, plain adds) and match OpenBLAS in cache; VecMDot walks `x` in 8 KiB blocks and takes 0.91 to 1.01 of C's time (C uses gemv). The ex2 matrix product is 3 to 6 percent slower (ex2 1000x1000, rerun) on 2 and 4 processes. In ex19,
   the function evaluation is 1.2 to 1.5 times slower (257x257), under 1 percent of the time. The
   ghost update takes the same 2.2 ms as C's scatter; `Patch` checks cost a third before they
   skipped zero offsets, and the call not inlined 14 percent.
