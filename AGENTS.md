@@ -201,9 +201,10 @@ selects the launcher.
   configurations on 1, 2, and 4 processes.
 - M4 is done. FE residuals take 0.04 to 0.20 of C's time and AD Jacobians 0.08 to 0.54 (ex12,
   ex17, ex45 on 1, 2, and 4 processes; rerun on the ParMETIS build after quadrilaterals:
-  0.07 to 0.22 and 0.15 to 0.59). With the owned nodes in RCM order (decision 25), Jacobi
-  solves take 0.39 to 0.84 of C's time on one process and 0.54 to 1.01 on 2 and 4 with
-  ParMETIS (`arch-leapfrog-cuda-opt`; ex12, ex17).
+  0.07 to 0.22 and 0.15 to 0.59). With the owned nodes in RCM order (decision 25), Jacobi solves
+  take 0.36 to 0.99 of C's time on one process (ex12; ex17 0.55 to 0.81) and 0.46 to 1.26 on 2 and
+  4 (ex12 0.77 to 1.16, ex17 0.46 to 1.26; above 1.16 only on ex17's cube P1; cube P2 on
+  4 processes 1.08 to 1.11, in the diagonal block of the product).
 - M5 started (decision 14): native multigrid (geometric, p-multigrid, smoothed aggregation)
   with hypre's BoomerAMG beside it. BoomerAMG is done (`-pc_type boomeramg`, feature `hypre`,
   linked from `HYPRE_DIR`; oxpetsc's `-boomeramg_*` options and hypre's defaults, not PCHYPRE's,
@@ -272,5 +273,6 @@ selects the launcher.
 - FE spaces number their owned nodes in reverse Cuthill-McKee order (decision 25,
   `-fe_reorder rcm|none`): neighbors get nearby numbers, so products miss the cache less. Matrix
   products on ex17's P2 square take 0.41 of the time in C's order (C uses inodes there); Jacobi
-  solves 0.39 to 0.84 of C's time on one process, 0.54 to 1.01 on 2 and 4 (ex12, ex17, all
-  cell types). The compares pass unchanged (ex12 447, ex17 332, ex62 255, ex45 344).
+  solves 0.36 to 0.99 of C's time on one process (ex12; ex17 0.55 to 0.81), 0.46 to 1.26 on 2 and
+  4 (ex12 0.77 to 1.16, ex17 0.46 to 1.26; above 1.16 only on ex17's cube P1). The compares pass
+  unchanged (ex12 447, ex17 332, ex62 255, ex45 344).

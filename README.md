@@ -155,14 +155,13 @@ this figure from its logs.
   to 0.39 on ex62 (Stokes, field split); C's GAMG runs out of GPU memory on ex17's largest
   meshes, where smoothed aggregation solves in 0.6 to 2.7 s.
 - On unstructured meshes (ex12, ex17, ex45), finite element residuals take 0.04 to 0.20 of C's
-  time and AD Jacobians 0.08 to 0.54 of C's hand-written ones; explicit steps of the heat
-  equation take 0.13 to 0.29. Solves on one process take 0.86 to 1.14. Rerun on the ParMETIS
-  build with the current benchmark settings: residuals 0.07 to 0.22, AD Jacobians 0.15 to 0.59,
-  Jacobi solves 0.84 to 1.20. On quadrilaterals and
-  hexahedra (Q1 and Q2), residuals take 0.08 to 0.30 of C's time, AD Jacobians 0.19 to 0.69,
-  and Jacobi solves 0.71 to 1.14. With the owned nodes in reverse Cuthill-McKee order (the
-  default), Jacobi solves take 0.39 to 0.84 of C's time on one process and 0.54 to 1.01 on 2
-  and 4 (ex12, ex17).
+  time and AD Jacobians 0.08 to 0.54 of C's hand-written ones; explicit steps of the heat equation
+  take 0.13 to 0.29. Rerun on the ParMETIS build: residuals 0.07 to 0.22 and AD Jacobians 0.15 to
+  0.59. On quadrilaterals and hexahedra (Q1 and Q2), residuals take 0.08 to 0.30 of C's time, AD
+  Jacobians 0.19 to 0.69. With the owned nodes in reverse Cuthill-McKee order (the default),
+  Jacobi solves take 0.36 to 0.99 of C's time on one process (ex12; ex17 0.55 to 0.81) and 0.46 to
+  1.26 on 2 and 4 (ex12 0.77 to 1.16, ex17 0.46 to 1.26; above 1.16 only on ex17's cube P1; cube
+  P2 on 4 processes 1.08 to 1.11, in the diagonal block of the product).
 - With finite volumes (ex11, shallow water), whole runs take 0.13 to 0.28 of C's time and
   residuals 0.06 to 0.26.
 - With field split (ex62, Stokes with Schur splits), whole runs take 0.59 to 0.93 of C's time,

@@ -544,9 +544,10 @@ G1 and G2 come before M3.
   `arch-leapfrog-cuda-opt` after quadrilaterals and hexahedra, with the settings of the
   timing bullet below: residuals 0.07 to 0.22, AD Jacobians 0.15 to 0.59, Jacobi solves 0.84 to
   1.20 (above 1.12 only on the cube's P1 solves of 0.01 to 0.23 seconds), and lumped steps 0.24
-  to 0.31. With the owned nodes in RCM order (decision 25), Jacobi solves take 0.39 to 0.84 of
-  C's time on one process (all cell types, P1 to Q2) and 0.54 to 1.01 on 2 and 4 (triangles
-  and tetrahedra).
+  to 0.31. With the owned nodes in RCM order (decision 25), Jacobi solves take 0.36 to 0.99 of C's
+  time on one process (ex12; ex17 0.55 to 0.81) and 0.46 to 1.26 on 2 and 4 (ex12 0.77 to 1.16,
+  ex17 0.46 to 1.26; above 1.16 only on ex17's cube P1; cube P2 on 4 processes 1.08 to 1.11, in
+  the diagonal block of the product).
 
 ### M5 results
 
