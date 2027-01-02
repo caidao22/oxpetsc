@@ -12,6 +12,10 @@ library area: `ksp` (linear solvers), `snes` (nonlinear solvers), `ts` (time ste
 (finite elements on unstructured meshes), `fv` (finite volumes). The last column is the PETSc
 tutorial each one ports, which `make compare` runs beside it.
 
+Some examples add options of their own, listed under their own section in `-help`: for instance
+`ts-grayscott` takes `-forwardonly`, `-implicitform`, `-ts_adjoint_view_solution`, and
+`-save_field <file>`, which writes the final state as rows of `i j u v` for plotting.
+
 ## Start here
 
 | Example | What it shows | PETSc |

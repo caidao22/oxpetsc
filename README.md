@@ -327,9 +327,7 @@ flowchart LR
   M3 --> M4["M4 · direct solvers,<br/>unstructured meshes"]
   M4 --> M5["M5 · multigrid, hypre,<br/>more cells, finite volumes"]
   classDef done fill:#2dd4bf,stroke:#0f766e,color:#0b1020
-  classDef next fill:#fbbf24,stroke:#b45309,color:#0b1020
-  class M0,M1,M2,G1,G2,G3,M3,M4 done
-  class M5 next
+  class M0,M1,M2,G1,G2,G3,M3,M4,M5 done
 ```
 
 The design, its decisions, and the GPU plan are in [`docs/design.md`](docs/design.md).

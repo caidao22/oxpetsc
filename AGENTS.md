@@ -30,35 +30,6 @@ Read before working:
   an entry in section 15 first.
 - Do not run benchmarks at the same time as other heavy jobs, since they disturb the timing.
 
-## Local setup
-
-These names are specific to this machine. Remove this section before the repository is
-published.
-
-- PETSc checkout: `PETSC_DIR=/nfs/gce/projects/TSAdjoint/petsc`.
-- Correctness comparisons: `PETSC_ARCH=arch-leapfrog-double-opt`, with oxpetsc in release.
-  Never use a debug build of PETSc or oxpetsc for compares or timing.
-- MPICH 5.0 here is built with CUDA and UCX: each launch spends 0.3 s on CUDA and InfiniBand
-  unless `MPIR_CVAR_ENABLE_GPU=0 UCX_MODULES=^cuda,ib,rdmacm`. The compare scripts set both
-  for CPU runs; set them by hand for CPU runs outside the scripts.
-- Timing: `PETSC_ARCH=arch-leapfrog-double-opt`, built with `-O3` and the system OpenBLAS.
-  Never `-march=native`, on either side: with AVX-512, PETSc's MatMult kernel and LLVM's
-  vectorizer use gathers, which this CPU's Downfall microcode mitigation makes slow.
-- GPU comparisons and timing: `PETSC_ARCH=arch-leapfrog-cuda-opt`.
-- Parallel FE timing needs ParMETIS: `PETSC_ARCH=arch-leapfrog-cuda-opt` (the double archs
-  have no partitioner).
-- cuDSS (LU and Cholesky in CUDA memory): `CUDSS_DIR=$HOME/soft/cudss-1.0.0.35/nvidia/cu12`,
-  from the `nvidia-cudss-cu12` wheel; it needs the CUDA lib64 on `LD_LIBRARY_PATH`.
-- hypre comparisons and timing: `PETSC_ARCH=arch-leapfrog-cuda-opt` (hypre 3.2.1 built with
-  CUDA; oxpetsc runs it on the host). `HYPRE_DIR` is the same directory.
-- BoomerAMG in f32 (`scripts/compare-single.sh` with `ONLY=boomeramg`): `HYPRE_DIR=$HOME/soft/hypre-mp`,
-  hypre 3.2.1 from the same source with `-DHYPRE_ENABLE_MIXED_PRECISION=ON -DHYPRE_ENABLE_CUDA=ON
-  -DHYPRE_ENABLE_GPU_AWARE_MPI=ON -DHYPRE_ENABLE_UMPIRE=ON -DHYPRE_ENABLE_UMPIRE_DEVICE=ON
-  -DHYPRE_ENABLE_UMPIRE_UM=ON`, built out of tree; f64 runs use either. Without Umpire, whole
-  runs take 0.1 to 0.3 s more (allocation). `TPL_UMPIRE_INCLUDE_DIRS` must hold only the `umpire`,
-  `camp`, and `fmt` headers (`$HOME/soft/umpire-inc`, links into the arch's include): the arch's
-  own include has its hypre headers, which then replace the source's and break the build.
-
 ## Commands
 
 The examples in `oxpetsc/examples` have descriptive names (`ksp-poisson`, `snes-cavity`, ...); the
@@ -151,6 +122,10 @@ selects the launcher.
 - The trust-region Newton method is done (decision 37): `-snes_type newtontr`, our own design (radius starts
   at the first Newton step, one option `-snes_tr_delta0`). On ex19 it takes 4, 9, and 3 iterations where the line
   search takes 4, 11, and 3; C's `newtontr` diverges on the same cases.
+- ILUT and composite preconditioners are done (decisions 38 and 39): `-pc_type ilut` (ex2 with GMRES on
+  200x200: 44 iterations against ILU(0)'s 342), `-pc_type composite` with additive and multiplicative
+  combinations, and `Shell` for closures. Host only. ILU(k) is done too (decision 40,
+  `-pc_factor_levels`), on the host and in CUDA memory.
 - Additive Schwarz is done (decision 27): `-pc_type asm` with `-pc_asm_overlap`, `-pc_asm_type`,
   and `-sub_pc_type`, over `Overlap` (oxpetsc-mat). ex2 matches PCASM in 63 configurations and
   ex19 in 18. With ILU, whole runs take 0.92 to 0.96 of C's time, PCSetUp 0.61 to 0.64 on 2
@@ -212,7 +187,7 @@ selects the launcher.
   take 0.36 to 0.99 of C's time on one process (ex12; ex17 0.55 to 0.81) and 0.46 to 1.26 on 2 and
   4 (ex12 0.77 to 1.16, ex17 0.46 to 1.26; above 1.16 only on ex17's cube P1; cube P2 on
   4 processes 1.08 to 1.11, in the diagonal block of the product).
-- M5 started (decision 14): native multigrid (geometric, p-multigrid, smoothed aggregation)
+- M5 is done (decision 14): native multigrid (geometric, p-multigrid, smoothed aggregation)
   with hypre's BoomerAMG beside it. BoomerAMG is done (`-pc_type boomeramg`, feature `hypre`,
   linked from `HYPRE_DIR`; oxpetsc's `-boomeramg_*` options and hypre's defaults, not PCHYPRE's,
   which the compare scripts translate); ex2 matches PCHYPRE in 126

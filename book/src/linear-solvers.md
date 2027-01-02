@@ -56,7 +56,8 @@ preconditioner once. All of them run in CUDA memory with `-device cuda`. A direc
 | `-pc_type` | What it is |
 | --- | --- |
 | `none`, `jacobi` | no preconditioning; the inverse of the diagonal |
-| `ilu` | incomplete LU without fill, on one process |
+| `ilu` | incomplete LU on one process's block, with no fill or with `-pc_factor_levels k` levels of fill (ILU(k)); on the host and in CUDA memory |
+| `ilut` | incomplete LU with a drop tolerance and a cap on the fill (`-pc_ilut_tol`, `-pc_ilut_fill`), on the host; usually far fewer iterations than ILU(0) |
 | `icc` | incomplete Cholesky without fill for symmetric positive definite matrices, on one process; fails on a pivot that is not positive |
 | `sor` | symmetric Gauss-Seidel sweeps on each process's block (`-pc_sor_its`); multicolor in CUDA memory, so iteration counts differ from the host's |
 | `bjacobi` | one block per process, each solved by `-sub_pc_type` |
@@ -66,6 +67,7 @@ preconditioner once. All of them run in CUDA memory with `-device cuda`. A direc
 | `sa` | smoothed aggregation from the matrix and its near-null space |
 | `boomeramg` | hypre's BoomerAMG (feature `hypre`) |
 | `fieldsplit` | block preconditioning of a problem with named fields |
+| `composite` | several preconditioners from `-pc_composite_pcs`, combined additively or multiplicatively (`-pc_composite_type`); in code, `Composite` and `Shell` (a closure as a preconditioner) |
 
 ### Direct solvers
 

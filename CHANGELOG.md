@@ -18,6 +18,9 @@ Changes that users see. oxpetsc has not had a release yet.
 
 ### Added
 
+- `-pc_factor_levels k` makes `-pc_type ilu` an ILU(k) by levels of fill, on the host and in CUDA memory (`-sub_pc_factor_levels` for block Jacobi and Schwarz blocks). ex2 with GMRES on 200x200: 342, 129, 95, and 44 iterations for k = 0, 1, 2, 4.
+- `-pc_type composite` (`-pc_composite_pcs`, `-pc_composite_type additive|multiplicative|symmetric_multiplicative`) combines preconditioners, and `Composite` and `Shell` do the same in code; `Shell` turns closures into a `Pc` (`Shell::with_state` keeps state that setup builds and apply reads).
+- `-pc_type ilut`: incomplete LU with a drop tolerance and a cap on the fill (`-pc_ilut_tol`, `-pc_ilut_fill`), on one process and as block Jacobi and Schwarz blocks, on the host. ex2 with GMRES on 200x200: 44 iterations against ILU(0)'s 342.
 - `-mg_sa_threshold` and `-mg_sa_distance` override smoothed aggregation's strength threshold and finest-level aggregation distance; without them both adapt as before.
 
 - `-snes_type newtontr`: Newton's method with a trust region in place of the line search (our own rule, not PETSc's; `-snes_tr_delta0`). ex19 converges where C's `newtontr` diverges.

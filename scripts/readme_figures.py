@@ -401,7 +401,7 @@ HIGHLIGHTS = [
     ("Nonlinear solves on the GPU", "ex19 whole runs vs C's CUDA build", 2.1, 5.9, TEAL),
     ("ILU and Schwarz on the GPU", "ex2 whole runs vs C's CUDA build", 1.9, 3.7, TEAL),
     ("Smoothed aggregation on the GPU", "ex2 whole runs vs GAMG", 2.2, 3.2, TEAL),
-    ("Stokes", "ex62 whole runs, velocity on multigrid vs GAMG", 1.6, 2.9, BLUE),
+    ("Stokes", "ex62 on refined meshes, velocity on multigrid vs GAMG", 1.6, 2.9, BLUE),
     ("Jacobians on the CPU", "ex19: AD vs C's finite differences", 2.0, 2.9, AMBER),
     ("Geometric multigrid on the GPU", "ex29 whole runs vs PCMG", 1.8, 2.1, TEAL),
     ("Krylov solves on the CPU", "ex2: the same algorithms, on par", 0.96, 1.08, MUTED),

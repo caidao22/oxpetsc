@@ -20,9 +20,9 @@ Preconditioner (PC):
 
 | Option | Values | Default | Description |
 | --- | --- | --- | --- |
-| `-pc_type` | `(none\|jacobi\|sor\|icc\|ilu\|bjacobi\|asm\|lu\|cholesky\|boomeramg\|mg\|sa\|fieldsplit)` | `ilu on one process, bjacobi on more` | preconditioner |
+| `-pc_type` | `(none\|jacobi\|sor\|icc\|ilu\|ilut\|bjacobi\|asm\|lu\|cholesky\|boomeramg\|mg\|sa\|fieldsplit\|composite)` | `ilu on one process, bjacobi on more` | preconditioner |
 | `-pc_precision` | `(same\|single)` | `same` | precision of the preconditioner inside the solve |
-| `-sub_pc_type` | `(none\|jacobi\|sor\|icc\|ilu\|bjacobi\|asm\|lu\|cholesky\|boomeramg\|mg\|sa\|fieldsplit)` | `ilu` | block preconditioner of bjacobi and asm |
+| `-sub_pc_type` | `(none\|jacobi\|sor\|icc\|ilu\|ilut\|bjacobi\|asm\|lu\|cholesky\|boomeramg\|mg\|sa\|fieldsplit\|composite)` | `ilu` | block preconditioner of bjacobi and asm |
 | `-sub_pc_precision` | `(same\|single)` | `the -pc_precision value` | precision of the block preconditioner |
 | `-pc_matching` | `(none\|auto\|always)` | `auto` | row permutation to a large diagonal for ilu, jacobi, and lu without pivoting |
 | `-sub_pc_matching` | `(none\|auto\|always)` | `the -pc_matching value` | row permutation of the block preconditioner |
@@ -68,6 +68,27 @@ Direct solves (LU, Cholesky):
 | `-pc_factor_mat_solver_type` | `(faer\|cudss\|oxpetsc)` | `oxpetsc` | library that factors |
 | `-pc_factor_cudss_deterministic` | `bool` | `true` | cuDSS factors and solves that repeat bit for bit |
 | `-pc_factor_threads` | `int` | `the cores over the processes on the node` | host threads of the reordering |
+
+Incomplete LU by levels of fill (ILU(k)):
+
+| Option | Values | Default | Description |
+| --- | --- | --- | --- |
+| `-pc_factor_levels` | `int` | `0` | levels of fill kept by ilu; 0 keeps the matrix's pattern |
+| `-sub_pc_factor_levels` | `int` | `0` | levels of fill kept by ilu; 0 keeps the matrix's pattern |
+
+Incomplete LU with thresholds (ILUT):
+
+| Option | Values | Default | Description |
+| --- | --- | --- | --- |
+| `-pc_ilut_tol` | `real` | `0.001` | drop entries below this times the row's norm |
+| `-pc_ilut_fill` | `int` | `10` | most entries kept per row in each of L and U |
+
+Composite preconditioner:
+
+| Option | Values | Default | Description |
+| --- | --- | --- | --- |
+| `-pc_composite_type` | `(additive\|multiplicative\|symmetric_multiplicative)` | `multiplicative` | how the preconditioners combine |
+| `-pc_composite_pcs` | `string` | `` | comma-separated types: none, jacobi, sor, icc, ilu, ilut, lu, cholesky |
 
 Multigrid (MG):
 

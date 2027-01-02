@@ -202,7 +202,7 @@ SNES in M2; the manual and its PETSc guide came after M4.
 | M2 | Newton line search, structured grid (like DMDA), finite differences with coloring | a nonlinear tutorial, for example SNES ex19, matches C PETSc |
 | M3 | time integrators with discrete adjoints (decision 10); models for SNES and TS (decision 11) | `ex20adj`, then `ex5adj`, match C PETSc's gradients |
 | M4 | sparse direct solvers through faer (done); unstructured simplicial meshes from Gmsh, P1 and P2 Lagrange, models at quadrature points (decision 12) | `-pc_type lu` and `cholesky` match C PETSc; SNES ex12, ex17, and TS ex45 match C PETSc on DMPlex |
-| M5 | hypre's BoomerAMG (done); additive Schwarz (done, decision 27); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid (done, decision 21), null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals and hexahedra (done, section 16, choices 16 to 18), finite volumes (done, decision 22), field split with mixed spaces (done, decision 23), and uniform refinement of Gmsh meshes with geometric multigrid on its levels (done, decision 24) | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); ex12, ex17, and ex45 match on quadrilaterals and hexahedra (done); TS ex11 matches on Gmsh meshes (done); SNES ex62 (Stokes) matches (done); ex12, ex17, and ex62 match PCMG on refined DMPlex meshes (done); the rest to be planned |
+| M5 | hypre's BoomerAMG (done); additive Schwarz (done, decision 27); native multigrid, geometric (on `Da`, Galerkin and rediscretized, done) and p-multigrid (done, decision 21), null spaces (done), smoothed aggregation (done; decisions 14 and 17); quadrilaterals and hexahedra (done, section 16, choices 16 to 18), finite volumes (done, decision 22), field split with mixed spaces (done, decision 23), and uniform refinement of Gmsh meshes with geometric multigrid on its levels (done, decision 24) | ex2 matches C PETSc's PCHYPRE (done); ex29 matches PCMG (done); ex12, ex17, and ex45 match on quadrilaterals and hexahedra (done); TS ex11 matches on Gmsh meshes (done); SNES ex62 (Stokes) matches (done); ex12, ex17, and ex62 match PCMG on refined DMPlex meshes (done); M5 is done |
 | G1 | CPU preparation for GPUs, step 1 of section 15 | `make compare` unchanged with the new vector operations and pointwise residuals |
 | G2 | CUDA backend, step 2 of section 15 | ex2 matches C PETSc's CUDA build and is timed against it |
 | G3 | step 3 of section 15: multigrid in CUDA memory (decision 19), GPU-aware MPI, residuals, AD Jacobians and products on the device (decision 20; done); assembly on the device (done); fused smoother steps (done; CUDA Graphs not done) | ex29 matches PCMG on C's CUDA build and multigrid is timed against it (done); ex19 runs its residual and Jacobian on the device (done) |
@@ -1500,6 +1500,58 @@ G1 and G2 come before M3.
       2.8e4 after 55 steps; with the line search, C and ours fail there too, so nothing is
       lost). Left out: Cauchy and dogleg fallbacks (they need `J^T F`), objective functions, the quasi-Newton
       model.
+
+38. **Decided: `-pc_type ilut`, an incomplete LU with thresholds, our own** (2027-01-01).
+    Saad's ILUT: each row is eliminated with the rows of `U` above it, entries below `tol` times
+    the row's 2-norm are dropped as they appear, and after the elimination the `fill` largest
+    entries of each of `L` and `U` stay. Two options, `-pc_ilut_tol` (default 1e-3) and
+    `-pc_ilut_fill` (default 10); with `tol = 0` and `fill` at least the row length it is the
+    exact LU (a test). C PETSc documents `-pc_factor_drop_tolerance dt,dtcol,maxrowcount`, but on ex2 (GMRES,
+    200x200, 1 process, PETSc's optimized build) it changed nothing: 342 iterations, the same as
+    ILU(0), with `1e-3,1,10` and `1e-4,1,20`. So the compares do not run ILUT; evidence is its
+    own: tests for exactness, for the cap, and for monotone
+    improvement with tol and fill, and solves. ex2, GMRES, 200x200, 1 process, one run: ILU(0)
+    342 iterations and KSPSolve 0.181 s; ILUT with the defaults 44 iterations and 0.046 s
+    (setup 17.9 ms against 3.4 ms); `-pc_ilut_fill 20 -pc_ilut_tol 1e-4` 20 iterations and
+    0.034 s (setup 55.6 ms). On 300x300 with 2 and 4 processes, block Jacobi takes 760 and 743
+    iterations with ILU(0) blocks and 139 and 146 with ILUT blocks; additive Schwarz with ILUT
+    blocks 95 and 102.
+    - The pattern depends on the values, so every setup analyzes and factors again; ILU(0)'s
+      analysis is kept across setups, ILUT's cannot be. A zero pivot is an error, as in ILU(0)
+      (no shift); `-pc_matching auto` applies to it as to ILU(0), since it is not scale
+      invariant.
+    - Host memory only: with `-device cuda` the preconditioner reports `Unsupported`. The
+      solves are sequential triangular solves with no level structure, and the factors are
+      built row by row; a device version needs a design of its own (section 15 first).
+    - Left out: ILU(k) by levels of fill, which is ILU(0) on a matrix padded with the fill
+      pattern and has value-independent analysis, and pivoting.
+
+39. **Decided: composite and shell preconditioners** (2027-01-01).
+    - `-pc_type composite` with `-pc_composite_pcs a,b,...` (none, jacobi, sor, icc, ilu, ilut,
+      lu, cholesky) and `-pc_composite_type additive|multiplicative|symmetric_multiplicative`
+      (default multiplicative). Additive sums the parts' actions; the multiplicative kinds
+      apply the first part, then each later part to the residual `x - A y`, and the symmetric
+      kind adds the reverse sweep. The parts take their options as usual (`-pc_ilut_tol`,
+      `-pc_sor_its`).
+    - `Composite` takes any `Pc`, and `Shell` wraps closures (`with_state`: setup builds state, apply reads it)
+      as a `Pc`, so users combine their own preconditioners in code, not only by option.
+    - Measured on ex2 (GMRES, 200x200, one process): ILUT alone 44 iterations, Jacobi plus ILUT
+      multiplicative 44, additive 83; on 4 processes ILUT then SOR 58.
+    - Host only, no `-pc_precision single`; a GPU part is `Unsupported` (decision 36).
+
+40. **Decided: ILU(k) by levels of fill, as ILU(0) on a padded pattern** (2027-01-01).
+    - `-pc_type ilu -pc_factor_levels k` (PETSc's option name; `-sub_pc_factor_levels` in block
+      Jacobi and Schwarz blocks; default 0). `Iluk` finds the pattern of entries with level at
+      most `k` once per `Csr::pattern_id`, pads the matrix with explicit zeros on it, and
+      factors the padded matrix with `Ilu0`. Later setups copy values only.
+    - So ILU(k) gets ILU(0)'s grouped rows, analysis reuse, and level-scheduled device kernels
+      with no new GPU code; with `-device cuda` the padded block is built on the host and
+      factored and applied on the device.
+    - Measured on ex2 (GMRES, 200x200, one process): 342, 129, 95, and 44 iterations for
+      `k` = 0, 1, 2, 4, with the same counts on the GPU. At 600x600: 2456 iterations and 14.5 s
+      at `k` = 0, 586 and 4.1 s at `k` = 2 on the host; 4.9 s and 2.2 s on the GPU (one run
+      each).
+    - Not done: a device-side symbolic phase; the padded pattern is built on the host.
 
 ## 15. GPUs
 

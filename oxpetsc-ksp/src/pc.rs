@@ -176,6 +176,9 @@ pub enum PcType {
     Sor,
     /// Incomplete LU factorization without fill. Needs one process.
     Ilu,
+    /// Incomplete LU with a drop tolerance and a cap on the fill ([`Ilut`](crate::Ilut)).
+    /// Needs one process.
+    Ilut,
     /// A local preconditioner on the diagonal block of each process (`-sub_pc_type`).
     BJacobi,
     /// Additive Schwarz: overlapping subdomains, one per process, each solved by a local
@@ -193,6 +196,9 @@ pub enum PcType {
     /// Smoothed aggregation: native multigrid with levels built from the matrix, fitting the
     /// near-null space ([`Ksp::set_near_null_space`](crate::Ksp::set_near_null_space)).
     Sa,
+    /// Several preconditioners together ([`Composite`](crate::Composite)), listed by
+    /// `-pc_composite_pcs`.
+    Composite,
     /// A solver for each field of the unknowns
     /// ([`Ksp::set_splits`](crate::Ksp::set_splits)), combined by [`FieldSplit`](crate::FieldSplit).
     FieldSplit,
@@ -204,6 +210,7 @@ oxpetsc_core::option_choices!(PcType {
     "sor" => PcType::Sor,
     "icc" => PcType::Icc,
     "ilu" => PcType::Ilu,
+    "ilut" => PcType::Ilut,
     "bjacobi" => PcType::BJacobi,
     "asm" => PcType::Asm,
     "lu" => PcType::Lu,
@@ -212,6 +219,7 @@ oxpetsc_core::option_choices!(PcType {
     "mg" => PcType::Mg,
     "sa" => PcType::Sa,
     "fieldsplit" => PcType::FieldSplit,
+    "composite" => PcType::Composite,
 });
 
 /// The precision a local preconditioner stores and applies its data in.
@@ -247,11 +255,21 @@ type FactorConfig = crate::DirectConfig;
 #[cfg(not(feature = "faer"))]
 type FactorConfig = ();
 
+/// The settings of the factorizations.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Factor {
+    #[cfg_attr(not(feature = "faer"), allow(dead_code))]
+    direct: FactorConfig,
+    ilut: crate::IlutConfig,
+    // Levels of fill of ILU (`-pc_factor_levels`).
+    levels: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PcConfig {
     ty: Option<PcType>,
-    factor: FactorConfig,
-    sub_factor: FactorConfig,
+    factor: Factor,
+    sub_factor: Factor,
     precision: Option<Precision>,
     sub_ty: Option<PcType>,
     sub_precision: Option<Precision>,
@@ -261,6 +279,8 @@ pub(crate) struct PcConfig {
     asm: Option<crate::AsmConfig>,
     mg: Option<crate::mg::Config>,
     sor_sweeps: usize,
+    // The combination and the types of `-pc_type composite`.
+    composite: Option<(crate::CompositeType, Vec<PcType>)>,
     // The options and prefix the field solvers read at setup.
     split: Option<(crate::fieldsplit::Config, oxpetsc_core::Options, String)>,
 }
@@ -279,12 +299,13 @@ impl PcConfig {
         )?;
         let mut config = PcConfig {
             ty,
-            factor: FactorConfig::default(),
-            sub_factor: FactorConfig::default(),
+            factor: Factor::default(),
+            sub_factor: Factor::default(),
             amg: None,
             asm: None,
             mg: None,
             sor_sweeps: 1,
+            composite: None,
             split: None,
             precision: opts.read_optional("pc_precision", "same", precision)?,
             sub_ty: sub.read_optional(
@@ -313,11 +334,23 @@ impl PcConfig {
         {
             let direct = |t: Option<PcType>| matches!(t, Some(PcType::Lu | PcType::Cholesky));
             if direct(ty) {
-                config.factor = config.factor.read(opts)?;
+                config.factor.direct = config.factor.direct.read(opts)?;
             }
             if direct(config.sub_ty) {
-                config.sub_factor = config.sub_factor.read(&sub)?;
+                config.sub_factor.direct = config.sub_factor.direct.read(&sub)?;
             }
+        }
+        if matches!(ty, None | Some(PcType::Ilu | PcType::BJacobi)) {
+            config.factor.levels = read_levels(opts)?;
+        }
+        if matches!(config.sub_ty, None | Some(PcType::Ilu)) {
+            config.sub_factor.levels = read_levels(&sub)?;
+        }
+        if ty == Some(PcType::Ilut) {
+            config.factor.ilut = config.factor.ilut.read(opts)?;
+        }
+        if config.sub_ty == Some(PcType::Ilut) {
+            config.sub_factor.ilut = config.sub_factor.ilut.read(&sub)?;
         }
         match ty {
             Some(PcType::BoomerAmg) => {
@@ -337,6 +370,53 @@ impl PcConfig {
                     Options,
                     "-pc_sor_its must be positive"
                 );
+            }
+            Some(PcType::Composite) => {
+                let kind = crate::CompositeType::read(opts)?;
+                let list: String = opts.read(
+                    "pc_composite_pcs",
+                    String::new(),
+                    "comma-separated types: none, jacobi, sor, icc, ilu, ilut, lu, cholesky",
+                )?;
+                let mut types = Vec::new();
+                for name in list.split(',').filter(|n| !n.is_empty()) {
+                    let ty = <PcType as oxpetsc_core::FromOption>::parse_option(name.trim())
+                        .map_err(|m| {
+                            oxpetsc_core::Error::new(oxpetsc_core::ErrorKind::Options, m)
+                        })?;
+                    ensure!(
+                        matches!(
+                            ty,
+                            PcType::None
+                                | PcType::Jacobi
+                                | PcType::Sor
+                                | PcType::Icc
+                                | PcType::Ilu
+                                | PcType::Ilut
+                                | PcType::Lu
+                                | PcType::Cholesky
+                        ),
+                        Options,
+                        "-pc_composite_pcs takes none, jacobi, sor, icc, ilu, ilut, lu, and cholesky, not {name}"
+                    );
+                    types.push(ty);
+                }
+                ensure!(
+                    !types.is_empty(),
+                    Options,
+                    "-pc_type composite needs -pc_composite_pcs"
+                );
+                if types.contains(&PcType::Ilu) {
+                    config.factor.levels = read_levels(opts)?;
+                }
+                if types.contains(&PcType::Ilut) {
+                    config.factor.ilut = config.factor.ilut.read(opts)?;
+                }
+                if types.contains(&PcType::Sor) {
+                    config.sor_sweeps =
+                        opts.read("pc_sor_its", 1usize, "symmetric sweeps per application")?;
+                }
+                config.composite = Some((kind, types));
             }
             Some(PcType::FieldSplit) => {
                 let split = crate::fieldsplit::Config::default().read(opts)?;
@@ -360,7 +440,11 @@ impl PcConfig {
         if matches!(precision, Precision::Single)
             && matches!(
                 self.ty.unwrap_or(default),
-                PcType::Mg | PcType::Sa | PcType::FieldSplit | PcType::BoomerAmg
+                PcType::Mg
+                    | PcType::Sa
+                    | PcType::FieldSplit
+                    | PcType::BoomerAmg
+                    | PcType::Composite
             )
         {
             bail!(
@@ -384,6 +468,24 @@ impl PcConfig {
             PcType::Sor => {
                 return Ok(Built::Other(Box::new(crate::Sor::new(self.sor_sweeps))));
             }
+            PcType::Composite => {
+                let (kind, types) = self.composite.clone().unwrap_or_default();
+                let mut pcs: Vec<Box<dyn Pc<T>>> = Vec::new();
+                for ty in types {
+                    pcs.push(if ty == PcType::Sor {
+                        Box::new(crate::Sor::new(self.sor_sweeps))
+                    } else {
+                        let local = local_in(
+                            ty,
+                            precision,
+                            &self.factor,
+                            self.matching.unwrap_or_default(),
+                        )?;
+                        Box::new(BlockPc::new(local))
+                    });
+                }
+                return Ok(Built::Other(Box::new(crate::Composite::new(kind, pcs))));
+            }
             PcType::FieldSplit => {
                 let (config, options, prefix) = self.split.clone().unwrap_or_default();
                 return Ok(Built::Other(Box::new(crate::FieldSplit::new(
@@ -400,7 +502,9 @@ impl PcConfig {
                     config,
                 ))));
             }
-            ty @ (PcType::Ilu | PcType::Icc | PcType::Lu | PcType::Cholesky) if comm.size() > 1 => {
+            ty @ (PcType::Ilu | PcType::Ilut | PcType::Icc | PcType::Lu | PcType::Cholesky)
+                if comm.size() > 1 =>
+            {
                 let name = oxpetsc_core::FromOption::to_option(&ty);
                 bail!(
                     Unsupported,
@@ -481,7 +585,7 @@ impl<T: Scalar> std::ops::DerefMut for Built<T> {
 fn local_in<T: Scalar>(
     ty: PcType,
     precision: Precision,
-    factor: &FactorConfig,
+    factor: &Factor,
     matching: crate::MatchingMode,
 ) -> Result<Box<dyn LocalPc<T>>> {
     Ok(match precision {
@@ -506,23 +610,36 @@ fn matched<T: Scalar>(
     }
 }
 
+fn read_levels(opts: &Prefixed) -> Result<usize> {
+    opts.section("Incomplete LU by levels of fill (ILU(k))");
+    opts.read(
+        "pc_factor_levels",
+        0usize,
+        "levels of fill kept by ilu; 0 keeps the matrix's pattern",
+    )
+}
+
 #[track_caller]
 #[cfg_attr(not(feature = "faer"), allow(unused_variables))]
-fn local<T: Scalar>(ty: PcType, factor: &FactorConfig) -> Result<Box<dyn LocalPc<T>>> {
+fn local<T: Scalar>(ty: PcType, factor: &Factor) -> Result<Box<dyn LocalPc<T>>> {
     Ok(match ty {
         PcType::None => Box::new(PcNone),
         PcType::Jacobi => Box::new(Jacobi::new()),
+        PcType::Ilu | PcType::BJacobi if factor.levels > 0 => {
+            Box::new(crate::Iluk::new(factor.levels))
+        }
         PcType::Ilu | PcType::BJacobi => Box::new(Ilu0::new()),
+        PcType::Ilut => Box::new(crate::Ilut::with_config(factor.ilut)),
         PcType::Icc => Box::new(Icc::new()),
         #[cfg(feature = "faer")]
         PcType::Lu => Box::new(crate::Direct::with_config(
             crate::Factorization::Lu,
-            *factor,
+            factor.direct,
         )),
         #[cfg(feature = "faer")]
         PcType::Cholesky => Box::new(crate::Direct::with_config(
             crate::Factorization::Cholesky,
-            *factor,
+            factor.direct,
         )),
         #[cfg(not(feature = "faer"))]
         PcType::Lu | PcType::Cholesky => {
@@ -543,6 +660,7 @@ fn local<T: Scalar>(ty: PcType, factor: &FactorConfig) -> Result<Box<dyn LocalPc
         PcType::Sa => bail!(Unsupported, "sa is not a block preconditioner"),
         PcType::Sor => bail!(Unsupported, "sor is not a block preconditioner"),
         PcType::FieldSplit => bail!(Unsupported, "fieldsplit is not a block preconditioner"),
+        PcType::Composite => bail!(Unsupported, "composite is not a block preconditioner"),
     })
 }
 

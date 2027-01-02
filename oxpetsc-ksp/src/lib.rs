@@ -9,6 +9,7 @@ mod asm;
 mod bicgstab;
 pub mod boomeramg;
 mod cg;
+mod composite;
 #[cfg(all(feature = "cuda", feature = "faer"))]
 mod cudss;
 #[cfg(feature = "faer")]
@@ -17,6 +18,8 @@ mod direct;
 mod factor_cuda;
 mod fieldsplit;
 mod gmres;
+mod iluk;
+mod ilut;
 mod ksp;
 mod matched;
 pub mod mg;
@@ -35,9 +38,12 @@ mod supernodal_cuda;
 pub use asm::{Asm, AsmConfig, AsmType};
 #[cfg(feature = "hypre")]
 pub use boomeramg::BoomerAmg;
+pub use composite::{Composite, CompositeType, Shell};
 #[cfg(feature = "faer")]
 pub use direct::{Direct, DirectConfig, FactorSolver, Factorization};
 pub use fieldsplit::{FieldSplit, SchurFactType, SchurPre, Split, SplitType};
+pub use iluk::Iluk;
+pub use ilut::{Ilut, IlutConfig};
 pub use ksp::{ConvergedReason, Ksp, KspType, SolveInfo};
 pub use matched::{Matched, MatchingMode};
 pub use mg::{Hierarchy, Mg};
@@ -74,6 +80,28 @@ mod tests {
         crate::pc::PcConfig::read(&lu.with_prefix("")).unwrap();
         table.push_str(
             lu.table(&["Direct solves (LU, Cholesky)"])
+                .trim_start_matches("# Options\n"),
+        );
+        let iluk = oxpetsc_core::Options::new();
+        iluk.parse_str("-pc_type ilu");
+        crate::pc::PcConfig::read(&iluk.with_prefix("")).unwrap();
+        table.push_str(
+            iluk.table(&["Incomplete LU by levels of fill (ILU(k))"])
+                .trim_start_matches("# Options\n"),
+        );
+        let ilut = oxpetsc_core::Options::new();
+        ilut.parse_str("-pc_type ilut");
+        crate::pc::PcConfig::read(&ilut.with_prefix("")).unwrap();
+        table.push_str(
+            ilut.table(&["Incomplete LU with thresholds (ILUT)"])
+                .trim_start_matches("# Options\n"),
+        );
+        let composite = oxpetsc_core::Options::new();
+        composite.parse_str("-pc_type composite -pc_composite_pcs jacobi,ilut");
+        crate::pc::PcConfig::read(&composite.with_prefix("")).unwrap();
+        table.push_str(
+            composite
+                .table(&["Composite preconditioner"])
                 .trim_start_matches("# Options\n"),
         );
         let mg = oxpetsc_core::Options::new();
